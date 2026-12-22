@@ -153,23 +153,32 @@ impl DragSession {
         }
     }
 
-    /// 若正在拖拽，返回当前目标高亮列日期（用于日列头微妙高亮反馈）。
+    /// 若正在跨天拖拽，返回目标列日期（用于列头极轻中性提示；同列拉伸/新建不渲染列高亮）。
     pub fn target_day_highlight(&self) -> Option<NaiveDate> {
         if !self.active {
             return None;
         }
         match &self.kind {
-            DragKind::MoveEvent { target_date, .. } => Some(*target_date),
-            DragKind::ResizeTop { display_date, .. }
-            | DragKind::ResizeBottom { display_date, .. } => Some(*display_date),
-            DragKind::CreateTimed { date, .. } => Some(*date),
+            DragKind::MoveEvent {
+                display_date,
+                target_date,
+                ..
+            } if target_date != display_date => Some(*target_date),
             DragKind::MoveAllDay {
                 target_start_date, ..
             } => Some(*target_start_date),
-            DragKind::ResizeAllDayRight {
-                target_end_date, ..
-            } => Some(*target_end_date),
             DragKind::ScheduleTodo { hover_slot, .. } => hover_slot.map(|(d, _)| d),
+            _ => None,
+        }
+    }
+
+    /// 返回当前鼠标按住（含未过 4px 拖拽死区）的事件 ID，用于按压期锁定卡片颜色不闪烁。
+    pub fn pressed_event_id(&self) -> Option<&str> {
+        match &self.kind {
+            DragKind::MoveEvent { event, .. }
+            | DragKind::ResizeTop { event, .. }
+            | DragKind::ResizeBottom { event, .. } => Some(event.id.as_str()),
+            _ => None,
         }
     }
 

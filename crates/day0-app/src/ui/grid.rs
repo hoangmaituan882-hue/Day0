@@ -435,11 +435,7 @@ impl Day0App {
                                 .justify_center()
                                 .gap(px(1.0))
                                 .cursor_pointer()
-                                .bg(if is_drag_target {
-                                    pal.today_badge_bg.alpha(0.11)
-                                } else {
-                                    gpui::transparent_black()
-                                })
+                                .bg(gpui::transparent_black())
                                 .hover(|s| s.bg(pal.bg_hover))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.selected_date = day;
@@ -460,9 +456,7 @@ impl Day0App {
                                                 .justify_center()
                                                 .bg(if is_today {
                                                     pal.today_badge_bg
-                                                } else if is_drag_target {
-                                                    pal.today_badge_bg.alpha(0.24)
-                                                } else if is_selected {
+                                                } else if is_drag_target || is_selected {
                                                     pal.bg_pill
                                                 } else {
                                                     gpui::transparent_black()
@@ -471,8 +465,6 @@ impl Day0App {
                                                 .font_semibold()
                                                 .text_color(if is_today {
                                                     pal.today_badge_fg
-                                                } else if is_drag_target {
-                                                    pal.today_badge_bg
                                                 } else {
                                                     pal.text_primary
                                                 })
@@ -482,7 +474,7 @@ impl Day0App {
                                             div()
                                                 .text_xs()
                                                 .font_medium()
-                                                .text_color(if is_today || is_drag_target {
+                                                .text_color(if is_today {
                                                     pal.today_badge_bg
                                                 } else {
                                                     pal.text_secondary
@@ -529,15 +521,9 @@ impl Day0App {
                             .h_full()
                             .child(self.allday_bounds.overlay())
                             .child(h_flex().size_full().children((0..day_count).map(|i| {
-                                let is_target = target_highlight == Some(days[i]);
                                 div()
                                     .flex_1()
                                     .h_full()
-                                    .bg(if is_target {
-                                        pal.today_badge_bg.alpha(0.05)
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
                                     .when(i > 0, |el| el.border_l_1().border_color(pal.grid_line))
                             })))
                             .when(picking, |el| el.opacity(0.42))
@@ -607,13 +593,10 @@ impl Day0App {
                                                     .enumerate()
                                                 {
                                                     let is_today = day == self.today;
-                                                    let is_drag_target =
-                                                        target_highlight == Some(day);
                                                     cols.push(self.render_day_column(
                                                         day,
                                                         col_idx,
                                                         is_today,
-                                                        is_drag_target,
                                                         hour_h,
                                                         now_top,
                                                         placed,
@@ -932,7 +915,6 @@ impl Day0App {
         day: NaiveDate,
         col_idx: usize,
         is_today: bool,
-        is_drag_target: bool,
         hour_h: f32,
         now_top: f32,
         placed: Vec<(PlacedGridBlock, AnimatedPlacedBlock)>,
@@ -961,11 +943,6 @@ impl Day0App {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(if is_drag_target {
-                pal.today_badge_bg.alpha(0.03)
-            } else {
-                gpui::transparent_black()
-            })
             .when(col_idx > 0, |el| {
                 el.border_l_1().border_color(pal.grid_line)
             })
@@ -1144,14 +1121,23 @@ impl Day0App {
                 let ev_for_top = event.clone();
                 let ev_for_bot = event.clone();
                 let ev_id_chk = event.id.clone();
+                let is_liquid_bound = is_active_drag
+                    || self
+                        .liquid_pill
+                        .bound_key()
+                        .is_some_and(|(bid, bday)| bid == event.id && bday == display_date)
+                    || self
+                        .drag
+                        .as_ref()
+                        .and_then(DragSession::pressed_event_id)
+                        == Some(event.id.as_str());
                 let is_todo_block = event.todo_id.is_some();
                 let is_done = event.completed;
                 let recurring = event.recurrence.is_recurring();
                 let dur_mins = event.end_min.saturating_sub(event.start_min).max(15);
                 let dur_badge = format_duration_short(dur_mins);
-                let time_label = if show_resize_dur {
-                    format!("{} · {}", event.time_range_label(), dur_badge)
-                } else if compact {
+                // 柔和卡片顶行始终保持纯粹起止时刻，不被时长后缀撑爆截断；时长统一浮现于右下角
+                let time_label = if compact {
                     format_minutes(event.start_min)
                 } else {
                     event.time_range_label()
@@ -1181,14 +1167,14 @@ impl Day0App {
                                 .w_full()
                                 .h_full()
                                 .rounded(px(6.5))
-                                // 拖拽期保持与液态胶囊完全一致的 cc.bg 纯色体且去外黑框，使液态桥与卡片零色差无缝融为一体
+                                // 全生命周期保持纯色 cc.bg 与液态胶囊零色差融合（悬停仅轻抬起阴影，绝不切暗导致点击/回吸割裂）
                                 .bg(cc.bg)
-                                .when(is_editing && !is_active_drag, |el| {
+                                .when(is_editing && !is_liquid_bound, |el| {
                                     el.border_1().border_color(cc.border.alpha(0.68))
                                 })
                                 .when(is_active_drag, |el| el.shadow_lg())
                                 .when(is_editing && !is_active_drag, |el| el.shadow_md())
-                                .when(!is_active_drag, |el| el.hover(|s| s.bg(cc.bg_hover)))
+                                .when(!is_liquid_bound, |el| el.hover(|s| s.shadow_sm()))
                                 .cursor(if is_active_drag {
                                     CursorStyle::ClosedHand
                                 } else {
@@ -1298,22 +1284,7 @@ impl Day0App {
                                                 .when(is_done, |t| t.line_through())
                                                 .child(event.title.clone()),
                                         )
-                                        // 仅在拉伸时长期间浮现极简时长角标，松手即隐
-                                        .when(show_resize_dur, |r| {
-                                            r.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(cc.title.alpha(0.14))
-                                                    .text_size(px(10.0))
-                                                    .font_bold()
-                                                    .text_color(cc.title)
-                                                    .child(dur_badge.clone()),
-                                            )
-                                        })
-                                        .when(recurring && !show_resize_dur, |r| {
+                                        .when(recurring, |r| {
                                             r.child(
                                                 div()
                                                     .flex_shrink_0()
@@ -1326,19 +1297,38 @@ impl Day0App {
                                             )
                                         }),
                                 )
-                                // 静置隐藏的顶/底拉伸热区（保持纯色块利落平整，悬停即现可拖拉伸）
+                                // 方案 A：拉伸时长时仅在右下角浮现极简时长小胶囊（矮卡自动隐去，绝不挤压顶部标题）
+                                .when(show_resize_dur && height >= 48.0, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .right(px(5.5))
+                                            .bottom(px(4.5))
+                                            .px(px(5.5))
+                                            .py(px(1.0))
+                                            .rounded(px(999.0))
+                                            .bg(cc.title.alpha(0.14))
+                                            .text_size(px(10.0))
+                                            .font_semibold()
+                                            .text_color(cc.title)
+                                            .child(dur_badge.clone()),
+                                    )
+                                })
+                                // 静置隐藏的顶/底拉伸热区（去整条暗色横带，悬停仅居中柔和浮现极细圆角小抓手）
                                 .when(!is_active_drag && !is_virtual, |el| {
                                     el.child(
                                         div()
                                             .id(("ev-res-top", uid))
+                                            .group("ev-res-top")
                                             .absolute()
                                             .top_0()
-                                            .left_0()
-                                            .right_0()
-                                            .h(px(5.0))
-                                            .rounded_t(px(6.0))
+                                            .left(px(4.0))
+                                            .right(px(4.0))
+                                            .h(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .cursor(CursorStyle::ResizeUpDown)
-                                            .hover(|s| s.bg(cc.title.alpha(0.12)))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(
@@ -1352,19 +1342,30 @@ impl Day0App {
                                                         );
                                                     },
                                                 ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(22.0))
+                                                    .h(px(2.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(cc.title.alpha(0.32))
+                                                    .opacity(0.0)
+                                                    .group_hover("ev-res-top", |s| s.opacity(1.0)),
                                             ),
                                     )
                                     .child(
                                         div()
                                             .id(("ev-res-bot", uid))
+                                            .group("ev-res-bot")
                                             .absolute()
                                             .bottom_0()
-                                            .left_0()
-                                            .right_0()
-                                            .h(px(7.0))
-                                            .rounded_b(px(6.0))
+                                            .left(px(4.0))
+                                            .right(px(4.0))
+                                            .h(px(8.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .cursor(CursorStyle::ResizeUpDown)
-                                            .hover(|s| s.bg(cc.title.alpha(0.14)))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(
@@ -1378,6 +1379,15 @@ impl Day0App {
                                                         );
                                                     },
                                                 ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(22.0))
+                                                    .h(px(2.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(cc.title.alpha(0.32))
+                                                    .opacity(0.0)
+                                                    .group_hover("ev-res-bot", |s| s.opacity(1.0)),
                                             ),
                                     )
                                 }),
@@ -1399,19 +1409,19 @@ impl Day0App {
                             .w_full()
                             .h_full()
                             .rounded(px(6.5))
-                            .bg(if is_active_drag { cc.bg_hover } else { cc.bg })
+                            .bg(cc.bg)
                             .border_1()
-                            // 拖拽期外框维持柔和同色系底边（不画深色双竖线），让液态桥顺滑融接左侧 3px 竖色条
-                            .border_color(if is_editing && !is_active_drag {
+                            // 液态绑定/拖拽期保持柔和同色系底边不跳色，静置悬停仅微浮起
+                            .border_color(if is_editing && !is_liquid_bound {
                                 cc.bar
-                            } else if is_active_drag {
-                                cc.border.alpha(0.82)
+                            } else if is_liquid_bound {
+                                cc.border.alpha(0.78)
                             } else {
                                 cc.border.alpha(0.55)
                             })
                             .when(is_active_drag, |el| el.shadow_lg())
                             .when(is_editing && !is_active_drag, |el| el.shadow_md())
-                            .when(!is_active_drag, |el| el.hover(|s| s.bg(cc.bg_hover)))
+                            .when(!is_liquid_bound, |el| el.hover(|s| s.bg(cc.bg_hover)))
                             .cursor(if is_active_drag {
                                 CursorStyle::ClosedHand
                             } else {
@@ -1588,19 +1598,38 @@ impl Day0App {
                                         )
                                     }),
                             )
-                            // 顶边 5px 隐形拉伸热区（圆角内缩贴合卡片顶部，悬停不露直角）
+                            // 方案 A：柔和卡片拉伸时长时同样在右下角浮现极简时长小胶囊（矮卡隐去，绝不截断顶行时间）
+                            .when(show_resize_dur && height >= 52.0, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(5.5))
+                                        .bottom(px(4.5))
+                                        .px(px(5.5))
+                                        .py(px(1.0))
+                                        .rounded(px(999.0))
+                                        .bg(cc.bar.alpha(0.16))
+                                        .text_size(px(10.0))
+                                        .font_semibold()
+                                        .text_color(cc.title)
+                                        .child(dur_badge.clone()),
+                                )
+                            })
+                            // 顶/底隐形拉伸热区（平时彻底隐藏绝不压字，悬停底边时居中柔和浮现极细小抓手）
                             .when(!is_active_drag && !is_virtual, |el| {
                                 el.child(
                                     div()
                                         .id(("ev-res-top", uid))
+                                        .group("ev-res-top")
                                         .absolute()
                                         .top_0()
-                                        .left(px(6.0))
-                                        .right(px(2.0))
-                                        .h(px(5.0))
-                                        .rounded_t(px(6.0))
+                                        .left(px(8.0))
+                                        .right(px(4.0))
+                                        .h(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .cursor(CursorStyle::ResizeUpDown)
-                                        .hover(|s| s.bg(cc.bar.alpha(0.22)))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -1612,23 +1641,30 @@ impl Day0App {
                                                     cx,
                                                 );
                                             }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(22.0))
+                                                .h(px(2.5))
+                                                .rounded(px(999.0))
+                                                .bg(cc.bar.alpha(0.45))
+                                                .opacity(0.0)
+                                                .group_hover("ev-res-top", |s| s.opacity(1.0)),
                                         ),
                                 )
-                                // 底边 7px 拉伸热区（圆角内缩贴合卡片底部，悬停不露直角）
                                 .child(
                                     div()
                                         .id(("ev-res-bot", uid))
+                                        .group("ev-res-bot")
                                         .absolute()
                                         .bottom_0()
-                                        .left(px(6.0))
-                                        .right(px(2.0))
-                                        .h(px(7.0))
-                                        .rounded_b(px(6.0))
-                                        .cursor(CursorStyle::ResizeUpDown)
+                                        .left(px(8.0))
+                                        .right(px(4.0))
+                                        .h(px(8.0))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .hover(|s| s.bg(cc.bar.alpha(0.24)))
+                                        .cursor(CursorStyle::ResizeUpDown)
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -1644,9 +1680,11 @@ impl Day0App {
                                         .child(
                                             div()
                                                 .w(px(22.0))
-                                                .h(px(2.0))
+                                                .h(px(2.5))
                                                 .rounded(px(999.0))
-                                                .bg(cc.bar.alpha(0.45)),
+                                                .bg(cc.bar.alpha(0.45))
+                                                .opacity(0.0)
+                                                .group_hover("ev-res-bot", |s| s.opacity(1.0)),
                                         ),
                                 )
                             }),

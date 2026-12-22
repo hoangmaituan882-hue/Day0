@@ -250,13 +250,13 @@ pub struct CardEdgeGeom {
 impl CardEdgeGeom {
     /// 液态桥在卡片侧的实际水平切入壁面坐标：
     /// - 纯色块：卡片外框左壁 `card_left`
-    /// - 经典卡片：左侧 3px 圆角竖色条左壁 `card_left + 4.0`
+    /// - 经典卡片：左侧 3px 圆角竖色条左壁 `card_left + 3.2`
     #[inline]
     pub fn wall_x(self) -> f32 {
         if self.solid {
             self.card_left
         } else {
-            self.card_left + 4.0
+            self.card_left + 3.2
         }
     }
 
@@ -266,7 +266,7 @@ impl CardEdgeGeom {
         let x = if self.solid {
             self.card_left + 7.5
         } else {
-            self.card_left + 5.5
+            self.card_left + 4.7
         };
         let inset = if self.solid { 7.0 } else { 5.5 };
         let lo = (self.card_top + inset).min((self.card_top + self.card_bot) * 0.5);
@@ -301,6 +301,7 @@ pub enum LiquidPillState {
         live_x: f32,
         live_y: f32,
         edge: CardEdgeGeom,
+        bridge_blend: f32,
         target_key: (String, NaiveDate),
         minutes: u16,
         color: CalendarColor,
@@ -311,6 +312,7 @@ pub enum LiquidPillState {
         from_x: f32,
         from_y: f32,
         edge: CardEdgeGeom,
+        bridge_blend: f32,
         target_key: (String, NaiveDate),
         minutes: u16,
         color: CalendarColor,
@@ -342,6 +344,8 @@ pub struct LiquidPillFrame {
     pub gutter_presence: f32,
     /// 若近距离粘连或飞回触达卡片磁吸区，提供精确卡片壁面几何绘制 G1 相切液态桥
     pub bridge_edge: Option<CardEdgeGeom>,
+    /// 液态桥生长/收束柔和过渡系数（0..1）
+    pub bridge_blend: f32,
     pub minutes: u16,
     pub color: CalendarColor,
     pub still_animating: bool,
@@ -435,12 +439,24 @@ impl LiquidPillState {
         }
     }
 
+    /// 返回当前液态胶囊正在绑定（拖拽中或正在吸回融入中）的卡片标识，用于锁定卡片颜色零色差。
+    pub fn bound_key(&self) -> Option<(&str, NaiveDate)> {
+        match self {
+            LiquidPillState::Active { target_key, .. }
+            | LiquidPillState::Retracting { target_key, .. } => {
+                Some((target_key.0.as_str(), target_key.1))
+            }
+            LiquidPillState::Hidden => None,
+        }
+    }
+
     /// 开始释放回吸动画：保留原附着角（顶角或底角）与距离自适应时长，近距直接沿液态桥吸回，远距走弧线飞返融入。
     pub fn trigger_retract(&mut self) {
         if let LiquidPillState::Active {
             live_x,
             live_y,
             edge,
+            bridge_blend,
             target_key,
             minutes,
             color,
@@ -460,6 +476,7 @@ impl LiquidPillState {
                 from_x: live_x,
                 from_y: live_y,
                 edge,
+                bridge_blend,
                 target_key,
                 minutes,
                 color,
@@ -499,12 +516,14 @@ impl LiquidPillState {
                     started_at,
                     duration,
                     edge,
+                    bridge_blend,
                     ..
                 } => {
                     // 可中断物理：飞回半途再次抓起卡片，从水滴当前弧线位置无缝反弹出
                     let raw_t = (started_at.elapsed().as_secs_f32() / *duration).clamp(0.0, 1.0);
                     let to = edge.absorb_point();
                     let (cur_x, cur_y, _) = eval_retract_pos((*from_x, *from_y), to, raw_t);
+                    let prev_blend = *bridge_blend;
                     *self = LiquidPillState::Active {
                         launch_at: Instant::now(),
                         gutter_y: t.target_y,
@@ -514,6 +533,7 @@ impl LiquidPillState {
                         live_x: cur_x,
                         live_y: cur_y,
                         edge: t.edge,
+                        bridge_blend: prev_blend,
                         target_key: t.target_key,
                         minutes: t.minutes,
                         color: t.color,
@@ -530,6 +550,7 @@ impl LiquidPillState {
                         live_x: ax,
                         live_y: ay,
                         edge: t.edge,
+                        bridge_blend: 0.0,
                         target_key: t.target_key,
                         minutes: t.minutes,
                         color: t.color,
@@ -551,6 +572,7 @@ impl LiquidPillState {
                 live_x,
                 live_y,
                 edge,
+                bridge_blend,
                 minutes,
                 color,
                 ..
@@ -587,13 +609,22 @@ impl LiquidPillState {
 
                 let gap = edge.wall_x() - (cx + width * 0.5);
                 let dy = (edge.corner_y() - cy).abs();
-                let bridge_edge = if gap > -12.0 && gap < BRIDGE_BREAK_GAP && dy < 34.0 {
+                let want_bridge = gap > -4.0 && gap < BRIDGE_BREAK_GAP && dy < 34.0;
+                let blend_target = if want_bridge { 1.0_f32 } else { 0.0_f32 };
+                let blend_rate = if want_bridge { 20.0 } else { 24.0 };
+                *bridge_blend += (blend_target - *bridge_blend) * (1.0 - (-blend_rate * dt).exp());
+                if (*bridge_blend - blend_target).abs() < 0.008 {
+                    *bridge_blend = blend_target;
+                }
+                let bridge_edge = if *bridge_blend > 0.01 && gap > -4.0 && gap < BRIDGE_BREAK_GAP {
                     Some(*edge)
                 } else {
                     None
                 };
 
-                let still_animating = raw_t < 1.0 || gutter_vel_y.abs() > 0.05;
+                let still_animating = raw_t < 1.0
+                    || gutter_vel_y.abs() > 0.05
+                    || (*bridge_blend - blend_target).abs() > 0.01;
                 Some(LiquidPillFrame {
                     cx,
                     cy,
@@ -606,6 +637,7 @@ impl LiquidPillState {
                     specular_alpha,
                     gutter_presence,
                     bridge_edge,
+                    bridge_blend: *bridge_blend,
                     minutes: *minutes,
                     color: *color,
                     still_animating,
@@ -617,6 +649,7 @@ impl LiquidPillState {
                 from_x,
                 from_y,
                 edge,
+                bridge_blend,
                 minutes,
                 color,
                 ..
@@ -683,11 +716,14 @@ impl LiquidPillState {
                 let gutter_presence = (1.0 - raw_t / 0.38).clamp(0.0, 1.0);
 
                 // 无论是近距原地吸回，还是远距弧线飞返刚进入磁吸区（gap < 36px），
-                // 自动绽开相迎液态桥接住水滴，实现“亲吻—拉颈—完全吞没”的液态融并！
+                // 平滑生长相迎液态桥接住水滴，实现“亲吻—拉颈—完全吞没”的液态融并
                 let gap = edge.wall_x() - (cx + width * 0.5);
                 let dy = (edge.corner_y() - cy).abs();
-                let bridge_edge = if gap > -10.0 && gap < BRIDGE_BREAK_GAP && dy < 32.0 && raw_t < 0.90
-                {
+                let want_bridge =
+                    gap > -4.0 && gap < BRIDGE_BREAK_GAP && dy < 32.0 && raw_t < 0.88;
+                let blend_target = if want_bridge { 1.0_f32 } else { 0.0_f32 };
+                *bridge_blend += (blend_target - *bridge_blend) * (1.0 - (-22.0 * dt).exp());
+                let bridge_edge = if *bridge_blend > 0.01 && gap > -4.0 && gap < BRIDGE_BREAK_GAP {
                     Some(*edge)
                 } else {
                     None
@@ -705,6 +741,7 @@ impl LiquidPillState {
                     specular_alpha,
                     gutter_presence,
                     bridge_edge,
+                    bridge_blend: *bridge_blend,
                     minutes: *minutes,
                     color: *color,
                     still_animating: true,
@@ -769,6 +806,7 @@ fn paint_metaball_bridge(
     ox: f32,
     oy: f32,
     edge: CardEdgeGeom,
+    bridge_blend: f32,
     color: Hsla,
 ) {
     let pr = (pill_h * 0.5).max(2.0);
@@ -784,25 +822,28 @@ fn paint_metaball_bridge(
         return;
     }
 
-    // 随间距拉大平滑细颈断颈；随水滴穿入卡片壁面柔和消融，杜绝反向折返
-    let k = (1.0 - (gap.max(0.0) / BRIDGE_BREAK_GAP)).clamp(0.0, 1.0);
-    let far_fade = smoothstep(0.0, 0.24, k);
+    // 随间距拉大平滑细颈断颈；随桥身生长系数 bridge_blend 柔和展开/吸合，杜绝闪现与反向折返
+    let raw_k = (1.0 - (gap.max(0.0) / BRIDGE_BREAK_GAP)).clamp(0.0, 1.0);
+    let blend = bridge_blend.clamp(0.0, 1.0);
+    let k = raw_k * (0.38 + 0.62 * blend);
+    let far_fade = smoothstep(0.0, 0.24, raw_k);
     let enter_fade = smoothstep(-4.0, 1.5, gap);
-    let fill_col = color.alpha(color.a * far_fade * enter_fade);
+    let fill_col = color.alpha(color.a * far_fade * enter_fade * blend);
     if fill_col.a <= 0.004 {
         return;
     }
 
-    // 卡片侧上下边界与内埋锚定几何（严格贴合纯色块圆角或经典竖色条轮廓）
+    // 卡片侧上下边界与内埋锚定几何：
+    // - 纯色块：埋入卡片圆角内实现零抗锯齿发丝缝；
+    // - 经典卡片：仅内埋至 3px 竖色条中轴线 (+1.5px)，任意 Windows DPI 下绝不戳出彩条右边缘露出硬直角！
     let (limit_top, limit_bot, corner_r, bury_x) = if edge.solid {
         let r = 6.5_f32.min(card_h * 0.45);
         (card_top, card_bot, r, wall_x + r + 2.5 * k)
     } else {
-        // 经典卡片竖色条：外框 1px border + 3px pl/py，宽 3px，圆帽半径 1.5px
         let bt = (card_top + 4.0).min(card_top + card_h * 0.35);
         let bb = (card_bot - 4.0).max(card_bot - card_h * 0.35);
-        let r = 1.5_f32.min((bb - bt) * 0.45);
-        (bt, bb, r, wall_x + 3.0)
+        let r = 1.4_f32.min((bb - bt) * 0.45);
+        (bt, bb, r, wall_x + 1.5)
     };
 
     let span_eff = gap.max(2.0);
@@ -860,11 +901,7 @@ fn paint_metaball_bridge(
 
         let in_t = (bury_x, y_join);
         let in_b = (bury_x, (limit_bot - corner_r).max(y_join));
-        let arc_c = if edge.solid {
-            None
-        } else {
-            Some((wall_x + corner_r, limit_bot - corner_r))
-        };
+        let arc_c: Option<(f32, f32)> = None;
         (
             pt,
             cp1_t,
@@ -914,11 +951,7 @@ fn paint_metaball_bridge(
 
         let in_t = (bury_x, (limit_top + corner_r).min(y_join));
         let in_b = (bury_x, y_join);
-        let arc_c = if edge.solid {
-            None
-        } else {
-            Some((wall_x + corner_r, limit_top + corner_r))
-        };
+        let arc_c: Option<(f32, f32)> = None;
         (
             pt,
             cp1_t,
@@ -1034,7 +1067,7 @@ pub fn render_liquid_pill_overlay(
                         );
                     }
 
-                    // 2. 近距离 / 磁吸相迎 G1 相切凹弧液态桥
+                    // 2. 近距离 / 磁吸相迎 G1 相切凹弧液态桥（带柔和生长/收束过渡）
                     if let Some(edge) = frame.bridge_edge {
                         paint_metaball_bridge(
                             window,
@@ -1045,6 +1078,7 @@ pub fn render_liquid_pill_overlay(
                             ox,
                             oy,
                             edge,
+                            frame.bridge_blend,
                             pill_bg.alpha(a),
                         );
                     }
