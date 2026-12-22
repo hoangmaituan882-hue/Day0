@@ -1,27 +1,29 @@
 # Day0
 
-Minimalist pure-Rust GPU calendar & todo desktop workspace built with **GPUI 0.3** and **gpui-component 1.1** — designed to run standalone or as an official companion plugin in [ClipFlow](https://github.com/hoangmaituan882-hue/ClipFlow).
+Minimalist local-first calendar & todo workspace — **Pure-Rust GPU Desktop (GPUI 0.3)** + **Cross-Platform Mobile (Flutter + Rust `day0-core` FFI)**, designed to run standalone or as an official companion plugin in [ClipFlow](https://github.com/hoangmaituan882-hue/ClipFlow).
 
-## Highlights
+## Architecture
 
-- **Pure Rust & Native GPU**: Direct3D 11 + DirectWrite rendering with zero WebView overhead and ~70 MB footprint.
-- **Direct Manipulation Grid**: Multi-day time-block grid (`1 / 3 / 5 / 7 / 8 / 14` days), double-click or drag-create custom durations, drag-move across days with edge auto-scroll, top/bottom duration resize, multi-day All-Day bar drag/resize, Todo drag-to-grid scheduling, and full `Ctrl+Z / Ctrl+Shift+Z` Undo/Redo.
-- **Constraint-Based Natural Language Scheduling** (`+` / `Ctrl+K`): 0ms offline Chinese / Japanese / English parser with hard `●` ↔ soft `◎` constraint toggling, live mini week heat-map, prep/follow-up buffer auto-placement, and in-grid Green / Amber / Coral candidate picking with `✓ / ✕` constraint checklists.
-- **Dual Card Styles**: Switch in **Settings → Appearance** between **Classic** (pastel fill + inset rounded left bar) and **Solid** (vivid high-contrast color blocks + title-only layout + 0ms automatic monochrome keyword icons).
-- **Calico-Inspired Polish & Motion**: Unified spring motion system, mechanical expanding duration ruler, minimalist Agenda feed with right-docked Peek Panel & Mini Context Timeline, macOS-style draggable Settings Window (`Ctrl+,`), and Quick Settings popover with `简体中文 / 日本語` i18n and optional lunar dates.
-- **Local-First SQLite**: Bundled WAL SQLite database (`day0.db`) with automatic portable mode support.
+- [`crates/day0-core`](./crates/day0-core): UI-agnostic Rust core shared by Desktop & Mobile (SQLite WAL storage, overlap & adaptive LOD clustering layout, 0ms offline Zh/Ja/En natural language parser & conflict solver, 1900–2100 lunar calendar, Undo/Redo history).
+- [`crates/day0-app`](./crates/day0-app): Windows native GPU desktop client (`GPUI 0.3` + `gpui-component 1.1`, Direct3D 11 + DirectWrite, ~70 MB footprint).
+- [`crates/day0-ffi`](./crates/day0-ffi): Lightweight C-ABI bridge (`cdylib` / `staticlib`) exposing `day0-core` directly to Flutter `dart:ffi`.
+- [`mobile`](./mobile): Cross-platform Android & iOS client (Flutter 3.50+) replicating Calico mobile interactions:
+  - **Bidirectional Timeline Pinch-to-Zoom**: Vertical pinch scales hour height and dynamically merges/splits adjacent events into clean grey cluster cards (`layout_day_timed_adaptive`); horizontal pinch steps `1–7 days` with haptic detents and 3-tier responsive headers; scrolling auto-collapses the floating glass dock into a minimal centered `Up Next` pill.
+  - **List / Split / Timeline Views** + **Non-Blocking 3-Stage Peek Detail Sheet** (with Mini Context Timeline) + **Composer Sheet** (3-column haptic time wheel, hold-and-slide mechanical duration ruler, and 0ms natural language constraint solver with in-timeline Green/Amber/Coral candidate picking).
+  - **Dual Card Styles**: Switch in Settings between **Classic** (pastel fill + inset rounded left bar) and **Solid** (vivid high-contrast color blocks + title-only layout + 0ms automatic keyword icons).
 
 ## Quick Start
 
 ```powershell
-# Hot-restart UI development (~2–3s incremental rebuild via rust-lld)
+# Desktop: hot-restart UI development (~2–3s incremental rebuild via rust-lld)
 .\dev.ps1
 
-# Run pure-logic core unit tests
-cargo test -p day0-core
+# Core & FFI unit tests
+cargo test -p day0-core -p day0-ffi
 
-# Build optimized standalone Release binary
-cargo build --release --bin day0
+# Mobile: cross-compile Rust libday0_ffi.so (x86_64 + arm64-v8a) & build Android APK
+.\build_android_rust.ps1 -Release
+cd mobile && flutter build apk --debug
 ```
 
 See [DEVELOPMENT.md](./DEVELOPMENT.md) for architecture, workspace layout, build optimizations, and GPUI conventions.

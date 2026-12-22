@@ -1,4 +1,5 @@
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use serde::{Deserialize, Serialize};
 
 use crate::layout::{GridBlockKind, layout_day_timed};
 use crate::model::{
@@ -7,7 +8,8 @@ use crate::model::{
 };
 
 /// 时间约束：精确时刻 或 模糊时段窗口（如上午 8–12 点）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum TimeConstraint {
     Exact(u16),
     Window {
@@ -17,7 +19,8 @@ pub enum TimeConstraint {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PeriodKind {
     EarlyMorning,
     Morning,
@@ -54,13 +57,14 @@ impl PeriodKind {
 }
 
 /// 识别出的自然语言高亮片段（用于左栏虚线下划线展示）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NlToken {
     pub kind: NlTokenKind,
     pub text: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NlTokenKind {
     Day,
     Time,
@@ -71,7 +75,7 @@ pub enum NlTokenKind {
 }
 
 /// 自然语言解析产出的结构化排期意图。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParsedSchedule {
     pub title: String,
     pub date: Option<NaiveDate>,
@@ -95,20 +99,21 @@ impl ParsedSchedule {
 }
 
 /// 候选时段匹配等级：绿（全部满足）/ 黄（放宽 1 项软约束）/ 红（备选折中）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CandidateTier {
     Perfect,
     Good,
     Fallback,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConstraintCheck {
     pub label: String,
     pub satisfied: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SlotCandidate {
     pub id: usize,
     pub date: NaiveDate,

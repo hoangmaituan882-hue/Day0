@@ -1,9 +1,10 @@
 use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{CalendarColor, CalendarEvent};
 
 /// 跨天全天通栏条目的布局几何。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllDaySpan {
     pub event_id: String,
     pub title: String,
@@ -17,7 +18,7 @@ pub struct AllDaySpan {
 }
 
 /// 单日时间网格中的放置块（支持真实日程卡，也支持折叠忙碌汇总块）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum GridBlockKind {
     Event {
         event: CalendarEvent,
@@ -27,9 +28,31 @@ pub enum GridBlockKind {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlacedGridBlock {
     pub kind: GridBlockKind,
+    pub start_min: u16,
+    pub end_min: u16,
+    pub sub_col: usize,
+    pub sub_cols: usize,
+}
+
+/// 移动端/自适应缩放专用时间块：携带完整被聚合事件列表，便于点击灰卡一键展开或详情速览。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AdaptiveBlockKind {
+    Event {
+        event: CalendarEvent,
+    },
+    Cluster {
+        count: usize,
+        events: Vec<CalendarEvent>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdaptiveGridBlock {
+    pub kind: AdaptiveBlockKind,
     pub start_min: u16,
     pub end_min: u16,
     pub sub_col: usize,
@@ -219,6 +242,256 @@ pub fn layout_day_timed(
 
     assign_overlap_columns(&mut blocks);
     blocks
+}
+
+/// 复刻 Calico 双向双指捏合（纵向压缩小时高度 / 横向捏成 4–7 天窄列）的实时语义 LOD 合并算法：
+/// - 纵向压紧（`hour_height <= 31px`）：把紧邻或间隔 <= 15m 的多场日程实时聚合成中性灰汇总卡（`2 项 · 3h`）；
+/// - 横向变窄（`col_width < 88px`）：把重叠导致子列过窄（`< 44px`）或高密度簇聚合成清晰灰卡，彻底避免 7 天视图挤成细条；
+/// - 两指张开即无损拆回独立彩色日程卡。
+pub fn layout_day_timed_adaptive(
+    events: &[CalendarEvent],
+    day: NaiveDate,
+    focus_mask: bool,
+    hour_height: f32,
+    col_width: f32,
+) -> Vec<AdaptiveGridBlock> {
+    let mut day_events: Vec<CalendarEvent> = events
+        .iter()
+        .filter(|ev| !ev.all_day && ev.recurrence.matches_day(ev.start_date, day))
+        .cloned()
+        .collect();
+
+    day_events.sort_by(|a, b| {
+        a.start_min
+            .cmp(&b.start_min)
+            .then_with(|| b.end_min.cmp(&a.end_min))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+
+    // 1. 先处理 focus_mask 折叠次要事件，同时保留完整事件列表
+    let mut blocks: Vec<AdaptiveGridBlock> = Vec::new();
+    if focus_mask {
+        let mut sec_bucket: Vec<CalendarEvent> = Vec::new();
+        for ev in day_events {
+            if ev.secondary {
+                sec_bucket.push(ev);
+            } else {
+                blocks.push(AdaptiveGridBlock {
+                    start_min: ev.start_min,
+                    end_min: ev.end_min.max(ev.start_min + 15),
+                    kind: AdaptiveBlockKind::Event { event: ev },
+                    sub_col: 0,
+                    sub_cols: 1,
+                });
+            }
+        }
+        push_grouped_events(sec_bucket, 30, &mut blocks);
+        blocks.sort_by(|a, b| a.start_min.cmp(&b.start_min).then_with(|| b.end_min.cmp(&a.end_min)));
+    } else {
+        for ev in day_events {
+            blocks.push(AdaptiveGridBlock {
+                start_min: ev.start_min,
+                end_min: ev.end_min.max(ev.start_min + 15),
+                kind: AdaptiveBlockKind::Event { event: ev },
+                sub_col: 0,
+                sub_cols: 1,
+            });
+        }
+    }
+
+    // 2. 纵向压紧（如一屏塞进 24 小时）：把紧密相连且视觉高度不足以舒适双行显示的事件聚合成灰卡
+    let tight_vertical = hour_height <= 31.0;
+    let narrow_col = col_width < 88.0;
+
+    if tight_vertical {
+        let mut merged: Vec<AdaptiveGridBlock> = Vec::new();
+        let mut run_events: Vec<CalendarEvent> = Vec::new();
+        let mut run_start = 0u16;
+        let mut run_end = 0u16;
+
+        let flush_run = |evts: &mut Vec<CalendarEvent>,
+                         rs: u16,
+                         re: u16,
+                         out: &mut Vec<AdaptiveGridBlock>| {
+            if evts.is_empty() {
+                return;
+            }
+            if evts.len() == 1 {
+                let ev = evts.remove(0);
+                out.push(AdaptiveGridBlock {
+                    start_min: ev.start_min,
+                    end_min: ev.end_min.max(ev.start_min + 15),
+                    kind: AdaptiveBlockKind::Event { event: ev },
+                    sub_col: 0,
+                    sub_cols: 1,
+                });
+            } else {
+                let list = std::mem::take(evts);
+                let count = list.len();
+                out.push(AdaptiveGridBlock {
+                    start_min: rs,
+                    end_min: re,
+                    kind: AdaptiveBlockKind::Cluster {
+                        count,
+                        events: list,
+                    },
+                    sub_col: 0,
+                    sub_cols: 1,
+                });
+            }
+        };
+
+        for blk in blocks {
+            let blk_evts = match blk.kind {
+                AdaptiveBlockKind::Event { event } => vec![event],
+                AdaptiveBlockKind::Cluster { events, .. } => events,
+            };
+            if run_events.is_empty() {
+                run_start = blk.start_min;
+                run_end = blk.end_min;
+                run_events = blk_evts;
+            } else if blk.start_min <= run_end.saturating_add(15) {
+                run_end = run_end.max(blk.end_min);
+                run_events.extend(blk_evts);
+            } else {
+                flush_run(&mut run_events, run_start, run_end, &mut merged);
+                run_start = blk.start_min;
+                run_end = blk.end_min;
+                run_events = blk_evts;
+            }
+        }
+        flush_run(&mut run_events, run_start, run_end, &mut merged);
+        blocks = merged;
+    }
+
+    // 3. 连通重叠簇分列；当列宽变窄（4–7 天视图）导致子列 < 44px 或重叠簇 >= 3 项时自动合并成清晰灰卡
+    let mut final_blocks: Vec<AdaptiveGridBlock> = Vec::new();
+    let n = blocks.len();
+    let mut i = 0;
+    while i < n {
+        let mut cluster_end = i + 1;
+        let mut max_end = blocks[i].end_min;
+        while cluster_end < n && blocks[cluster_end].start_min < max_end {
+            max_end = max_end.max(blocks[cluster_end].end_min);
+            cluster_end += 1;
+        }
+
+        // 先试算该连通重叠簇所需子列数
+        let mut col_ends: Vec<u16> = Vec::new();
+        for blk in &mut blocks[i..cluster_end] {
+            let mut placed = None;
+            for (c_idx, c_end) in col_ends.iter_mut().enumerate() {
+                if *c_end <= blk.start_min {
+                    *c_end = blk.end_min;
+                    placed = Some(c_idx);
+                    break;
+                }
+            }
+            if let Some(c_idx) = placed {
+                blk.sub_col = c_idx;
+            } else {
+                blk.sub_col = col_ends.len();
+                col_ends.push(blk.end_min);
+            }
+        }
+        let total_cols = col_ends.len().max(1);
+        let sub_col_w = col_width / total_cols as f32;
+
+        let should_collapse = narrow_col
+            && (cluster_end - i) >= 2
+            && (sub_col_w < 44.0 || (col_width < 66.0 && total_cols >= 2));
+
+        if should_collapse {
+            let mut collected: Vec<CalendarEvent> = Vec::new();
+            let mut s_min = u16::MAX;
+            let mut e_min = 0u16;
+            for blk in &blocks[i..cluster_end] {
+                s_min = s_min.min(blk.start_min);
+                e_min = e_min.max(blk.end_min);
+                match &blk.kind {
+                    AdaptiveBlockKind::Event { event } => collected.push(event.clone()),
+                    AdaptiveBlockKind::Cluster { events, .. } => collected.extend(events.clone()),
+                }
+            }
+            let count = collected.len();
+            final_blocks.push(AdaptiveGridBlock {
+                kind: AdaptiveBlockKind::Cluster {
+                    count,
+                    events: collected,
+                },
+                start_min: s_min,
+                end_min: e_min,
+                sub_col: 0,
+                sub_cols: 1,
+            });
+        } else {
+            for blk in &mut blocks[i..cluster_end] {
+                blk.sub_cols = total_cols;
+                final_blocks.push(blk.clone());
+            }
+        }
+
+        i = cluster_end;
+    }
+
+    final_blocks
+}
+
+fn push_grouped_events(
+    bucket: Vec<CalendarEvent>,
+    max_gap_mins: u16,
+    out: &mut Vec<AdaptiveGridBlock>,
+) {
+    let mut group: Vec<CalendarEvent> = Vec::new();
+    let mut group_end = 0u16;
+    let flush = |grp: &mut Vec<CalendarEvent>, dst: &mut Vec<AdaptiveGridBlock>| {
+        if grp.is_empty() {
+            return;
+        }
+        if grp.len() == 1 {
+            let ev = grp.remove(0);
+            dst.push(AdaptiveGridBlock {
+                start_min: ev.start_min,
+                end_min: ev.end_min.max(ev.start_min + 15),
+                kind: AdaptiveBlockKind::Event { event: ev },
+                sub_col: 0,
+                sub_cols: 1,
+            });
+        } else {
+            let start_min = grp.iter().map(|e| e.start_min).min().unwrap_or(0);
+            let end_min = grp
+                .iter()
+                .map(|e| e.end_min.max(e.start_min + 15))
+                .max()
+                .unwrap_or(start_min + 30);
+            let list = std::mem::take(grp);
+            let count = list.len();
+            dst.push(AdaptiveGridBlock {
+                start_min,
+                end_min,
+                kind: AdaptiveBlockKind::Cluster {
+                    count,
+                    events: list,
+                },
+                sub_col: 0,
+                sub_cols: 1,
+            });
+        }
+    };
+    for ev in bucket {
+        if group.is_empty() {
+            group_end = ev.end_min.max(ev.start_min + 15);
+            group.push(ev);
+        } else if ev.start_min <= group_end.saturating_add(max_gap_mins) {
+            group_end = group_end.max(ev.end_min.max(ev.start_min + 15));
+            group.push(ev);
+        } else {
+            flush(&mut group, out);
+            group_end = ev.end_min.max(ev.start_min + 15);
+            group.push(ev);
+        }
+    }
+    flush(&mut group, out);
 }
 
 /// 标准区间图连通分量分列算法：把重叠日程优雅拆成 2~N 个等宽子列（不遮挡、不浪费宽度）。
@@ -438,5 +711,41 @@ mod tests {
         assert_eq!(x_to_day_index(0.0, 800.0, 8), 0);
         assert_eq!(x_to_day_index(150.0, 800.0, 8), 1);
         assert_eq!(x_to_day_index(999.0, 800.0, 8), 7);
+    }
+
+    #[test]
+    fn adaptive_layout_clusters_on_vertical_and_horizontal_pinch() {
+        let d = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
+        let events = vec![
+            sample_event("planning", d, d, false, 10 * 60, 10 * 60 + 30, Recurrence::None),
+            sample_event("lunch", d, d, false, 12 * 60, 13 * 60, Recurrence::None),
+            sample_event("review", d, d, false, 13 * 60, 15 * 60, Recurrence::None),
+        ];
+
+        // 宽松单日：3 条日程全展开
+        let roomy = layout_day_timed_adaptive(&events, d, false, 64.0, 320.0);
+        assert_eq!(roomy.len(), 3);
+
+        // 纵向捏紧到 26px/h：12:00-13:00 与 13:00-15:00 自动合并为 `2 events (12:00-15:00)`
+        let pinched = layout_day_timed_adaptive(&events, d, false, 26.0, 320.0);
+        assert_eq!(pinched.len(), 2);
+        assert!(matches!(
+            &pinched[1].kind,
+            AdaptiveBlockKind::Cluster { count: 2, .. }
+        ));
+        assert_eq!(pinched[1].start_min, 12 * 60);
+        assert_eq!(pinched[1].end_min, 15 * 60);
+
+        // 横向捏成 6 天窄列（58px）且有重叠：自动合并为 1 个簇
+        let overlapping = vec![
+            sample_event("wfh", d, d, false, 9 * 60, 17 * 60, Recurrence::None),
+            sample_event("sync", d, d, false, 10 * 60, 11 * 60, Recurrence::None),
+        ];
+        let narrow = layout_day_timed_adaptive(&overlapping, d, false, 52.0, 58.0);
+        assert_eq!(narrow.len(), 1);
+        assert!(matches!(
+            &narrow[0].kind,
+            AdaptiveBlockKind::Cluster { count: 2, .. }
+        ));
     }
 }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/day0-core", "crates/day0-app"]
+members = ["crates/day0-core", "crates/day0-app", "crates/day0-ffi"]
 default-members = ["crates/day0-app"]
 resolver = "3"
 

@@ -11,7 +11,11 @@ pub struct Day0Store {
 
 impl Day0Store {
     pub fn open() -> Result<Self, String> {
-        let path = db_path();
+        Self::open_at(db_path())
+    }
+
+    pub fn open_at(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let path = path.into();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
