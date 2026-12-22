@@ -19,12 +19,14 @@ use day0_core::model::{
     CalendarColor, Recurrence, format_duration_short, weekday_short,
 };
 
+use crate::assets::{EVENT_ICON_CATALOG, resolve_event_icon};
 use crate::palette::Day0Palette;
 use crate::ui::app::{Day0App, RulerDrag};
 use crate::ui::editor::EventDraft;
 use crate::ui::i18n::UiText;
 use crate::ui::motion::{
     SPRING_CONTROL, SPRING_OVER, SPRING_REEL, card_nudge_y, cascade_in, estimate_pill_width,
+    smoothstep,
 };
 
 const POPOVER_W: f32 = 368.0;
@@ -177,6 +179,10 @@ impl Day0App {
         let ruler_active = scrubbing || self.ruler_expanded;
         let time_picker_mode = if all_day { 0 } else { self.popover_time_picker };
         let time_picker_open = matches!(time_picker_mode, 1 | 2);
+        let icon_picker_open = self.popover_icon_picker;
+        let live_title = self.draft_title_input.read(cx).value().to_string();
+        let resolved_icon = resolve_event_icon(draft.icon.as_deref(), &live_title);
+        let solid_style = self.prefs.card_style == day0_core::model::CardStyle::Solid;
 
         // 驱动级联入场与触感微回弹（仅动画活跃期内请求帧，静止零开销）
         let open_elapsed = self.popover_opened_at.map(|t| t.elapsed().as_secs_f32());
@@ -229,10 +235,18 @@ impl Day0App {
             .unwrap_or(0);
         let rec_slide = spring("day0-ed-rec-slide", rec_idx as f32, SPRING_CONTROL, window, cx);
 
+        // 抽屉展开统一采用临界阻尼 SPRING_CONTROL（零过冲抖动）+ 固定内高裁切，彻底消除整卡与文字抽搐
         let time_picker_t = spring(
             "day0-ed-time-picker",
             if time_picker_open { 1.0_f32 } else { 0.0_f32 },
-            SPRING_REEL,
+            SPRING_CONTROL,
+            window,
+            cx,
+        );
+        let icon_picker_t = spring(
+            "day0-ed-icon-picker",
+            if icon_picker_open { 1.0_f32 } else { 0.0_f32 },
+            SPRING_CONTROL,
             window,
             cx,
         );
@@ -306,12 +320,20 @@ impl Day0App {
         } else {
             time_picker_t.clamp(0.0, 1.0)
         };
+        let ip_height_t = if reduce {
+            if icon_picker_open { 1.0 } else { 0.0 }
+        } else {
+            icon_picker_t.clamp(0.0, 1.0)
+        };
         let rt_height_t = if reduce {
             if ruler_active { 1.0 } else { 0.0 }
         } else {
             ruler_t.clamp(0.0, 1.0)
         };
-        let dynamic_est_h = POPOVER_EST_H + 164.0 * pt_height_t + 18.0 * rt_height_t;
+        let dynamic_est_h = POPOVER_EST_H
+            + 164.0 * pt_height_t
+            + 164.0 * ip_height_t
+            + 18.0 * rt_height_t;
 
         let (left, top) = match draft.anchor {
             Some(pt) => {
@@ -500,32 +522,293 @@ impl Day0App {
                                     ),
                             ),
                     )
-                    // ─── 2. Calico 无边框色条大字标题直输 ───
+                    // ─── 2. 左侧可点击彩色图标钮 + 大字标题直输 + 零抽搐内联图标选择器 ───
                     .child(
-                        h_flex()
+                        v_flex()
                             .relative()
                             .top(px(c0_y))
                             .opacity(c0_o)
-                            .items_center()
-                            .gap_2p5()
-                            .pb_2()
-                            .border_b_1()
-                            .border_color(pal.grid_line)
                             .child(
-                                div()
-                                    .w(px(4.0))
-                                    .h(px(24.0))
-                                    .rounded(px(999.0))
-                                    .flex_shrink_0()
-                                    .bg(cc_sel.bar),
+                                h_flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .pb_2()
+                                    .border_b_1()
+                                    .border_color(pal.grid_line)
+                                    .child(
+                                        div()
+                                            .id("ed-icon-trigger")
+                                            .w(px(30.0))
+                                            .h(px(30.0))
+                                            .rounded(px(9.0))
+                                            .flex_shrink_0()
+                                            .bg(cc_sel.bg)
+                                            .border_1()
+                                            .border_color(if icon_picker_open {
+                                                pal.today_badge_bg.alpha(0.68)
+                                            } else if solid_style {
+                                                gpui::transparent_black()
+                                            } else {
+                                                cc_sel.border.alpha(0.75)
+                                            })
+                                            .hover(|s| {
+                                                if icon_picker_open {
+                                                    s
+                                                } else {
+                                                    s.shadow_xs()
+                                                }
+                                            })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.popover_icon_picker =
+                                                    !this.popover_icon_picker;
+                                                if this.popover_icon_picker {
+                                                    this.ruler_expanded = false;
+                                                    if this.popover_time_picker == 2 {
+                                                        this.popover_time_picker = 3;
+                                                    } else if this.popover_time_picker == 1 {
+                                                        this.popover_time_picker = 0;
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(match resolved_icon {
+                                                Some(ic) => Icon::new(ic)
+                                                    .size(px(15.0))
+                                                    .text_color(if solid_style {
+                                                        cc_sel.title
+                                                    } else {
+                                                        cc_sel.bar
+                                                    }),
+                                                None => Icon::new(IconName::Sparkles)
+                                                    .size(px(13.5))
+                                                    .text_color(if solid_style {
+                                                        cc_sel.title.alpha(0.45)
+                                                    } else {
+                                                        cc_sel.bar.alpha(0.55)
+                                                    }),
+                                            }),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.draft_title_input)
+                                                .appearance(false)
+                                                .large(),
+                                        ),
+                                    ),
                             )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.draft_title_input)
-                                        .appearance(false)
-                                        .large(),
-                                ),
-                            ),
+                            // 固定内高裁切抽屉（外框裁切高度 0..164px，内部 156px 网格纹丝不动，彻底零抽搐）
+                            .when(ip_height_t > 0.003, |col| {
+                                let icon_is_auto = draft.icon.is_none();
+                                let icon_is_none = draft.icon.as_deref() == Some("");
+                                let selected_key = draft.icon.as_deref();
+                                let inner_opacity = smoothstep(0.0, 0.58, ip_height_t);
+                                let inner_slide_y = (ip_height_t - 1.0) * 8.0;
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .h(px(164.0 * ip_height_t))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .top(px(inner_slide_y))
+                                                .w_full()
+                                                .h(px(164.0))
+                                                .pt(px(8.0))
+                                                .opacity(inner_opacity)
+                                                .child(
+                                                    v_flex()
+                                                        .w_full()
+                                                        .h(px(156.0))
+                                                        .p_2()
+                                                        .rounded(px(12.0))
+                                                        .bg(pill_surface)
+                                                        .border_1()
+                                                        .border_color(pal.border.alpha(0.75))
+                                                        .gap_1()
+                                                        // 顶部：自动匹配 / 隐藏图标
+                                                        .child(
+                                                            h_flex()
+                                                                .w_full()
+                                                                .h(px(24.0))
+                                                                .gap_1()
+                                                                .child(
+                                                                    h_flex()
+                                                                        .id("ed-ic-auto")
+                                                                        .flex_1()
+                                                                        .h_full()
+                                                                        .rounded(px(7.0))
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .gap_1()
+                                                                        .cursor_pointer()
+                                                                        .bg(if icon_is_auto {
+                                                                            pal.today_badge_bg
+                                                                        } else {
+                                                                            pal.bg_elevated
+                                                                        })
+                                                                        .when(!icon_is_auto, |el| {
+                                                                            el.hover(|s| {
+                                                                                s.bg(pal.bg_hover)
+                                                                            })
+                                                                        })
+                                                                        .text_size(px(11.0))
+                                                                        .font_semibold()
+                                                                        .text_color(if icon_is_auto {
+                                                                            gpui::white().into()
+                                                                        } else {
+                                                                            pal.text_secondary
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                if let Some(d) =
+                                                                                    &mut this.draft
+                                                                                {
+                                                                                    d.icon = None;
+                                                                                    cx.notify();
+                                                                                }
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            Icon::new(
+                                                                                IconName::Sparkles,
+                                                                            )
+                                                                            .size(px(11.5)),
+                                                                        )
+                                                                        .child(txt.icon_auto),
+                                                                )
+                                                                .child(
+                                                                    h_flex()
+                                                                        .id("ed-ic-none")
+                                                                        .flex_1()
+                                                                        .h_full()
+                                                                        .rounded(px(7.0))
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .gap_1()
+                                                                        .cursor_pointer()
+                                                                        .bg(if icon_is_none {
+                                                                            pal.today_badge_bg
+                                                                        } else {
+                                                                            pal.bg_elevated
+                                                                        })
+                                                                        .when(!icon_is_none, |el| {
+                                                                            el.hover(|s| {
+                                                                                s.bg(pal.bg_hover)
+                                                                            })
+                                                                        })
+                                                                        .text_size(px(11.0))
+                                                                        .font_semibold()
+                                                                        .text_color(if icon_is_none {
+                                                                            gpui::white().into()
+                                                                        } else {
+                                                                            pal.text_secondary
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                if let Some(d) =
+                                                                                    &mut this.draft
+                                                                                {
+                                                                                    d.icon = Some(
+                                                                                        String::new(
+                                                                                        ),
+                                                                                    );
+                                                                                    cx.notify();
+                                                                                }
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            Icon::new(IconName::X)
+                                                                                .size(px(11.5)),
+                                                                        )
+                                                                        .child(txt.icon_none),
+                                                                ),
+                                                        )
+                                                        // 6×4 精选图标直选矩阵（每行固定 25px 绝不挤压跳动）
+                                                        .children({
+                                                            let mut rows = Vec::with_capacity(4);
+                                                            for row in 0..4 {
+                                                                let mut cells =
+                                                                    Vec::with_capacity(6);
+                                                                for col_i in 0..6 {
+                                                                    let idx = row * 6 + col_i;
+                                                                    let (key, ic) =
+                                                                        EVENT_ICON_CATALOG[idx];
+                                                                    let sel =
+                                                                        selected_key == Some(key)
+                                                                            || (icon_is_auto
+                                                                                && resolved_icon
+                                                                                    == Some(ic));
+                                                                    cells.push(
+                                                                        div()
+                                                                            .id(("ed-ic-cell", idx))
+                                                                            .flex_1()
+                                                                            .h_full()
+                                                                            .rounded(px(7.0))
+                                                                            .bg(if sel {
+                                                                                pal.today_badge_bg
+                                                                            } else {
+                                                                                gpui::transparent_black()
+                                                                            })
+                                                                            .when(!sel, |el| {
+                                                                                el.hover(|s| {
+                                                                                    s.bg(
+                                                                                        pal.bg_elevated,
+                                                                                    )
+                                                                                })
+                                                                            })
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .cursor_pointer()
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      _,
+                                                                                      cx| {
+                                                                                    if let Some(d) =
+                                                                                        &mut this
+                                                                                            .draft
+                                                                                    {
+                                                                                        d.icon =
+                                                                                            Some(
+                                                                                                key.to_string(),
+                                                                                            );
+                                                                                        cx.notify();
+                                                                                    }
+                                                                                },
+                                                                            ))
+                                                                            .child(
+                                                                                Icon::new(ic)
+                                                                                    .size(px(14.5))
+                                                                                    .text_color(
+                                                                                        if sel {
+                                                                                            gpui::white()
+                                                                                        } else {
+                                                                                            pal.text_primary
+                                                                                        },
+                                                                                    ),
+                                                                            ),
+                                                                    );
+                                                                }
+                                                                rows.push(
+                                                                    h_flex()
+                                                                        .w_full()
+                                                                        .h(px(25.0))
+                                                                        .gap_1()
+                                                                        .children(cells),
+                                                                );
+                                                            }
+                                                            rows
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                            }),
                     )
                     // ─── 3. 基线严格对齐的 Calico 双列大号时间（点击展开内联时间选择器 + 滚轮微调） ───
                     .when(!all_day, |el| {
@@ -558,7 +841,6 @@ impl Day0App {
                                 .relative()
                                 .top(px(c1_y))
                                 .opacity(c1_o)
-                                .gap_2()
                                 .child(
                                     h_flex()
                                         .items_center()
@@ -598,6 +880,7 @@ impl Day0App {
                                                         } else {
                                                             1
                                                         };
+                                                    this.popover_icon_picker = false;
                                                     this.ruler_expanded = false;
                                                     cx.notify();
                                                 }))
@@ -714,6 +997,7 @@ impl Day0App {
                                                         } else {
                                                             2
                                                         };
+                                                    this.popover_icon_picker = false;
                                                     this.ruler_expanded = false;
                                                     cx.notify();
                                                 }))
@@ -761,22 +1045,36 @@ impl Day0App {
                                                 ),
                                         ),
                                 )
-                                // 点击开始/结束时间原地弹簧展开的内联时刻盘（小时 6×4 网格 + 分钟 4 档 + ±15m 步进）
-                                .when(pt_val > 0.02, |col| {
+                                // 点击开始/结束时间原地平滑展开的内联时刻盘：
+                                // 外框纯裁切高度（0..164px），内部保持固定 156px（每行固定 25px），彻底消除展开/收缩时的文字与整卡抽搐
+                                .when(pt_val > 0.003, |col| {
+                                    let inner_opacity = smoothstep(0.0, 0.58, pt_val);
+                                    let inner_slide_y = (pt_val - 1.0) * 8.0;
                                     col.child(
-                                        v_flex()
+                                        div()
                                             .w_full()
-                                            .h(px(154.0 * pt_val))
-                                            .p_2()
-                                            .rounded(px(12.0))
-                                            .bg(pill_surface)
-                                            .border_1()
-                                            .border_color(pal.border.alpha(0.75))
+                                            .h(px(164.0 * pt_val))
                                             .overflow_hidden()
-                                            .opacity(pt_val)
-                                            .gap_1p5()
-                                            // 顶部：-15m / :00 :15 :30 :45 / +15m
                                             .child(
+                                                div()
+                                                    .relative()
+                                                    .top(px(inner_slide_y))
+                                                    .w_full()
+                                                    .h(px(164.0))
+                                                    .pt(px(8.0))
+                                                    .opacity(inner_opacity)
+                                                    .child(
+                                                        v_flex()
+                                                            .w_full()
+                                                            .h(px(156.0))
+                                                            .p_2()
+                                                            .rounded(px(12.0))
+                                                            .bg(pill_surface)
+                                                            .border_1()
+                                                            .border_color(pal.border.alpha(0.75))
+                                                            .gap_1()
+                                                            // 顶部：-15m / :00 :15 :30 :45 / +15m
+                                                            .child(
                                                 h_flex()
                                                     .w_full()
                                                     .h(px(24.0))
@@ -1029,13 +1327,15 @@ impl Day0App {
                                                     hour_rows.push(
                                                         h_flex()
                                                             .w_full()
-                                                            .flex_1()
+                                                            .h(px(25.0))
                                                             .gap_1()
                                                             .children(cells),
                                                     );
                                                 }
                                                 hour_rows
                                             }),
+                                                    ),
+                                            ),
                                     )
                                 }),
                         )
@@ -1193,6 +1493,7 @@ impl Day0App {
                                                 d.all_day = false;
                                                 d.set_duration(mins);
                                                 this.ruler_expanded = false;
+                                                this.popover_icon_picker = false;
                                                 if this.popover_time_picker == 2 {
                                                     this.popover_time_picker = 3;
                                                 } else {
@@ -1228,6 +1529,7 @@ impl Day0App {
                                             d.all_day = !d.all_day;
                                             this.ruler_expanded = false;
                                             this.popover_time_picker = 0;
+                                            this.popover_icon_picker = false;
                                             this.trigger_popover_nudge();
                                             cx.notify();
                                         }
@@ -1271,6 +1573,7 @@ impl Day0App {
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
+                                        this.popover_icon_picker = false;
                                         if this.popover_time_picker == 2 {
                                             this.popover_time_picker = 3;
                                         } else if this.popover_time_picker == 1 {

@@ -36,7 +36,8 @@ impl Day0Store {
                  recurrence TEXT NOT NULL DEFAULT 'none',
                  todo_id TEXT,
                  completed INTEGER NOT NULL DEFAULT 0,
-                 secondary INTEGER NOT NULL DEFAULT 0
+                 secondary INTEGER NOT NULL DEFAULT 0,
+                 icon TEXT
              );
              CREATE TABLE IF NOT EXISTS todos (
                  id TEXT PRIMARY KEY,
@@ -55,6 +56,9 @@ impl Day0Store {
              );",
         )
         .map_err(|e| format!("初始化表结构失败：{e}"))?;
+
+        // 幂等补齐旧数据库缺失的 icon 列，完全向后兼容既有用户数据
+        let _ = conn.execute("ALTER TABLE events ADD COLUMN icon TEXT", []);
 
         let store = Self { conn };
         store.seed_if_first_run();
@@ -95,6 +99,7 @@ impl Day0Store {
             todo_id: None,
             completed: false,
             secondary,
+            icon: None,
         };
 
         // 首次启动种入参考图同款清爽节奏的一周示例（用户可自由修改或删除）
@@ -189,7 +194,7 @@ impl Day0Store {
 
     pub fn load_events(&self) -> Vec<CalendarEvent> {
         let mut stmt = match self.conn.prepare(
-            "SELECT id, title, notes, start_date, end_date, all_day, start_min, end_min, color, recurrence, todo_id, completed, secondary
+            "SELECT id, title, notes, start_date, end_date, all_day, start_min, end_min, color, recurrence, todo_id, completed, secondary, icon
              FROM events ORDER BY start_date ASC, start_min ASC",
         ) {
             Ok(s) => s,
@@ -217,6 +222,7 @@ impl Day0Store {
                 todo_id: r.get(10)?,
                 completed: r.get::<_, i64>(11)? != 0,
                 secondary: r.get::<_, i64>(12)? != 0,
+                icon: r.get::<_, Option<String>>(13).unwrap_or(None),
             })
         }) {
             Ok(r) => r,
@@ -229,8 +235,8 @@ impl Day0Store {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO events
-                 (id, title, notes, start_date, end_date, all_day, start_min, end_min, color, recurrence, todo_id, completed, secondary)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 (id, title, notes, start_date, end_date, all_day, start_min, end_min, color, recurrence, todo_id, completed, secondary, icon)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     ev.id,
                     ev.title,
@@ -245,6 +251,7 @@ impl Day0Store {
                     ev.todo_id,
                     i64::from(ev.completed),
                     i64::from(ev.secondary),
+                    ev.icon,
                 ],
             )
             .map_err(|e| format!("保存日程失败：{e}"))?;

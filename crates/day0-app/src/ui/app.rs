@@ -83,8 +83,10 @@ pub struct Day0App {
     pub(crate) draft: Option<EventDraft>,
     pub(crate) popover_opened_at: Option<Instant>,
     pub(crate) popover_nudge_at: Option<Instant>,
-    /// 轻浮层内联时间选择器状态：0=关闭，1=调开始时间，2=调结束时间
+    /// 轻浮层内联时间选择器状态：0/3=关闭，1=调开始时间，2=调结束时间
     pub(crate) popover_time_picker: u8,
+    /// 轻浮层内联图标选择器展开状态（与时间选择器/刻度尺互斥）
+    pub(crate) popover_icon_picker: bool,
     pub(crate) ruler_drag: Option<RulerDrag>,
     pub(crate) ruler_expanded: bool,
     pub(crate) agenda_peek: Option<(String, NaiveDate)>,
@@ -298,6 +300,7 @@ impl Day0App {
             popover_opened_at: None,
             popover_nudge_at: None,
             popover_time_picker: 0,
+            popover_icon_picker: false,
             ruler_drag: None,
             ruler_expanded: false,
             agenda_peek: None,
@@ -845,6 +848,7 @@ impl Day0App {
                 todo_id: None,
                 completed: false,
                 secondary: false,
+                icon: None,
             });
         }
         created.push(CalendarEvent {
@@ -861,6 +865,7 @@ impl Day0App {
             todo_id: None,
             completed: false,
             secondary: false,
+            icon: None,
         });
         if let Some((fs, fe)) = cand.followup_slot {
             created.push(CalendarEvent {
@@ -877,6 +882,7 @@ impl Day0App {
                 todo_id: None,
                 completed: false,
                 secondary: false,
+                icon: None,
             });
         }
 
@@ -923,6 +929,7 @@ impl Day0App {
         self.ruler_drag = None;
         self.ruler_expanded = false;
         self.popover_time_picker = 0;
+        self.popover_icon_picker = false;
         if self.draft.take().is_some() {
             window.focus(&self.focus_handle, cx);
             cx.notify();
@@ -1047,6 +1054,7 @@ impl Day0App {
         self.ruler_drag = None;
         self.ruler_expanded = false;
         self.popover_time_picker = 0;
+        self.popover_icon_picker = false;
         self.popover_opened_at = Some(Instant::now());
         self.popover_nudge_at = None;
         self.numeric_rolls.reset("ed-start");
@@ -1077,6 +1085,7 @@ impl Day0App {
         self.ruler_drag = None;
         self.ruler_expanded = false;
         self.popover_time_picker = 0;
+        self.popover_icon_picker = false;
         self.popover_opened_at = Some(Instant::now());
         self.popover_nudge_at = None;
         self.numeric_rolls.reset("ed-start");
@@ -1129,6 +1138,7 @@ impl Day0App {
         self.ruler_drag = None;
         self.ruler_expanded = false;
         self.popover_time_picker = 0;
+        self.popover_icon_picker = false;
         let Some(draft) = self.draft.take() else {
             return;
         };
@@ -1151,6 +1161,7 @@ impl Day0App {
         self.ruler_drag = None;
         self.ruler_expanded = false;
         self.popover_time_picker = 0;
+        self.popover_icon_picker = false;
         let Some(draft) = self.draft.take() else {
             return;
         };
@@ -1356,6 +1367,7 @@ impl Day0App {
             todo_id: Some(todo_before.id.clone()),
             completed: todo_before.completed,
             secondary: false,
+            icon: None,
         };
         if self.store.upsert_event(&ev).is_ok() {
             let mut todo_after = todo_before.clone();

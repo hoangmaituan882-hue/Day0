@@ -17,6 +17,8 @@ pub struct EventDraft {
     pub todo_id: Option<String>,
     pub completed: bool,
     pub secondary: bool,
+    /// 可选自定义图标标识：`None`=自动匹配，`Some("")`=隐藏，`Some(key)`=手动图标
+    pub icon: Option<String>,
     /// 轻浮层锚点（窗口坐标）；None 表示居中弹出（例如顶栏 `+` 或快捷键 `N`）
     pub anchor: Option<Point<Pixels>>,
 }
@@ -42,6 +44,7 @@ impl EventDraft {
             todo_id: None,
             completed: false,
             secondary: false,
+            icon: None,
             anchor,
         }
     }
@@ -59,6 +62,7 @@ impl EventDraft {
             todo_id: ev.todo_id.clone(),
             completed: ev.completed,
             secondary: ev.secondary,
+            icon: ev.icon.clone(),
             anchor,
         }
     }
@@ -128,6 +132,7 @@ impl EventDraft {
             todo_id: self.todo_id,
             completed: self.completed,
             secondary: self.secondary,
+            icon: self.icon,
         }
     }
 }

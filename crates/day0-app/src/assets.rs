@@ -68,6 +68,63 @@ icon_assets!(
     ]
 );
 
+/// 精选 24 个日程场景图标（6×4 整齐矩阵，覆盖工作、运动、餐饮、生活、出行、健康、影音）。
+pub const EVENT_ICON_CATALOG: [(&str, IconName); 24] = [
+    ("briefcase", IconName::Briefcase),
+    ("users", IconName::Users),
+    ("code", IconName::Code),
+    ("book", IconName::BookOpen),
+    ("mail", IconName::Mail),
+    ("sparkles", IconName::Sparkles),
+    ("run", IconName::Footprints),
+    ("gym", IconName::Dumbbell),
+    ("swim", IconName::WavesLadder),
+    ("ski", IconName::MountainSnow),
+    ("trophy", IconName::Trophy),
+    ("clock", IconName::Clock),
+    ("meal", IconName::Utensils),
+    ("coffee", IconName::Coffee),
+    ("party", IconName::PartyPopper),
+    ("gift", IconName::Gift),
+    ("family", IconName::HouseHeart),
+    ("shop", IconName::ShoppingBag),
+    ("clinic", IconName::Cross),
+    ("medical", IconName::Stethoscope),
+    ("plane", IconName::Plane),
+    ("train", IconName::TrainFront),
+    ("car", IconName::Car),
+    ("music", IconName::Music),
+];
+
+/// 按持久化图标标识解析图标（同时兼容额外已内置的 `film` / `camera` / `scissors`）。
+pub fn event_icon_by_key(key: &str) -> Option<IconName> {
+    if key.is_empty() {
+        return None;
+    }
+    if let Some((_, icon)) = EVENT_ICON_CATALOG.iter().find(|(k, _)| *k == key) {
+        return Some(*icon);
+    }
+    match key {
+        "film" => Some(IconName::Film),
+        "camera" => Some(IconName::Camera),
+        "scissors" => Some(IconName::Scissors),
+        "calendar" => Some(IconName::Calendar),
+        _ => None,
+    }
+}
+
+/// 解析日程最终显示的图标：
+/// - `Some("")`：用户显式隐藏图标；
+/// - `Some(key)`：优先显示用户手动选择的图标；
+/// - `None`：按标题关键词 0ms 智能自动匹配。
+pub fn resolve_event_icon(icon_key: Option<&str>, title: &str) -> Option<IconName> {
+    match icon_key {
+        Some("") => None,
+        Some(key) => event_icon_by_key(key).or_else(|| infer_event_icon(title)),
+        None => infer_event_icon(title),
+    }
+}
+
 /// 0ms 本地日程标题关键词极简图标匹配（中 / 日 / 英），未命中返回 `None` 保持纯文字干净观感。
 pub fn infer_event_icon(title: &str) -> Option<IconName> {
     let s = title.to_lowercase();

@@ -186,6 +186,9 @@ pub struct CalendarEvent {
     pub completed: bool,
     /// 隐私/折叠模式（顶栏眼睛图标）开启时，是否折叠归入灰色忙碌汇总块
     pub secondary: bool,
+    /// 可选自定义图标标识：`None` 表示按标题自动智能匹配，`Some("")` 表示显式隐藏图标，`Some(key)` 为指定图标
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 impl CalendarEvent {

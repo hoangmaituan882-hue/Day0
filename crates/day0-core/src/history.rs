@@ -102,6 +102,7 @@ mod tests {
             todo_id: None,
             completed: false,
             secondary: false,
+            icon: None,
         }
     }
 

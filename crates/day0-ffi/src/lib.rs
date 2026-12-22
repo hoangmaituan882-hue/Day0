@@ -337,6 +337,7 @@ fn dispatch(method: &str, payload: &str) -> Result<String, String> {
                     todo_id: None,
                     completed: false,
                     secondary: false,
+                    icon: None,
                 });
             }
             batch.push(CalendarEvent {
@@ -353,6 +354,7 @@ fn dispatch(method: &str, payload: &str) -> Result<String, String> {
                 todo_id: None,
                 completed: false,
                 secondary: false,
+                icon: None,
             });
             if let Some((fs, fe)) = cand.followup_slot {
                 batch.push(CalendarEvent {
@@ -369,6 +371,7 @@ fn dispatch(method: &str, payload: &str) -> Result<String, String> {
                     todo_id: None,
                     completed: false,
                     secondary: false,
+                    icon: None,
                 });
             }
             with_store(|store| {

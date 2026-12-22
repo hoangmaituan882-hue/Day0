@@ -9,6 +9,8 @@ pub struct AllDaySpan {
     pub event_id: String,
     pub title: String,
     pub color: CalendarColor,
+    #[serde(default)]
+    pub icon: Option<String>,
     pub col_start: usize,
     pub col_span: usize,
     pub lane: usize,
@@ -79,6 +81,7 @@ pub fn layout_all_day(events: &[CalendarEvent], days: &[NaiveDate]) -> (Vec<AllD
                         event_id: ev.id.clone(),
                         title: ev.title.clone(),
                         color: ev.color,
+                        icon: ev.icon.clone(),
                         col_start: idx,
                         col_span: 1,
                         lane: 0,
@@ -104,6 +107,7 @@ pub fn layout_all_day(events: &[CalendarEvent], days: &[NaiveDate]) -> (Vec<AllD
             event_id: ev.id.clone(),
             title: ev.title.clone(),
             color: ev.color,
+            icon: ev.icon.clone(),
             col_start,
             col_span: col_end.saturating_sub(col_start) + 1,
             lane: 0,
@@ -641,6 +645,7 @@ mod tests {
             todo_id: None,
             completed: false,
             secondary: false,
+            icon: None,
         }
     }
 

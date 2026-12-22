@@ -19,7 +19,7 @@ use day0_core::model::{
 };
 use day0_core::nlp::SlotCandidate;
 
-use crate::assets::infer_event_icon;
+use crate::assets::{event_icon_by_key, resolve_event_icon};
 use crate::palette::Day0Palette;
 use crate::ui::app::{Day0App, TIME_GUTTER_W};
 use crate::ui::drag::{DragKind, DragSession};
@@ -86,6 +86,7 @@ impl Day0App {
                         ev.color = draft.color;
                         ev.recurrence = draft.recurrence;
                         ev.secondary = draft.secondary;
+                        ev.icon = draft.icon.clone();
                     }
                 } else {
                     live.push(CalendarEvent {
@@ -102,6 +103,7 @@ impl Day0App {
                         todo_id: draft.todo_id.clone(),
                         completed: draft.completed,
                         secondary: draft.secondary,
+                        icon: draft.icon.clone(),
                     });
                 }
             }
@@ -190,6 +192,7 @@ impl Day0App {
                     todo_id: None,
                     completed: false,
                     secondary: false,
+                    icon: None,
                 });
                 (
                     live,
@@ -217,6 +220,7 @@ impl Day0App {
                     todo_id: Some(todo.id.clone()),
                     completed: todo.completed,
                     secondary: false,
+                    icon: None,
                 });
                 (
                     live,
@@ -825,6 +829,7 @@ impl Day0App {
             event_id: ev.id.clone(),
             title: ev.title.clone(),
             color: ev.color,
+            icon: ev.icon.clone(),
             col_start,
             col_span: col_end.saturating_sub(col_start) + 1,
             lane: 0,
@@ -904,9 +909,9 @@ impl Day0App {
         let solid = self.prefs.card_style == CardStyle::Solid;
         let cc = pal.card_styled(span.color, self.prefs.dark_mode, self.prefs.card_style);
         let auto_icon = if solid {
-            infer_event_icon(&span.title)
+            resolve_event_icon(span.icon.as_deref(), &span.title)
         } else {
-            None
+            span.icon.as_deref().and_then(event_icon_by_key)
         };
         let left_pct = span.col_start as f32 / day_count as f32;
         let width_pct = span.col_span as f32 / day_count as f32;
@@ -1286,12 +1291,12 @@ impl Day0App {
                 let specular_top =
                     gpui::white().alpha(if self.prefs.dark_mode { 0.22 } else { 0.34 });
 
-                // ── 样式二：纯色块（去左侧色条、高饱和饱满底色 + 深墨高对比文字、仅显标题 + 智能线条图标） ──
+                // ── 样式二：纯色块（去左侧色条、高饱和饱满底色 + 深墨高对比文字、仅显标题 + 自定义/智能线条图标） ──
                 if solid {
                     let auto_icon = if is_todo_block {
-                        None
+                        event.icon.as_deref().and_then(event_icon_by_key)
                     } else {
-                        infer_event_icon(&event.title)
+                        resolve_event_icon(event.icon.as_deref(), &event.title)
                     };
                     let fg = cc.title;
                     return div()
@@ -1549,6 +1554,8 @@ impl Day0App {
                         .into_any_element();
                 }
 
+                let classic_custom_icon = event.icon.as_deref().and_then(event_icon_by_key);
+
                 div()
                     .absolute()
                     .top(px(top))
@@ -1636,12 +1643,19 @@ impl Day0App {
                                     .flex_col()
                                     .justify_start()
                                     .when(compact, |el| {
-                                        // 紧致卡片（15–30m）复刻视频单行层次：加粗标题在前，柔和时刻紧随其后
+                                        // 紧致卡片（15–30m）复刻视频单行层次：可选自定义图标 + 加粗标题在前，柔和时刻紧随其后
                                         el.child(
                                             h_flex()
                                                 .w_full()
                                                 .items_center()
                                                 .gap_1p5()
+                                                .when_some(classic_custom_icon, |r, ic| {
+                                                    r.child(
+                                                        Icon::new(ic)
+                                                            .size(px(11.5))
+                                                            .text_color(cc.bar),
+                                                    )
+                                                })
                                                 .child(
                                                     div()
                                                         .min_w_0()
@@ -1736,6 +1750,15 @@ impl Day0App {
                                                                         .text_color(gpui::white()),
                                                                 )
                                                             }),
+                                                    )
+                                                })
+                                                .when_some(classic_custom_icon, |r, ic| {
+                                                    r.child(
+                                                        div().mt(px(2.0)).flex_shrink_0().child(
+                                                            Icon::new(ic)
+                                                                .size(px(12.0))
+                                                                .text_color(cc.bar),
+                                                        ),
                                                     )
                                                 })
                                                 .child(
