@@ -78,7 +78,7 @@ class Day0Controller extends ChangeNotifier {
       _bridge!.initDb(dbPath);
       _reloadSnapshot();
       timelineDays = prefs.daysCount.clamp(1, 7);
-      timelineHourHeight = prefs.hourHeight.clamp(26.0, 96.0);
+      timelineHourHeight = prefs.hourHeight.clamp(24.0, 108.0);
       initialized = true;
       _startClock();
       notifyListeners();

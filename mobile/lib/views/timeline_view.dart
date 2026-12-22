@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/physics.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -55,27 +56,50 @@ class _ActiveCardDrag {
   int get durationMins => (targetEndMin - targetStartMin).clamp(15, 24 * 60);
 }
 
+enum _PinchAxis { undecided, horizontalDays, verticalDensity }
+
 class _Day0TimelineViewState extends State<Day0TimelineView>
     with TickerProviderStateMixin {
   static const double _gutterW = 48.0;
   static const double _pillFullW = 44.0;
   static const double _pillFullH = 21.0;
+  static const double _minHourH = 24.0;
+  static const double _maxHourH = 108.0;
+  static const double _defaultHourH = 62.0;
+  static const double _bottomPad = 120.0;
 
   late final ScrollController _scrollCtrl;
   late final AnimationController _pillLaunchCtrl;
   late final AnimationController _pillRetractCtrl;
+  late final AnimationController _densitySpringCtrl;
   late final Ticker _springTicker;
   Duration _lastSpringElapsed = Duration.zero;
 
-  double _pinchStartHourH = 62.0;
+  // 原始多指双指捏合状态（绕开 SingleChildScrollView 垂直手势竞技场劫持，1:1 丝滑跟手）
+  final Map<int, Offset> _activePointers = {};
+  bool _pinchActive = false;
+  bool _wasMultiTouch = false;
+  _PinchAxis _pinchAxis = _PinchAxis.undecided;
+  double _liveHourH = _defaultHourH;
+  double _pinchStartHourH = _defaultHourH;
+  double _pinchStartSpan = 100.0;
+  double _pinchStartDx = 0.0;
+  double _pinchStartDy = 0.0;
   double _pinchFocalHour = 9.0;
+  double _pinchFocalLocalY = 200.0;
+  double _pinchVelocityH = 0.0;
+  DateTime? _lastPinchSampleAt;
   int _pinchStartDays = 1;
   bool _pinchWasClustered = false;
+  bool _pinchPassedDefault = false;
+  bool _pinchHitEdge = false;
+  bool _springAnchorFocal = false;
+  double? _pendingAnchorScroll;
   String? _zoomHudText;
+  bool _zoomHudIsDensity = false;
   Timer? _hudTimer;
   double _lastScrollOffset = 0.0;
-  double _horizDragAccum = 0.0;
-  double _vertDragAccum = 0.0;
+  double _horizSwipeAccum = 0.0;
 
   // 直接拖拽 / 底边拉长时长 + 液态时间胶囊状态（1:1 复刻桌面端与参考视频）
   _ActiveCardDrag? _cardDrag;
@@ -102,10 +126,11 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
   @override
   void initState() {
     super.initState();
-    final initOffset = (widget.controller.timelineHourHeight * 6.5).clamp(
-      0.0,
-      1400.0,
+    _liveHourH = widget.controller.timelineHourHeight.clamp(
+      _minHourH,
+      _maxHourH,
     );
+    final initOffset = (_liveHourH * 6.5).clamp(0.0, 1400.0);
     _scrollCtrl = ScrollController(initialScrollOffset: initOffset);
     _pillLaunchCtrl = AnimationController(
       vsync: this,
@@ -119,13 +144,30 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     )..addListener(() {
       if (mounted) setState(() {});
     });
+    _densitySpringCtrl = AnimationController.unbounded(vsync: this)
+      ..addListener(_onDensitySpringTick);
     _springTicker = createTicker(_onSpringTick);
+  }
+
+  @override
+  void didUpdateWidget(covariant Day0TimelineView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_pinchActive && !_densitySpringCtrl.isAnimating) {
+      final ctrlH = widget.controller.timelineHourHeight.clamp(
+        _minHourH,
+        _maxHourH,
+      );
+      if ((_liveHourH - ctrlH).abs() > 0.3) {
+        _liveHourH = ctrlH;
+      }
+    }
   }
 
   @override
   void dispose() {
     _hudTimer?.cancel();
     _springTicker.dispose();
+    _densitySpringCtrl.dispose();
     _pillLaunchCtrl.dispose();
     _pillRetractCtrl.dispose();
     _scrollCtrl.dispose();
@@ -178,6 +220,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     required Offset cardAnchorInGrid,
     required Offset cardTopLeftInGrid,
   }) {
+    if (_pinchActive || _wasMultiTouch) return;
     HapticFeedback.mediumImpact();
     _lastColW = colW;
     _dragOriginColIdx = colIdx;
@@ -566,12 +609,328 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     return null;
   }
 
-  void _flashZoomHud(String text) {
+  void _flashZoomHud(String text, {bool isDensity = false}) {
     _hudTimer?.cancel();
-    setState(() => _zoomHudText = text);
-    _hudTimer = Timer(const Duration(milliseconds: 900), () {
-      if (mounted) setState(() => _zoomHudText = null);
+    _zoomHudIsDensity = isDensity;
+    if (_zoomHudText != text) {
+      setState(() => _zoomHudText = text);
+    }
+    _hudTimer = Timer(
+      Duration(milliseconds: isDensity ? 680 : 900),
+      () {
+        if (mounted && !_pinchActive) {
+          setState(() => _zoomHudText = null);
+        }
+      },
+    );
+  }
+
+  String _formatDensityHud(double hourH) {
+    final ratio = (hourH / _defaultHourH).clamp(0.35, 2.0);
+    return '${ratio.toStringAsFixed(1)}×';
+  }
+
+  /// Apple 风格越界橡皮筋阻尼映射：超出 [24, 108] px/h 时柔和吃力不撞死墙，松手弹簧回弹。
+  static double _applyDensityRubberBand(double rawH) {
+    if (rawH < _minHourH) {
+      final excess = _minHourH - rawH;
+      return _minHourH - 5.5 * (1.0 - math.exp(-excess / 18.0));
+    }
+    if (rawH > _maxHourH) {
+      final excess = rawH - _maxHourH;
+      return _maxHourH + 18.0 * (1.0 - math.exp(-excess / 42.0));
+    }
+    return rawH;
+  }
+
+  void _syncScrollForHourHeight(double nextH, {required double focalLocalY}) {
+    if (!_scrollCtrl.hasClients) return;
+    final pos = _scrollCtrl.position;
+    final newMaxScroll = (nextH * 24.0 + _bottomPad - pos.viewportDimension)
+        .clamp(0.0, double.infinity);
+    final desired = (_pinchFocalHour * nextH - focalLocalY).clamp(
+      0.0,
+      newMaxScroll,
+    );
+    _pendingAnchorScroll = desired;
+    // 若当前 maxScrollExtent 已足够，立即同帧跳转；放大超出旧 maxScrollExtent 时在当帧布局后精确补位
+    if (desired <= pos.maxScrollExtent) {
+      _scrollCtrl.jumpTo(desired);
+    } else {
+      _scrollCtrl.jumpTo(pos.maxScrollExtent);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final target = _pendingAnchorScroll;
+        if (!mounted || target == null || !_scrollCtrl.hasClients) return;
+        final clamped = target.clamp(
+          0.0,
+          _scrollCtrl.position.maxScrollExtent,
+        );
+        if ((_scrollCtrl.offset - clamped).abs() > 0.4) {
+          _scrollCtrl.jumpTo(clamped);
+        }
+      });
+    }
+  }
+
+  void _onDensitySpringTick() {
+    if (!mounted) return;
+    final nextH = _densitySpringCtrl.value.clamp(
+      _minHourH - 6.0,
+      _maxHourH + 20.0,
+    );
+    setState(() {
+      _liveHourH = nextH;
+      if (_springAnchorFocal) {
+        _syncScrollForHourHeight(nextH, focalLocalY: _pinchFocalLocalY);
+      }
     });
+  }
+
+  void _animateHourHeightTo(
+    double targetH, {
+    double velocity = 0.0,
+    bool anchorFocal = true,
+    bool persistOnDone = true,
+  }) {
+    final clampedTarget = targetH.clamp(_minHourH, _maxHourH);
+    _springAnchorFocal = anchorFocal;
+    _densitySpringCtrl.stop();
+
+    if ((_liveHourH - clampedTarget).abs() < 0.25 && velocity.abs() < 4.0) {
+      setState(() {
+        _liveHourH = clampedTarget;
+        if (anchorFocal) {
+          _syncScrollForHourHeight(clampedTarget, focalLocalY: _pinchFocalLocalY);
+        }
+      });
+      if (persistOnDone) {
+        widget.controller.setTimelineZoom(
+          hourHeight: clampedTarget,
+          persist: true,
+        );
+      }
+      return;
+    }
+
+    // Apple 临界阻尼弹簧（零过冲、速度无缝衔接、随时可中断）
+    const spring = SpringDescription(mass: 1.0, stiffness: 320.0, damping: 35.8);
+    final sim = SpringSimulation(
+      spring,
+      _liveHourH,
+      clampedTarget,
+      velocity.clamp(-240.0, 240.0),
+    );
+    _densitySpringCtrl.animateWith(sim).whenCompleteOrCancel(() {
+      if (!mounted || _pinchActive) return;
+      _liveHourH = clampedTarget;
+      _pendingAnchorScroll = null;
+      if (persistOnDone) {
+        widget.controller.setTimelineZoom(
+          hourHeight: clampedTarget,
+          persist: true,
+        );
+      }
+      setState(() {});
+    });
+  }
+
+  void _beginRawPinch() {
+    final pts = _activePointers.values.take(2).toList();
+    if (pts.length < 2) return;
+    // 若正在弹性回弹或惯性滑行，立即可中断并从当前高度无缝接管
+    _densitySpringCtrl.stop();
+    final p1 = pts[0];
+    final p2 = pts[1];
+    final focal = (p1 + p2) * 0.5;
+    final dx = (p1.dx - p2.dx).abs();
+    final dy = (p1.dy - p2.dy).abs();
+    final span = (p1 - p2).distance.clamp(24.0, 2000.0);
+    final scrollOff = _scrollCtrl.hasClients ? _scrollCtrl.offset : 0.0;
+
+    setState(() {
+      _pinchActive = true;
+      _wasMultiTouch = true;
+      _pinchAxis = _PinchAxis.undecided;
+      _pinchStartHourH = _liveHourH.clamp(_minHourH, _maxHourH);
+      _pinchStartSpan = span;
+      _pinchStartDx = dx;
+      _pinchStartDy = dy;
+      _pinchFocalLocalY = focal.dy;
+      _pinchFocalHour = ((scrollOff + focal.dy) / _pinchStartHourH).clamp(
+        0.0,
+        24.0,
+      );
+      _pinchVelocityH = 0.0;
+      _lastPinchSampleAt = DateTime.now();
+      _pinchStartDays = widget.controller.timelineDays;
+      _pinchWasClustered = _pinchStartHourH <= 31.0;
+      _pinchPassedDefault = (_pinchStartHourH - _defaultHourH).abs() <= 2.5;
+      _pinchHitEdge = false;
+    });
+  }
+
+  void _updateRawPinch() {
+    if (!_pinchActive || _activePointers.length < 2) return;
+    final pts = _activePointers.values.take(2).toList();
+    final p1 = pts[0];
+    final p2 = pts[1];
+    final focal = (p1 + p2) * 0.5;
+    final currDx = (p1.dx - p2.dx).abs();
+    final currDy = (p1.dy - p2.dy).abs();
+    final currSpan = (p1 - p2).distance.clamp(16.0, 2000.0);
+    final c = widget.controller;
+
+    // 1. 基于真实像素跨度增量锁定主轴（彻底消除窄横距除法放大误判，斜向自然捏合直入纵向密度缩放）
+    if (_pinchAxis == _PinchAxis.undecided) {
+      final dSpanX = (currDx - _pinchStartDx).abs();
+      final dSpanY = (currDy - _pinchStartDy).abs();
+      final dSpanTotal = (currSpan - _pinchStartSpan).abs();
+      if (dSpanTotal < 8.0 && dSpanX < 10.0 && dSpanY < 10.0) {
+        return;
+      }
+      final isHorizontal =
+          dSpanX > dSpanY * 1.25 && math.max(currDx, _pinchStartDx) > 36.0;
+      _pinchAxis = isHorizontal
+          ? _PinchAxis.horizontalDays
+          : _PinchAxis.verticalDensity;
+      // 锁轴瞬间重标定基准跨度，消除过死区后的初始 8px 阶跃
+      _pinchStartSpan = currSpan.clamp(24.0, 2000.0);
+      _pinchStartHourH = _liveHourH.clamp(_minHourH, _maxHourH);
+      final scrollOff = _scrollCtrl.hasClients ? _scrollCtrl.offset : 0.0;
+      _pinchFocalLocalY = focal.dy;
+      _pinchFocalHour = ((scrollOff + focal.dy) / _pinchStartHourH).clamp(
+        0.0,
+        24.0,
+      );
+      _lastPinchSampleAt = DateTime.now();
+      return;
+    }
+
+    if (_pinchAxis == _PinchAxis.horizontalDays) {
+      // 横向双指捏合：连续变天数 1 ↔ 7（向内捏显示更多天，向外张开聚焦更少天）
+      final scale = (currSpan / _pinchStartSpan).clamp(0.25, 4.0);
+      final rawDays = (_pinchStartDays / scale).round();
+      final nextDays = rawDays.clamp(1, 7);
+      if (nextDays != c.timelineDays) {
+        HapticFeedback.selectionClick();
+        c.setTimelineZoom(days: nextDays);
+        _flashZoomHud(widget.txt.daysBadge(nextDays));
+      }
+      return;
+    }
+
+    // 纵向 / 斜向双指捏合：以两指间实时焦点时刻为钉点 1:1 丝滑缩放每小时密度（含橡皮筋越界阻尼 + 焦点随指微移）
+    final scale = (currSpan / _pinchStartSpan).clamp(0.20, 5.0);
+    final rawH = _pinchStartHourH * scale;
+    final nextH = _applyDensityRubberBand(rawH);
+
+    // 计算平滑指尖缩放速度（用于松手微惯性滑行）
+    final now = DateTime.now();
+    if (_lastPinchSampleAt != null) {
+      final dt = now.difference(_lastPinchSampleAt!).inMicroseconds / 1e6;
+      if (dt > 0.002 && dt < 0.12) {
+        final instVel = (nextH - _liveHourH) / dt;
+        _pinchVelocityH = _pinchVelocityH * 0.55 + instVel * 0.45;
+      }
+    }
+    _lastPinchSampleAt = now;
+
+    // 触感反馈：越过 31px 聚簇折叠线轻震、掠过 1.0× 标准密度轻嗒、触及上下极值柔和提示
+    final nowClustered = nextH <= 31.0;
+    if (nowClustered != _pinchWasClustered) {
+      _pinchWasClustered = nowClustered;
+      HapticFeedback.lightImpact();
+    }
+    final nearDefault = (nextH - _defaultHourH).abs() <= 2.2;
+    if (nearDefault && !_pinchPassedDefault) {
+      _pinchPassedDefault = true;
+      HapticFeedback.selectionClick();
+    } else if (!nearDefault && (nextH - _defaultHourH).abs() > 5.0) {
+      _pinchPassedDefault = false;
+    }
+    final atEdge = rawH < _minHourH || rawH > _maxHourH;
+    if (atEdge && !_pinchHitEdge) {
+      _pinchHitEdge = true;
+      HapticFeedback.selectionClick();
+    } else if (!atEdge) {
+      _pinchHitEdge = false;
+    }
+
+    _pinchFocalLocalY = focal.dy;
+    setState(() {
+      _liveHourH = nextH;
+      _syncScrollForHourHeight(nextH, focalLocalY: focal.dy);
+    });
+    _flashZoomHud(_formatDensityHud(nextH), isDensity: true);
+  }
+
+  void _endRawPinch() {
+    if (!_pinchActive) return;
+    final axis = _pinchAxis;
+    final vel = _pinchVelocityH;
+    _pinchActive = false;
+    _pinchAxis = _PinchAxis.undecided;
+    _pinchVelocityH = 0.0;
+
+    final c = widget.controller;
+    if (axis == _PinchAxis.verticalDensity) {
+      // 若越界则弹簧回弹至极值；在有效范围内松手带温和微惯性滑停（并轻吸至 1.0× 附近防微偏）
+      double targetH;
+      if (_liveHourH < _minHourH) {
+        targetH = _minHourH;
+      } else if (_liveHourH > _maxHourH) {
+        targetH = _maxHourH;
+      } else {
+        targetH = (_liveHourH + vel * 0.045).clamp(_minHourH, _maxHourH);
+        if ((targetH - _defaultHourH).abs() < 2.4 && vel.abs() < 35.0) {
+          targetH = _defaultHourH;
+        }
+      }
+      _animateHourHeightTo(
+        targetH,
+        velocity: vel.clamp(-160.0, 160.0),
+        anchorFocal: true,
+        persistOnDone: true,
+      );
+      _hudTimer?.cancel();
+      _hudTimer = Timer(const Duration(milliseconds: 620), () {
+        if (mounted && !_pinchActive) {
+          setState(() => _zoomHudText = null);
+        }
+      });
+    } else if (axis == _PinchAxis.horizontalDays) {
+      c.setTimelineZoom(days: c.timelineDays, persist: true);
+      setState(() {});
+    } else {
+      setState(() {});
+    }
+  }
+
+  void _onRawPointerDown(PointerDownEvent e) {
+    if (_cardDrag != null) return;
+    _activePointers[e.pointer] = e.localPosition;
+    if (_activePointers.length >= 2 && !_pinchActive) {
+      _beginRawPinch();
+    }
+  }
+
+  void _onRawPointerMove(PointerMoveEvent e) {
+    if (!_activePointers.containsKey(e.pointer)) return;
+    _activePointers[e.pointer] = e.localPosition;
+    if (_pinchActive && _activePointers.length >= 2) {
+      _updateRawPinch();
+    }
+  }
+
+  void _onRawPointerUpOrCancel(PointerEvent e) {
+    _activePointers.remove(e.pointer);
+    if (_pinchActive && _activePointers.length < 2) {
+      _endRawPinch();
+    }
+    if (_activePointers.isEmpty && _wasMultiTouch) {
+      // 等全部手指彻底离屏再解锁滚动与单指横滑，杜绝松双指最后 30ms 误触发滚动/切天
+      setState(() => _wasMultiTouch = false);
+    }
   }
 
   List<DateTime> _visibleDays() {
@@ -588,77 +947,25 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     c.selectDate(c.selectedDate.add(Duration(days: delta * step)));
   }
 
-  void _onScaleStart(ScaleStartDetails details) {
-    _pinchStartHourH = widget.controller.timelineHourHeight;
-    final scrollOff = _scrollCtrl.hasClients ? _scrollCtrl.offset : 0.0;
-    _pinchFocalHour =
-        ((scrollOff + details.localFocalPoint.dy) / _pinchStartHourH).clamp(
-          0.0,
-          24.0,
-        );
-    _pinchStartDays = widget.controller.timelineDays;
-    _pinchWasClustered = _pinchStartHourH <= 31.0;
-    _horizDragAccum = 0.0;
-    _vertDragAccum = 0.0;
+  void _onHorizontalSwipeStart(DragStartDetails details) {
+    _horizSwipeAccum = 0.0;
   }
 
-  void _onScaleUpdate(ScaleUpdateDetails details) {
-    final c = widget.controller;
-    if (details.pointerCount >= 2) {
-      final vDelta = (details.verticalScale - 1.0).abs();
-      final hDelta = (details.horizontalScale - 1.0).abs();
-
-      if (hDelta > vDelta * 1.15 && hDelta > 0.06) {
-        // 横向双指捏合：连续变天数 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7
-        // 向内捏（scale < 1）显示更多天，向外张开（scale > 1）聚焦更少天
-        final rawDays = (_pinchStartDays / details.horizontalScale).round();
-        final nextDays = rawDays.clamp(1, 7);
-        if (nextDays != c.timelineDays) {
-          HapticFeedback.selectionClick();
-          c.setTimelineZoom(days: nextDays);
-          _flashZoomHud(widget.txt.daysBadge(nextDays));
-        }
-      } else if (vDelta > 0.04) {
-        // 纵向双指捏合：以两指焦点时刻为锚点实时缩放每小时高度，跨过 31px 触发动态聚簇微震
-        final nextH = (_pinchStartHourH * details.verticalScale).clamp(
-          24.0,
-          108.0,
-        );
-        final nowClustered = nextH <= 31.0;
-        if (nowClustered != _pinchWasClustered) {
-          _pinchWasClustered = nowClustered;
-          HapticFeedback.lightImpact();
-        }
-        c.setTimelineZoom(hourHeight: nextH);
-        if (_scrollCtrl.hasClients) {
-          final maxScroll = _scrollCtrl.position.maxScrollExtent;
-          final anchored =
-              (_pinchFocalHour * nextH - details.localFocalPoint.dy).clamp(
-                0.0,
-                maxScroll,
-              );
-          _scrollCtrl.jumpTo(anchored);
-        }
-      }
-    } else if (details.pointerCount == 1) {
-      _horizDragAccum += details.focalPointDelta.dx;
-      _vertDragAccum += details.focalPointDelta.dy.abs();
-    }
+  void _onHorizontalSwipeUpdate(DragUpdateDetails details) {
+    if (_cardDrag != null || _pinchActive || _wasMultiTouch) return;
+    _horizSwipeAccum += details.delta.dx;
   }
 
-  void _onScaleEnd(ScaleEndDetails details) {
-    final c = widget.controller;
-    if (_horizDragAccum.abs() > 64.0 &&
-        _horizDragAccum.abs() > _vertDragAccum * 1.35) {
-      _shiftDays(_horizDragAccum < 0 ? 1 : -1);
+  void _onHorizontalSwipeEnd(DragEndDetails details) {
+    final dx = _horizSwipeAccum;
+    _horizSwipeAccum = 0.0;
+    if (_cardDrag != null || _pinchActive || _wasMultiTouch) return;
+    final vx = details.primaryVelocity ?? 0.0;
+    if (vx.abs() > 240.0) {
+      _shiftDays(vx < 0 ? 1 : -1);
+    } else if (dx.abs() > 58.0) {
+      _shiftDays(dx < 0 ? 1 : -1);
     }
-    _horizDragAccum = 0.0;
-    _vertDragAccum = 0.0;
-    c.setTimelineZoom(
-      days: c.timelineDays,
-      hourHeight: c.timelineHourHeight,
-      persist: true,
-    );
   }
 
   bool _onScrollNotification(ScrollNotification n) {
@@ -680,7 +987,8 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     final pal = widget.pal;
     final txt = widget.txt;
     final days = _visibleDays();
-    final hourH = c.timelineHourHeight;
+    final hourH = _liveHourH;
+    final densityLive = _pinchActive || _densitySpringCtrl.isAnimating;
     final picking = c.nlPicking;
 
     return LayoutBuilder(
@@ -689,7 +997,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
         final colW = gridW / days.length;
         final layout = c.layoutAdaptive(
           days: days,
-          hourHeight: hourH,
+          hourHeight: hourH.clamp(_minHourH, _maxHourH),
           colWidth: colW,
         );
         final allDayH = layout.allDayLanes > 0
@@ -753,88 +1061,105 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
                 if (allDayH > 0)
                   _buildAllDayStrip(days, layout, allDayH, colW, pal, txt),
                 Divider(height: 1, thickness: 0.7, color: pal.gridLine),
-                // 3. 24 小时可缩放时间网格（双向双指捏合 + 滚动自动收起底栏 + 液态时间胶囊跨列顶层）
+                // 3. 24 小时可缩放时间网格（原始多指双向捏合：纵向密度 1:1 丝滑缩放 + 横向 1–7 天 + 滚动自动收隐底栏）
                 Expanded(
-                  child: GestureDetector(
+                  child: Listener(
                     behavior: HitTestBehavior.translucent,
-                    onScaleStart: _cardDrag == null ? _onScaleStart : null,
-                    onScaleUpdate: _cardDrag == null ? _onScaleUpdate : null,
-                    onScaleEnd: _cardDrag == null ? _onScaleEnd : null,
-                    child: NotificationListener<ScrollNotification>(
-                      onNotification: _onScrollNotification,
-                      child: SingleChildScrollView(
-                        controller: _scrollCtrl,
-                        physics: _cardDrag != null
-                            ? const NeverScrollableScrollPhysics()
-                            : const BouncingScrollPhysics(
-                                parent: AlwaysScrollableScrollPhysics(),
-                              ),
-                        padding: const EdgeInsets.only(bottom: 120),
-                        child: SizedBox(
-                          height: hourH * 24.0,
-                          child: Stack(
-                            clipBehavior: Clip.none,
-                            children: [
-                              Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  _buildTimeGutter(
-                                    hourH,
-                                    pal,
-                                    pillFade: pillFade,
-                                  ),
-                                  Expanded(
-                                    child: Stack(
-                                      clipBehavior: Clip.none,
-                                      children: [
-                                        Row(
-                                          children: [
-                                            for (var i = 0; i < days.length; i++)
-                                              Expanded(
-                                                child: _buildDayColumn(
-                                                  day: days[i],
-                                                  days: days,
-                                                  colIdx: i,
-                                                  colW: colW,
-                                                  hourH: hourH,
-                                                  blocks: perDayBlocks[i],
-                                                  picking: picking,
-                                                  pal: pal,
-                                                  txt: txt,
-                                                ),
-                                              ),
-                                          ],
-                                        ),
-                                        // 自然语言选位态：选中候选块身旁的 ✓ / ✕ 约束核对浮卡
-                                        if (picking)
-                                          _buildNlChecklistOverlay(
-                                            days,
-                                            colW,
-                                            hourH,
-                                            pal,
-                                            txt,
-                                          ),
-                                      ],
+                    onPointerDown: _onRawPointerDown,
+                    onPointerMove: _onRawPointerMove,
+                    onPointerUp: _onRawPointerUpOrCancel,
+                    onPointerCancel: _onRawPointerUpOrCancel,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onHorizontalDragStart:
+                          (_cardDrag == null && !_pinchActive && !_wasMultiTouch)
+                          ? _onHorizontalSwipeStart
+                          : null,
+                      onHorizontalDragUpdate:
+                          (_cardDrag == null && !_pinchActive && !_wasMultiTouch)
+                          ? _onHorizontalSwipeUpdate
+                          : null,
+                      onHorizontalDragEnd:
+                          (_cardDrag == null && !_pinchActive && !_wasMultiTouch)
+                          ? _onHorizontalSwipeEnd
+                          : null,
+                      child: NotificationListener<ScrollNotification>(
+                        onNotification: _onScrollNotification,
+                        child: SingleChildScrollView(
+                          controller: _scrollCtrl,
+                          physics: (_cardDrag != null || _pinchActive || _wasMultiTouch)
+                              ? const NeverScrollableScrollPhysics()
+                              : const BouncingScrollPhysics(
+                                  parent: AlwaysScrollableScrollPhysics(),
+                                ),
+                          padding: const EdgeInsets.only(bottom: _bottomPad),
+                          child: SizedBox(
+                            height: hourH * 24.0,
+                            child: Stack(
+                              clipBehavior: Clip.none,
+                              children: [
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    _buildTimeGutter(
+                                      hourH,
+                                      pal,
+                                      pillFade: pillFade,
                                     ),
-                                  ),
-                                ],
-                              ),
-                              // 顶层跨列液态时间胶囊（近距凹弧拉丝桥 ↔ 远距离体弧线飞回/弹射）
-                              if (pillFrame != null && pillColors != null)
-                                Positioned.fill(
-                                  child: IgnorePointer(
-                                    child: CustomPaint(
-                                      painter: LiquidTimePillPainter(
-                                        frame: pillFrame,
-                                        pillBg: pillColors.bg,
-                                        pillFg: pillColors.fg,
-                                        specular: pillColors.specular,
-                                        dark: pal.dark,
+                                    Expanded(
+                                      child: Stack(
+                                        clipBehavior: Clip.none,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              for (var i = 0; i < days.length; i++)
+                                                Expanded(
+                                                  child: _buildDayColumn(
+                                                    day: days[i],
+                                                    days: days,
+                                                    colIdx: i,
+                                                    colW: colW,
+                                                    hourH: hourH,
+                                                    densityLive: densityLive,
+                                                    blocks: perDayBlocks[i],
+                                                    picking: picking,
+                                                    pal: pal,
+                                                    txt: txt,
+                                                  ),
+                                                ),
+                                            ],
+                                          ),
+                                          // 自然语言选位态：选中候选块身旁的 ✓ / ✕ 约束核对浮卡
+                                          if (picking)
+                                            _buildNlChecklistOverlay(
+                                              days,
+                                              colW,
+                                              hourH,
+                                              pal,
+                                              txt,
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                // 顶层跨列液态时间胶囊（近距凹弧拉丝桥 ↔ 远距离体弧线飞回/弹射）
+                                if (pillFrame != null && pillColors != null)
+                                  Positioned.fill(
+                                    child: IgnorePointer(
+                                      child: CustomPaint(
+                                        painter: LiquidTimePillPainter(
+                                          frame: pillFrame,
+                                          pillBg: pillColors.bg,
+                                          pillFg: pillColors.fg,
+                                          specular: pillColors.specular,
+                                          dark: pal.dark,
+                                        ),
                                       ),
                                     ),
                                   ),
-                                ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -862,7 +1187,11 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
                   child: _zoomHudText == null
                       ? const SizedBox.shrink(key: ValueKey('hud-empty'))
                       : Container(
-                          key: ValueKey('hud-$_zoomHudText'),
+                          key: ValueKey(
+                            _zoomHudIsDensity
+                                ? 'hud-density'
+                                : 'hud-$_zoomHudText',
+                          ),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 4,
@@ -878,13 +1207,29 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
                               ),
                             ],
                           ),
-                          child: Text(
-                            _zoomHudText!,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: pal.bgWindow,
-                            ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (_zoomHudIsDensity) ...[
+                                Icon(
+                                  Icons.unfold_more_rounded,
+                                  size: 13,
+                                  color: pal.bgWindow.withValues(alpha: 0.85),
+                                ),
+                                const SizedBox(width: 3),
+                              ],
+                              Text(
+                                _zoomHudText!,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: pal.bgWindow,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                 ),
@@ -1146,7 +1491,8 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
   }) {
     final c = widget.controller;
     final nowTop = (c.nowMins / 60.0) * hourH;
-    final showEveryOther = hourH < 32.0;
+    // 随密度压缩平滑淡隐奇数整点（37 → 27 px/h），零突兀闪烁
+    final oddHourFade = ((hourH - 27.0) / 10.0).clamp(0.0, 1.0);
 
     double fadeForY(double y, {double maxFade = 0.94}) {
       if (pillFade == null) return 1.0;
@@ -1162,12 +1508,13 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
         clipBehavior: Clip.none,
         children: [
           for (var h = 1; h < 24; h++)
-            if (!showEveryOther || h % 2 == 0)
+            if (h.isEven || oddHourFade > 0.02)
               Positioned(
                 top: h * hourH - 6.5,
                 right: 6,
                 child: Opacity(
-                  opacity: fadeForY(h * hourH),
+                  opacity:
+                      fadeForY(h * hourH) * (h.isEven ? 1.0 : oddHourFade),
                   child: Text(
                     '$h:00',
                     style: TextStyle(
@@ -1215,6 +1562,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     required int colIdx,
     required double colW,
     required double hourH,
+    required bool densityLive,
     required List<AdaptiveGridBlock> blocks,
     required bool picking,
     required Day0Palette pal,
@@ -1247,7 +1595,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
 
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
-      onDoubleTapDown: picking
+      onDoubleTapDown: (picking || _pinchActive || _wasMultiTouch)
           ? null
           : (d) {
               final rawMin = (d.localPosition.dy / hourH) * 60.0;
@@ -1255,7 +1603,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
               HapticFeedback.lightImpact();
               widget.onCreateAtSlot(day, start, (start + 60).clamp(15, 24 * 60));
             },
-      onLongPressStart: picking
+      onLongPressStart: (picking || _pinchActive || _wasMultiTouch)
           ? null
           : (d) {
               final rawMin = (d.localPosition.dy / hourH) * 60.0;
@@ -1273,7 +1621,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
         child: Stack(
           clipBehavior: Clip.none,
           children: [
-            // 24 条极细小时分隔线
+            // 24 条极细小时分隔线（拉高密度 > 78px/h 时平滑浮现极淡半小时辅助线）
             for (var h = 1; h < 24; h++)
               Positioned(
                 top: h * hourH,
@@ -1281,6 +1629,19 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
                 right: 0,
                 child: Container(height: 0.65, color: pal.gridLine),
               ),
+            if (hourH > 78.0)
+              for (var h = 0; h < 24; h++)
+                Positioned(
+                  top: (h + 0.5) * hourH,
+                  left: 0,
+                  right: 0,
+                  child: Container(
+                    height: 0.5,
+                    color: pal.gridLine.withValues(
+                      alpha: (((hourH - 78.0) / 18.0).clamp(0.0, 1.0)) * 0.48,
+                    ),
+                  ),
+                ),
             // 真实日程块 / 双向缩放动态聚合灰卡
             for (final blk in orderedBlocks)
               _buildAdaptiveBlock(
@@ -1290,6 +1651,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
                 colIdx: colIdx,
                 colW: colW,
                 hourH: hourH,
+                densityLive: densityLive,
                 picking: picking,
                 pal: pal,
                 txt: txt,
@@ -1334,6 +1696,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     required int colIdx,
     required double colW,
     required double hourH,
+    required bool densityLive,
     required bool picking,
     required Day0Palette pal,
     required UiText txt,
@@ -1361,12 +1724,31 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
           onTap: () {
             HapticFeedback.lightImpact();
             if (blk.clusterEvents.isNotEmpty) {
-              // 点灰卡：若处于窄列直接聚焦到该日展开；若已是单日则弹开首位日程或拉大小时高度
+              // 点灰卡：若处于窄列直接聚焦到该日并平滑展开密度；若已是单日则弹簧拉大小时高度
               if (c.timelineDays > 1) {
                 c.selectDate(day);
-                c.setTimelineZoom(days: 1, hourHeight: 62.0, persist: true);
-              } else if (c.timelineHourHeight <= 34.0) {
-                c.setTimelineZoom(hourHeight: 62.0, persist: true);
+                c.setTimelineZoom(days: 1, persist: true);
+                if (_liveHourH < 54.0) {
+                  _pinchFocalHour =
+                      ((blk.startMin + blk.endMin) * 0.5 / 60.0).clamp(
+                        0.0,
+                        24.0,
+                      );
+                  _pinchFocalLocalY = _scrollCtrl.hasClients
+                      ? (_scrollCtrl.position.viewportDimension * 0.36)
+                      : 200.0;
+                  _animateHourHeightTo(_defaultHourH);
+                }
+              } else if (_liveHourH <= 34.0) {
+                _pinchFocalHour =
+                    ((blk.startMin + blk.endMin) * 0.5 / 60.0).clamp(
+                      0.0,
+                      24.0,
+                    );
+                _pinchFocalLocalY = _scrollCtrl.hasClients
+                    ? (_scrollCtrl.position.viewportDimension * 0.36)
+                    : 200.0;
+                _animateHourHeightTo(_defaultHourH);
               } else {
                 c.openPeek(blk.clusterEvents.first, day);
               }
@@ -1494,12 +1876,16 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     final durLabel = formatDurationShort(ev.durationMins);
     final specularTop = Colors.white.withValues(alpha: pal.dark ? 0.22 : 0.34);
 
+    final posAnimDur = densityLive
+        ? Duration.zero
+        : Duration(milliseconds: isDragging ? 80 : 240);
+
     // 样式二：纯色块（无左侧色条、高饱和纯色 + 深墨字 + 仅显标题 + 自动线框图标 + 长按拖拽/底边拉长）
     if (solid) {
       final autoIcon = inferEventIcon(ev.title);
       return AnimatedPositioned(
         key: ValueKey('ev-${ev.id}'),
-        duration: Duration(milliseconds: isDragging ? 80 : 240),
+        duration: posAnimDur,
         curve: Curves.easeOutCubic,
         top: top,
         left: left,
@@ -1667,7 +2053,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     // 样式一：柔和 Calico（浅粉彩底 + 左侧内嵌圆角胶囊色条 + 长按拖拽换时 + 底边拉长时长）
     return AnimatedPositioned(
       key: ValueKey('ev-${ev.id}'),
-      duration: Duration(milliseconds: isDragging ? 80 : 240),
+      duration: posAnimDur,
       curve: Curves.easeOutCubic,
       top: top,
       left: left,
