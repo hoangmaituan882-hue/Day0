@@ -24,7 +24,7 @@ use crate::ui::app::{Day0App, TIME_GUTTER_W};
 use crate::ui::drag::{DragKind, DragSession};
 use crate::ui::i18n::UiText;
 use crate::ui::liquid_pill::{
-    ActivePillTarget, rebalance_preferred_right, render_liquid_pill_overlay,
+    ActivePillTarget, CardEdgeGeom, rebalance_preferred_right, render_liquid_pill_overlay,
 };
 use crate::ui::nl_composer::{NlMode, candidate_tier_colors};
 
@@ -254,6 +254,16 @@ impl Day0App {
 
         let mut any_animating = false;
         let mut active_pill_target: Option<ActivePillTarget> = None;
+        let mut retract_live_edge: Option<CardEdgeGeom> = None;
+        let solid_style = self.prefs.card_style == CardStyle::Solid;
+        let retract_key = self
+            .liquid_pill
+            .retracting_key()
+            .map(|(id, d)| (id.to_string(), d));
+        let retract_was_bottom = matches!(
+            &self.liquid_pill,
+            crate::ui::liquid_pill::LiquidPillState::Retracting { edge, .. } if edge.is_bottom
+        );
         let mut per_day_blocks: Vec<Vec<(PlacedGridBlock, AnimatedPlacedBlock)>> =
             Vec::with_capacity(days.len());
 
@@ -296,11 +306,10 @@ impl Day0App {
                         if moving {
                             any_animating = true;
                         }
+                        let card_pad_x = if solid_style { 2.0 } else { 2.5 };
+                        let card_left_x =
+                            TIME_GUTTER_W + col_idx as f32 * col_w + l * col_w + card_pad_x;
                         if is_active {
-                            let card_left_x = TIME_GUTTER_W + col_idx as f32 * col_w + l * col_w + 2.5;
-                            // 胶囊中心对准精确顶/底边线，卡片锚点微收 5.5px 形成优雅弧肩液态颈（`z1_ooze_start`）
-                            let card_top_y = t + 5.5;
-                            let card_bot_y = (t + h - 5.5).max(card_top_y);
                             let anchor_min = if is_resize_bottom {
                                 event.end_min
                             } else {
@@ -313,16 +322,27 @@ impl Day0App {
                             };
                             active_pill_target = Some(ActivePillTarget {
                                 target_y: target_edge_y,
-                                card_anchor_x: card_left_x,
-                                card_anchor_y: if is_resize_bottom {
-                                    card_bot_y
-                                } else {
-                                    card_top_y
+                                edge: CardEdgeGeom {
+                                    card_left: card_left_x,
+                                    card_top: t,
+                                    card_bot: t + h,
+                                    solid: solid_style,
+                                    is_bottom: is_resize_bottom,
                                 },
-                                card_top_left_x: card_left_x,
-                                card_top_left_y: card_top_y,
+                                target_key: (event.id.clone(), day),
                                 minutes: anchor_min,
                                 color: event.color,
+                            });
+                        } else if retract_key
+                            .as_ref()
+                            .is_some_and(|(rid, rday)| rid == &event.id && *rday == day)
+                        {
+                            retract_live_edge = Some(CardEdgeGeom {
+                                card_left: card_left_x,
+                                card_top: t,
+                                card_bot: t + h,
+                                solid: solid_style,
+                                is_bottom: retract_was_bottom,
                             });
                         }
                         (l, w, t, h, is_active)
@@ -347,9 +367,12 @@ impl Day0App {
             per_day_blocks.push(animated_col);
         }
 
-        let pill_frame =
-            self.liquid_pill
-                .evaluate_frame(active_pill_target, TIME_GUTTER_W * 0.5, dt);
+        let pill_frame = self.liquid_pill.evaluate_frame(
+            active_pill_target,
+            retract_live_edge,
+            TIME_GUTTER_W * 0.5,
+            dt,
+        );
         if pill_frame.is_some_and(|f| f.still_animating) {
             any_animating = true;
         }
@@ -1158,9 +1181,10 @@ impl Day0App {
                                 .w_full()
                                 .h_full()
                                 .rounded(px(6.5))
-                                .bg(if is_active_drag { cc.bg_hover } else { cc.bg })
-                                .when(is_editing || is_active_drag, |el| {
-                                    el.border_1().border_color(cc.title.alpha(0.58))
+                                // 拖拽期保持与液态胶囊完全一致的 cc.bg 纯色体且去外黑框，使液态桥与卡片零色差无缝融为一体
+                                .bg(cc.bg)
+                                .when(is_editing && !is_active_drag, |el| {
+                                    el.border_1().border_color(cc.border.alpha(0.68))
                                 })
                                 .when(is_active_drag, |el| el.shadow_lg())
                                 .when(is_editing && !is_active_drag, |el| el.shadow_md())
@@ -1377,8 +1401,11 @@ impl Day0App {
                             .rounded(px(6.5))
                             .bg(if is_active_drag { cc.bg_hover } else { cc.bg })
                             .border_1()
-                            .border_color(if is_editing || is_active_drag {
+                            // 拖拽期外框维持柔和同色系底边（不画深色双竖线），让液态桥顺滑融接左侧 3px 竖色条
+                            .border_color(if is_editing && !is_active_drag {
                                 cc.bar
+                            } else if is_active_drag {
+                                cc.border.alpha(0.82)
                             } else {
                                 cc.border.alpha(0.55)
                             })

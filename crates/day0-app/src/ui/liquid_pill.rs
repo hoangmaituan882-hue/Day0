@@ -20,7 +20,6 @@ pub fn rebalance_preferred_right(
     let Some(pref_id) = prefer_right_id else {
         return;
     };
-    // 找到包含 pref_id 的连通重叠簇
     let Some(pref_idx) = blocks.iter().position(|b| match &b.kind {
         day0_core::layout::GridBlockKind::Event { event } => event.id == pref_id,
         _ => false,
@@ -37,7 +36,6 @@ pub fn rebalance_preferred_right(
         return;
     }
 
-    // 找出与 pref_idx 属于同一重叠簇的索引集合（通过区间连通扩展）
     let mut in_cluster = vec![false; blocks.len()];
     in_cluster[pref_idx] = true;
     loop {
@@ -61,7 +59,6 @@ pub fn rebalance_preferred_right(
         }
     }
 
-    // 将静止事件按贪心算法优先塞入左侧 0..(total_cols - 1) 列，pref_idx 固定置最右列
     let mut others: Vec<usize> = (0..blocks.len())
         .filter(|&i| in_cluster[i] && i != pref_idx)
         .collect();
@@ -88,7 +85,6 @@ pub fn rebalance_preferred_right(
             blocks[idx].sub_col = col;
         }
     } else {
-        // 回退：至少将 cur_col 与 target_col 互换，确保被拖卡落到最右列
         for (i, blk) in blocks.iter_mut().enumerate() {
             if !in_cluster[i] {
                 continue;
@@ -162,7 +158,6 @@ pub struct CardFlowAnimator {
 }
 
 impl CardFlowAnimator {
-    /// 计算并步进指定卡片的弹簧几何；返回 `(left_pct, width_pct, top, height, still_animating)`。
     #[allow(clippy::too_many_arguments)]
     pub fn step_card(
         &mut self,
@@ -177,9 +172,10 @@ impl CardFlowAnimator {
         let entry = self
             .map
             .entry(key)
-            .or_insert_with(|| CardSpringGeom::snapped(target_left, target_width, target_top, target_height));
+            .or_insert_with(|| {
+                CardSpringGeom::snapped(target_left, target_width, target_top, target_height)
+            });
 
-        // 水平列避让（left / width）：柔和苹果临界阻尼弹簧（约 280ms 落稳）
         let moving_l = step_critically_damped(
             &mut entry.left_pct,
             &mut entry.left_vel,
@@ -195,7 +191,6 @@ impl CardFlowAnimator {
             dt,
         );
 
-        // 纵向位置与高度：被拖拽卡高刚度水银滑移（平滑消除生硬 15m 阶梯跳变），非拖拽卡柔和跟进
         let omega_v = if is_dragged { 30.0 } else { 22.0 };
         let moving_t = step_critically_damped(
             &mut entry.top,
@@ -237,37 +232,86 @@ impl CardFlowAnimator {
     }
 }
 
+/// 卡片左缘精确几何（用于 G1 相切液态桥融接、防越界裁切以及弧线飞回时的深度没入坐标）。
+#[derive(Clone, Copy, Debug)]
+pub struct CardEdgeGeom {
+    /// 卡片外框左边缘（网格内容坐标系）
+    pub card_left: f32,
+    /// 卡片外框顶边缘
+    pub card_top: f32,
+    /// 卡片外框底边缘
+    pub card_bot: f32,
+    /// 当前卡片样式是否为纯色块 (`CardStyle::Solid`)
+    pub solid: bool,
+    /// 附着端是否为底角（拉伸底边/向下拖拉新建时为 true；移动/拉伸顶边为 false）
+    pub is_bottom: bool,
+}
+
+impl CardEdgeGeom {
+    /// 液态桥在卡片侧的实际水平切入壁面坐标：
+    /// - 纯色块：卡片外框左壁 `card_left`
+    /// - 经典卡片：左侧 3px 圆角竖色条左壁 `card_left + 4.0`
+    #[inline]
+    pub fn wall_x(self) -> f32 {
+        if self.solid {
+            self.card_left
+        } else {
+            self.card_left + 4.0
+        }
+    }
+
+    /// 液态水滴完全没入卡片内部（彻底隐没于同色体中）的吸收中心点。
+    #[inline]
+    pub fn absorb_point(self) -> (f32, f32) {
+        let x = if self.solid {
+            self.card_left + 7.5
+        } else {
+            self.card_left + 5.5
+        };
+        let inset = if self.solid { 7.0 } else { 5.5 };
+        let lo = (self.card_top + inset).min((self.card_top + self.card_bot) * 0.5);
+        let hi = (self.card_bot - inset).max((self.card_top + self.card_bot) * 0.5);
+        let y = if self.is_bottom { hi } else { lo };
+        (x, y)
+    }
+
+    /// 液态桥视觉中心高度（卡片顶角或底角内缩圆角半径处）。
+    #[inline]
+    pub fn corner_y(self) -> f32 {
+        let inset = if self.solid { 6.5 } else { 5.5 };
+        let lo = (self.card_top + inset).min((self.card_top + self.card_bot) * 0.5);
+        let hi = (self.card_bot - inset).max((self.card_top + self.card_bot) * 0.5);
+        if self.is_bottom { hi } else { lo }
+    }
+}
+
 /// 液态时间胶囊物理状态机：
-/// - 拖拽激活：水滴从卡片角（左上 / 左下）挤出或弹射飞抵时间轴，近距保留凹弧液态拉丝桥，远距断颈独立悬停；
-/// - 释放瞬间：文字速隐、水滴收缩，近距沿液态桥吸回，远距沿轻微上扬弧线飞越其他日程并融入卡片左上角。
+/// - 拖拽激活：水滴从卡片角/色条中挤出并飞抵时间轴，近距保留 G1 相切凹弧液态桥，远距断颈独立悬停；
+/// - 释放瞬间：文字速隐、胶囊收束成水滴；近距沿液态桥原地吸回，远距沿上扬弧线加速飞返，
+///   临近卡片时自动绽开相迎液态桥并深入卡片内部完全融没，零悬浮淡出残影。
 #[derive(Clone, Debug)]
 pub enum LiquidPillState {
     Hidden,
     Active {
         launch_at: Instant,
-        /// 胶囊当前在时间槽的弹簧纵坐标
         gutter_y: f32,
         gutter_vel_y: f32,
-        /// 胶囊起始弹出坐标（卡片左上或左下角）
         launch_from_x: f32,
         launch_from_y: f32,
-        /// 最新渲染帧中胶囊实际屏幕中心（用于任意时刻中断/释放时无缝续接）
         live_x: f32,
         live_y: f32,
-        /// 卡片当前实时锚点与左上角坐标（底边拉伸松手时依然飞回卡片左上角）
-        card_anchor_x: f32,
-        card_anchor_y: f32,
-        card_top_left_x: f32,
-        card_top_left_y: f32,
+        edge: CardEdgeGeom,
+        target_key: (String, NaiveDate),
         minutes: u16,
         color: CalendarColor,
     },
     Retracting {
         started_at: Instant,
+        duration: f32,
         from_x: f32,
         from_y: f32,
-        to_x: f32,
-        to_y: f32,
+        edge: CardEdgeGeom,
+        target_key: (String, NaiveDate),
         minutes: u16,
         color: CalendarColor,
     },
@@ -279,7 +323,7 @@ impl Default for LiquidPillState {
     }
 }
 
-/// 单帧评估出的液态胶囊可视化几何与文字不透明度。
+/// 单帧评估出的液态胶囊可视化几何与融合参数。
 #[derive(Clone, Copy, Debug)]
 pub struct LiquidPillFrame {
     pub cx: f32,
@@ -288,10 +332,16 @@ pub struct LiquidPillFrame {
     pub height: f32,
     pub label_alpha: f32,
     pub body_alpha: f32,
+    /// 物理投影强度（飞回触碰卡片前降至 0，使水滴顺滑沉入卡片平面而非浮在表面）
+    pub shadow_alpha: f32,
+    /// 投影垂直偏移（抛物线中段轻微拉高，落地贴平）
+    pub shadow_y_lift: f32,
+    /// 顶部高光强度（收缩融没前柔和消隐）
+    pub specular_alpha: f32,
     /// 供时间轴整点文字做距离避让渐隐的强度（0..1）
     pub gutter_presence: f32,
-    /// 若近距离粘连，给出卡片锚点坐标用于绘制凹弧形液态桥
-    pub bridge_anchor: Option<(f32, f32)>,
+    /// 若近距离粘连或飞回触达卡片磁吸区，提供精确卡片壁面几何绘制 G1 相切液态桥
+    pub bridge_edge: Option<CardEdgeGeom>,
     pub minutes: u16,
     pub color: CalendarColor,
     pub still_animating: bool,
@@ -299,9 +349,8 @@ pub struct LiquidPillFrame {
 
 const PILL_FULL_W: f32 = 46.0;
 const PILL_FULL_H: f32 = 21.0;
-const BRIDGE_BREAK_GAP: f32 = 38.0;
-const LAUNCH_SECS: f32 = 0.24;
-const RETRACT_SECS: f32 = 0.27;
+const BRIDGE_BREAK_GAP: f32 = 36.0;
+const LAUNCH_SECS: f32 = 0.23;
 
 #[inline]
 fn ease_out_cubic(t: f32) -> f32 {
@@ -320,6 +369,12 @@ fn ease_in_out_cubic(t: f32) -> f32 {
 }
 
 #[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
 fn quad_bezier_pt(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), t: f32) -> (f32, f32) {
     let u = 1.0 - t;
     (
@@ -328,66 +383,128 @@ fn quad_bezier_pt(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), t: f32) -> (f3
     )
 }
 
+#[inline]
+fn cubic_bezier_pt(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    t: f32,
+) -> (f32, f32) {
+    let u = 1.0 - t;
+    let uu = u * u;
+    let tt = t * t;
+    (
+        uu * u * p0.0 + 3.0 * uu * t * p1.0 + 3.0 * u * tt * p2.0 + tt * t * p3.0,
+        uu * u * p0.1 + 3.0 * uu * t * p1.1 + 3.0 * u * tt * p2.1 + tt * t * p3.1,
+    )
+}
+
+/// 表面张力磁吸回程曲线：起飞柔和不突兀，中段轻盈掠弧，末段略带加速磁吸沉入卡片。
+#[inline]
+fn retract_flight_ease(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    0.64 * ease_in_out_cubic(x) + 0.36 * (x * x)
+}
+
+fn eval_retract_pos(from: (f32, f32), to: (f32, f32), raw_t: f32) -> (f32, f32, f32) {
+    let u = retract_flight_ease(raw_t);
+    let dist = (to.0 - from.0).hypot(to.1 - from.1).max(1.0);
+    let arc_lift = if dist > 48.0 {
+        -(dist * 0.105).clamp(16.0, 44.0)
+    } else {
+        0.0
+    };
+    // 控制点略偏终点（0.53），让远距弧线呈优雅降落切角滑入卡片角
+    let ctrl = (
+        from.0 + (to.0 - from.0) * 0.53,
+        from.1 + (to.1 - from.1) * 0.48 + arc_lift,
+    );
+    let (cx, cy) = quad_bezier_pt(from, ctrl, to, u);
+    (cx, cy, dist)
+}
+
 impl LiquidPillState {
-    /// 开始释放回吸动画（无论拖拽在顶边、主体还是底边，均飞回卡片左上角）。
+    /// 若当前处于飞回融入阶段，返回目标卡片标识以实时追踪仍在弹簧回正中的卡片边缘。
+    pub fn retracting_key(&self) -> Option<(&str, NaiveDate)> {
+        match self {
+            LiquidPillState::Retracting { target_key, .. } => {
+                Some((target_key.0.as_str(), target_key.1))
+            }
+            _ => None,
+        }
+    }
+
+    /// 开始释放回吸动画：保留原附着角（顶角或底角）与距离自适应时长，近距直接沿液态桥吸回，远距走弧线飞返融入。
     pub fn trigger_retract(&mut self) {
         if let LiquidPillState::Active {
             live_x,
             live_y,
-            card_top_left_x,
-            card_top_left_y,
+            edge,
+            target_key,
             minutes,
             color,
             ..
-        } = *self
+        } = self.clone()
         {
+            let (to_x, to_y) = edge.absorb_point();
+            let dist = (to_x - live_x).hypot(to_y - live_y);
+            let duration = if dist < 48.0 {
+                0.20
+            } else {
+                (0.26 + (dist / 850.0) * 0.12).clamp(0.26, 0.38)
+            };
             *self = LiquidPillState::Retracting {
                 started_at: Instant::now(),
+                duration,
                 from_x: live_x,
                 from_y: live_y,
-                to_x: card_top_left_x,
-                to_y: card_top_left_y,
+                edge,
+                target_key,
                 minutes,
                 color,
             };
         }
     }
 
-    /// 每帧同步活跃拖拽目标并评估胶囊几何（返回 `None` 表示彻底隐藏）。
+    /// 每帧同步活跃拖拽目标（及回程中卡片实时边缘）并评估胶囊几何。
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_frame(
         &mut self,
         active_target: Option<ActivePillTarget>,
+        retract_live_edge: Option<CardEdgeGeom>,
         gutter_center_x: f32,
         dt: f32,
     ) -> Option<LiquidPillFrame> {
-        // 若外部有活跃拖拽目标，同步或初始化 Active 态
         if let Some(t) = active_target {
             match self {
                 LiquidPillState::Active {
                     gutter_y,
                     gutter_vel_y,
-                    card_anchor_x,
-                    card_anchor_y,
-                    card_top_left_x,
-                    card_top_left_y,
+                    edge,
+                    target_key,
                     minutes,
                     color,
                     ..
                 } => {
                     step_critically_damped(gutter_y, gutter_vel_y, t.target_y, 28.0, dt);
-                    *card_anchor_x = t.card_anchor_x;
-                    *card_anchor_y = t.card_anchor_y;
-                    *card_top_left_x = t.card_top_left_x;
-                    *card_top_left_y = t.card_top_left_y;
+                    *edge = t.edge;
+                    *target_key = t.target_key;
                     *minutes = t.minutes;
                     *color = t.color;
                 }
-                LiquidPillState::Retracting { from_x, from_y, started_at, to_x, to_y, .. } => {
-                    // 可中断物理：若用户在水滴飞回半途再次抓起卡片，直接从当前飞行点反弹出！
-                    let p = (started_at.elapsed().as_secs_f32() / RETRACT_SECS).clamp(0.0, 1.0);
-                    let cur_x = *from_x + (*to_x - *from_x) * ease_in_out_cubic(p);
-                    let cur_y = *from_y + (*to_y - *from_y) * ease_in_out_cubic(p);
+                LiquidPillState::Retracting {
+                    from_x,
+                    from_y,
+                    started_at,
+                    duration,
+                    edge,
+                    ..
+                } => {
+                    // 可中断物理：飞回半途再次抓起卡片，从水滴当前弧线位置无缝反弹出
+                    let raw_t = (started_at.elapsed().as_secs_f32() / *duration).clamp(0.0, 1.0);
+                    let to = edge.absorb_point();
+                    let (cur_x, cur_y, _) = eval_retract_pos((*from_x, *from_y), to, raw_t);
                     *self = LiquidPillState::Active {
                         launch_at: Instant::now(),
                         gutter_y: t.target_y,
@@ -396,27 +513,24 @@ impl LiquidPillState {
                         launch_from_y: cur_y,
                         live_x: cur_x,
                         live_y: cur_y,
-                        card_anchor_x: t.card_anchor_x,
-                        card_anchor_y: t.card_anchor_y,
-                        card_top_left_x: t.card_top_left_x,
-                        card_top_left_y: t.card_top_left_y,
+                        edge: t.edge,
+                        target_key: t.target_key,
                         minutes: t.minutes,
                         color: t.color,
                     };
                 }
                 LiquidPillState::Hidden => {
+                    let (ax, ay) = t.edge.absorb_point();
                     *self = LiquidPillState::Active {
                         launch_at: Instant::now(),
                         gutter_y: t.target_y,
                         gutter_vel_y: 0.0,
-                        launch_from_x: t.card_anchor_x,
-                        launch_from_y: t.card_anchor_y,
-                        live_x: t.card_anchor_x,
-                        live_y: t.card_anchor_y,
-                        card_anchor_x: t.card_anchor_x,
-                        card_anchor_y: t.card_anchor_y,
-                        card_top_left_x: t.card_top_left_x,
-                        card_top_left_y: t.card_top_left_y,
+                        launch_from_x: ax,
+                        launch_from_y: ay,
+                        live_x: ax,
+                        live_y: ay,
+                        edge: t.edge,
+                        target_key: t.target_key,
                         minutes: t.minutes,
                         color: t.color,
                     };
@@ -436,17 +550,17 @@ impl LiquidPillState {
                 launch_from_y,
                 live_x,
                 live_y,
-                card_anchor_x,
-                card_anchor_y,
+                edge,
                 minutes,
                 color,
                 ..
             } => {
                 let raw_t = (launch_at.elapsed().as_secs_f32() / LAUNCH_SECS).clamp(0.0, 1.0);
                 let u = ease_out_cubic(raw_t);
-                let dist = ((*launch_from_x - gutter_center_x).hypot(*launch_from_y - *gutter_y)).max(1.0);
-                let arc_lift = if dist > 56.0 {
-                    -(dist * 0.075).min(24.0)
+                let dist = ((*launch_from_x - gutter_center_x).hypot(*launch_from_y - *gutter_y))
+                    .max(1.0);
+                let arc_lift = if dist > 54.0 {
+                    -(dist * 0.08).clamp(12.0, 28.0)
                 } else {
                     0.0
                 };
@@ -463,17 +577,18 @@ impl LiquidPillState {
                 *live_x = cx;
                 *live_y = cy;
 
-                // 水滴起飞时从卡片圆角挤出，落地时间槽后平滑膨胀展开
-                let inflate = ((u - 0.18) / 0.82).clamp(0.0, 1.0);
-                let width = 16.0 + (PILL_FULL_W - 16.0) * ease_out_cubic(inflate);
-                let height = 11.0 + (PILL_FULL_H - 11.0) * ease_out_cubic(inflate);
-                let label_alpha = ((u - 0.32) / 0.55).clamp(0.0, 1.0);
-                let gutter_presence = ((u - 0.35) / 0.65).clamp(0.0, 1.0);
+                let inflate = ((u - 0.14) / 0.86).clamp(0.0, 1.0);
+                let width = 12.0 + (PILL_FULL_W - 12.0) * ease_out_cubic(inflate);
+                let height = 10.0 + (PILL_FULL_H - 10.0) * ease_out_cubic(inflate);
+                let label_alpha = ((u - 0.30) / 0.52).clamp(0.0, 1.0);
+                let gutter_presence = ((u - 0.32) / 0.68).clamp(0.0, 1.0);
+                let shadow_alpha = smoothstep(0.08, 0.42, u);
+                let specular_alpha = smoothstep(0.20, 0.72, u);
 
-                let gap = *card_anchor_x - (cx + width * 0.5);
-                let dy = (*card_anchor_y - cy).abs();
-                let bridge_anchor = if gap < BRIDGE_BREAK_GAP && dy < 32.0 {
-                    Some((*card_anchor_x, *card_anchor_y))
+                let gap = edge.wall_x() - (cx + width * 0.5);
+                let dy = (edge.corner_y() - cy).abs();
+                let bridge_edge = if gap > -12.0 && gap < BRIDGE_BREAK_GAP && dy < 34.0 {
+                    Some(*edge)
                 } else {
                     None
                 };
@@ -486,8 +601,11 @@ impl LiquidPillState {
                     height,
                     label_alpha,
                     body_alpha: 1.0,
+                    shadow_alpha,
+                    shadow_y_lift: 2.0,
+                    specular_alpha,
                     gutter_presence,
-                    bridge_anchor,
+                    bridge_edge,
                     minutes: *minutes,
                     color: *color,
                     still_animating,
@@ -495,47 +613,82 @@ impl LiquidPillState {
             }
             LiquidPillState::Retracting {
                 started_at,
+                duration,
                 from_x,
                 from_y,
-                to_x,
-                to_y,
+                edge,
                 minutes,
                 color,
+                ..
             } => {
-                let raw_t = started_at.elapsed().as_secs_f32() / RETRACT_SECS;
+                // 实时追踪卡片回正动画，杜绝飞返水滴落空或偏位
+                if let Some(live_e) = retract_live_edge {
+                    *edge = live_e;
+                }
+                let raw_t = started_at.elapsed().as_secs_f32() / *duration;
                 if raw_t >= 1.0 {
                     *self = LiquidPillState::Hidden;
                     return None;
                 }
-                let u = ease_in_out_cubic(raw_t);
-                let dist = ((*to_x - *from_x).hypot(*to_y - *from_y)).max(1.0);
-                let arc_lift = if dist > 56.0 {
-                    -(dist * 0.09).min(28.0)
-                } else {
-                    0.0
-                };
-                let ctrl = (
-                    (*from_x + *to_x) * 0.5,
-                    (*from_y + *to_y) * 0.5 + arc_lift,
-                );
-                let (cx, cy) = quad_bezier_pt((*from_x, *from_y), ctrl, (*to_x, *to_y), u);
 
-                // 文字先在首 24% 速隐，水滴在飞行中平滑缩成精致圆豆并没入卡片左上角
-                let label_alpha = (1.0 - raw_t / 0.24).clamp(0.0, 1.0);
-                let shrink = (raw_t / 0.85).clamp(0.0, 1.0);
-                let width = PILL_FULL_W + (12.0 - PILL_FULL_W) * ease_out_cubic(shrink);
-                let height = PILL_FULL_H + (10.0 - PILL_FULL_H) * ease_out_cubic(shrink);
-                let body_alpha = if raw_t > 0.84 {
-                    (1.0 - (raw_t - 0.84) / 0.16).clamp(0.0, 1.0)
+                let to = edge.absorb_point();
+                let (cx, cy, dist) = eval_retract_pos((*from_x, *from_y), to, raw_t);
+                let is_far_arc = dist > 48.0;
+
+                // 文字在起飞前 22% 干净退场，让水滴回归纯粹液态体
+                let label_alpha = (1.0 - raw_t / 0.22).clamp(0.0, 1.0);
+
+                // 分段液态收束：
+                // 0.00..0.38：胶囊快速收缩成丰满水珠；
+                // 0.38..0.76：飞行水珠保持清晰液态感（远距微拉伸）；
+                // 0.76..1.00：深入卡片体内并缩融至与色条/圆角齐平。
+                let (end_w, end_h) = if edge.solid {
+                    (5.0_f32, 5.0_f32)
+                } else {
+                    (3.0_f32, 7.0_f32)
+                };
+                let (width, height) = if is_far_arc {
+                    let s1 = ease_out_cubic((raw_t / 0.36).clamp(0.0, 1.0));
+                    let s2 = smoothstep(0.72, 1.0, raw_t);
+                    let mid_w = 15.0;
+                    let mid_h = 11.5;
+                    let w = (PILL_FULL_W + (mid_w - PILL_FULL_W) * s1) * (1.0 - s2) + end_w * s2;
+                    let h = (PILL_FULL_H + (mid_h - PILL_FULL_H) * s1) * (1.0 - s2) + end_h * s2;
+                    (w, h)
+                } else {
+                    let s = ease_out_cubic(raw_t);
+                    let w = PILL_FULL_W + (end_w - PILL_FULL_W) * s;
+                    let h = PILL_FULL_H + (end_h - PILL_FULL_H) * s;
+                    (w, h)
+                };
+
+                // 触碰卡片前提前降落并消隐投影，水滴沉入卡片平面而非浮于卡片上方
+                let shadow_alpha = if is_far_arc {
+                    1.0 - smoothstep(0.56, 0.80, raw_t)
+                } else {
+                    1.0 - smoothstep(0.18, 0.64, raw_t)
+                };
+                let shadow_y_lift = if is_far_arc {
+                    2.0 + 3.2 * (PI * raw_t).sin()
+                } else {
+                    2.0 * (1.0 - raw_t)
+                };
+                let specular_alpha = ((width - 13.0) / 18.0).clamp(0.0, 1.0);
+                // 仅在彻底进入卡片内部后（88%..100%）柔顺收尾淡出，绝不在卡片外悬空渐隐
+                let body_alpha = if raw_t > 0.88 {
+                    (1.0 - (raw_t - 0.88) / 0.12).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
-                let gutter_presence = (1.0 - raw_t / 0.45).clamp(0.0, 1.0);
+                let gutter_presence = (1.0 - raw_t / 0.38).clamp(0.0, 1.0);
 
-                let gap = *to_x - (cx + width * 0.5);
-                let dy = (*to_y - cy).abs();
-                let bridge_anchor = if gap < BRIDGE_BREAK_GAP && dy < 28.0 && raw_t < 0.78 {
-                    Some((*to_x, *to_y))
+                // 无论是近距原地吸回，还是远距弧线飞返刚进入磁吸区（gap < 36px），
+                // 自动绽开相迎液态桥接住水滴，实现“亲吻—拉颈—完全吞没”的液态融并！
+                let gap = edge.wall_x() - (cx + width * 0.5);
+                let dy = (edge.corner_y() - cy).abs();
+                let bridge_edge = if gap > -10.0 && gap < BRIDGE_BREAK_GAP && dy < 32.0 && raw_t < 0.90
+                {
+                    Some(*edge)
                 } else {
                     None
                 };
@@ -547,8 +700,11 @@ impl LiquidPillState {
                     height,
                     label_alpha,
                     body_alpha,
+                    shadow_alpha,
+                    shadow_y_lift,
+                    specular_alpha,
                     gutter_presence,
-                    bridge_anchor,
+                    bridge_edge,
                     minutes: *minutes,
                     color: *color,
                     still_animating: true,
@@ -558,13 +714,11 @@ impl LiquidPillState {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ActivePillTarget {
     pub target_y: f32,
-    pub card_anchor_x: f32,
-    pub card_anchor_y: f32,
-    pub card_top_left_x: f32,
-    pub card_top_left_y: f32,
+    pub edge: CardEdgeGeom,
+    pub target_key: (String, NaiveDate),
     pub minutes: u16,
     pub color: CalendarColor,
 }
@@ -581,7 +735,7 @@ fn paint_rrect(window: &mut Window, x: f32, y: f32, w: f32, h: f32, r: f32, colo
         (x + rr, y + h - rr, PI * 0.5, PI),
         (x + rr, y + rr, PI, PI * 1.5),
     ];
-    let segs = 4;
+    let segs = 5;
     let mut first = true;
     for (cx, cy, a0, a1) in corners {
         for s in 0..=segs {
@@ -601,65 +755,233 @@ fn paint_rrect(window: &mut Window, x: f32, y: f32, w: f32, h: f32, r: f32, colo
     }
 }
 
-/// 解析法绘制「胶囊右端 ↔ 卡片圆角」弧肩液态拉丝桥（复刻 `z1_ooze_start` 与 `m3_split_col` 精致斜弧）。
+/// 解析法 G1 相切三次贝塞尔液态桥：
+/// - 胶囊侧严格沿右侧半圆帽切线平滑引出，零折角；
+/// - 色块卡片 (`solid = true`)：内侧切入左壁面、外侧平滑相切于顶/底边圆角，严守 `[card_top, card_bot]` 绝不外凸突刺；
+/// - 经典卡片 (`solid = false`)：精准融接进左侧 3px 圆角竖色条 `[card_top+4, card_bot-4]`，贴合色条上下圆帽与右壁，零越界零双线。
+#[allow(clippy::too_many_arguments)]
 fn paint_metaball_bridge(
     window: &mut Window,
     pill_cx: f32,
     pill_cy: f32,
     pill_w: f32,
     pill_h: f32,
-    anchor_x: f32,
-    anchor_y: f32,
+    ox: f32,
+    oy: f32,
+    edge: CardEdgeGeom,
     color: Hsla,
 ) {
-    let pr = pill_h * 0.5;
-    let p_right = pill_cx + pill_w * 0.5 - 3.0;
-    let c_left = anchor_x + 3.0;
-    let gap = c_left - p_right;
-    if gap <= -8.0 || gap >= BRIDGE_BREAK_GAP + 6.0 {
+    let pr = (pill_h * 0.5).max(2.0);
+    let rcx = pill_cx + (pill_w * 0.5 - pr).max(0.0);
+    let pill_right = rcx + pr;
+    let wall_x = ox + edge.wall_x();
+    let card_top = oy + edge.card_top;
+    let card_bot = oy + edge.card_bot;
+    let card_h = (card_bot - card_top).max(12.0);
+
+    let gap = wall_x - pill_right;
+    if rcx >= wall_x - 1.5 || gap <= -4.0 || gap >= BRIDGE_BREAK_GAP {
         return;
     }
+
+    // 随间距拉大平滑细颈断颈；随水滴穿入卡片壁面柔和消融，杜绝反向折返
     let k = (1.0 - (gap.max(0.0) / BRIDGE_BREAK_GAP)).clamp(0.0, 1.0);
-    let k2 = k * k;
+    let far_fade = smoothstep(0.0, 0.24, k);
+    let enter_fade = smoothstep(-4.0, 1.5, gap);
+    let fill_col = color.alpha(color.a * far_fade * enter_fade);
+    if fill_col.a <= 0.004 {
+        return;
+    }
 
-    // 胶囊中心对准卡片顶/底线，anchor 偏入卡片 6px，形成视频里自然下弯/上翘的液态肩颈
-    let dy_dir = (anchor_y - pill_cy).signum();
-    let p_attach_y = pill_cy + dy_dir * (pr * 0.18);
-    let p_half_h = pr * (0.30 + 0.40 * k);
-    let c_half_h = 2.8 + 6.2 * k;
-    let mid_x = p_right + gap * 0.50;
-    let mid_y = (p_attach_y + anchor_y) * 0.5;
-    let waist = 1.0 + 3.2 * k2;
+    // 卡片侧上下边界与内埋锚定几何（严格贴合纯色块圆角或经典竖色条轮廓）
+    let (limit_top, limit_bot, corner_r, bury_x) = if edge.solid {
+        let r = 6.5_f32.min(card_h * 0.45);
+        (card_top, card_bot, r, wall_x + r + 2.5 * k)
+    } else {
+        // 经典卡片竖色条：外框 1px border + 3px pl/py，宽 3px，圆帽半径 1.5px
+        let bt = (card_top + 4.0).min(card_top + card_h * 0.35);
+        let bb = (card_bot - 4.0).max(card_bot - card_h * 0.35);
+        let r = 1.5_f32.min((bb - bt) * 0.45);
+        (bt, bb, r, wall_x + 3.0)
+    };
 
-    let p_top = (p_right - 2.5, p_attach_y - p_half_h);
-    let ctrl_top = (mid_x, mid_y - waist);
-    let c_top = (c_left + 2.5, anchor_y - c_half_h);
+    let span_eff = gap.max(2.0);
+    let max_h1 = (pr * 0.72).max(1.5);
+    let fillet_len = (if edge.solid { 11.5 } else { 10.5 }) * k;
+    let steps = 16;
 
-    let c_bot = (c_left + 2.5, anchor_y + c_half_h);
-    let ctrl_bot = (mid_x, mid_y + waist);
-    let p_bot = (p_right - 2.5, p_attach_y + p_half_h);
+    // 根据是底角附着还是顶角附着构造互为镜像的 G1 相切上下轮廓（满足 Bernstein 单调不交保证）
+    let (
+        p_top,
+        cp1_top,
+        cp2_top,
+        c_top,
+        c_bot,
+        cp2_bot,
+        cp1_bot,
+        p_bot,
+        inner_top,
+        inner_bot,
+        arc_center,
+        arc_start_a,
+        arc_end_a,
+    ) = if edge.is_bottom {
+        // ── 底角附着（底边拉伸 / 拖拉新建）：上轮廓切入左壁，下轮廓平滑托平切入底边/色条底帽 ──
+        let a_top = -(0.20 + 0.80 * k);
+        let a_bot = 0.20 + 0.56 * k;
+        let pt = (rcx + pr * a_top.cos(), pill_cy + pr * a_top.sin());
+        let pb = (rcx + pr * a_bot.cos(), pill_cy + pr * a_bot.sin());
 
-    let steps = 12;
+        // 胶囊帽切线：控制柄限幅在 pr*0.72 内，确保 cp1_t.y < pill_cy < cp1_b.y 恒成立零交叉
+        let h1_top = (span_eff * 0.42 + 2.0 * k).clamp(1.5, max_h1);
+        let h1_bot = (span_eff * 0.44 + 2.0 * k).clamp(1.5, max_h1);
+        let cp1_t = (
+            (pt.0 + (-a_top.sin()) * h1_top).min(wall_x),
+            (pt.1 + a_top.cos() * h1_top).min(pill_cy - 0.8),
+        );
+        let cp1_b = (
+            (pb.0 + a_bot.sin() * h1_bot).min(wall_x),
+            (pb.1 + (-a_bot.cos()) * h1_bot).max(pill_cy + 0.8),
+        );
+
+        let y_join = (limit_bot - corner_r - fillet_len).max(limit_top + corner_r);
+        let ct = (wall_x, y_join);
+        let h2_top = ((limit_bot - y_join) * 0.52).clamp(2.0, 11.0);
+        let cp2_t = (wall_x, (y_join + h2_top).min(limit_bot - 1.2));
+
+        let cb_x = if edge.solid {
+            wall_x + corner_r + 2.2 * k
+        } else {
+            wall_x + corner_r
+        };
+        let cb = (cb_x, limit_bot);
+        let h2_bot = ((cb_x - pb.0) * 0.48).clamp(2.5, 13.0);
+        let cp2_b = ((cb_x - h2_bot).max(pb.0), limit_bot);
+
+        let in_t = (bury_x, y_join);
+        let in_b = (bury_x, (limit_bot - corner_r).max(y_join));
+        let arc_c = if edge.solid {
+            None
+        } else {
+            Some((wall_x + corner_r, limit_bot - corner_r))
+        };
+        (
+            pt,
+            cp1_t,
+            cp2_t,
+            ct,
+            cb,
+            cp2_b,
+            cp1_b,
+            pb,
+            in_t,
+            in_b,
+            arc_c,
+            0.0_f32,
+            PI * 0.5,
+        )
+    } else {
+        // ── 顶角附着（拖拽移动 / 顶边拉伸）：上轮廓平滑切入顶边/色条顶帽，下轮廓切入左壁 ──
+        let a_top = -(0.20 + 0.56 * k);
+        let a_bot = 0.20 + 0.80 * k;
+        let pt = (rcx + pr * a_top.cos(), pill_cy + pr * a_top.sin());
+        let pb = (rcx + pr * a_bot.cos(), pill_cy + pr * a_bot.sin());
+
+        let h1_top = (span_eff * 0.44 + 2.0 * k).clamp(1.5, max_h1);
+        let h1_bot = (span_eff * 0.42 + 2.0 * k).clamp(1.5, max_h1);
+        let cp1_t = (
+            (pt.0 + (-a_top.sin()) * h1_top).min(wall_x),
+            (pt.1 + a_top.cos() * h1_top).min(pill_cy - 0.8),
+        );
+        let cp1_b = (
+            (pb.0 + a_bot.sin() * h1_bot).min(wall_x),
+            (pb.1 + (-a_bot.cos()) * h1_bot).max(pill_cy + 0.8),
+        );
+
+        let ct_x = if edge.solid {
+            wall_x + corner_r + 2.2 * k
+        } else {
+            wall_x + corner_r
+        };
+        let ct = (ct_x, limit_top);
+        let h2_top = ((ct_x - pt.0) * 0.48).clamp(2.5, 13.0);
+        let cp2_t = ((ct_x - h2_top).max(pt.0), limit_top);
+
+        let y_join = (limit_top + corner_r + fillet_len).min(limit_bot - corner_r);
+        let cb = (wall_x, y_join);
+        let h2_bot = ((y_join - limit_top) * 0.52).clamp(2.0, 11.0);
+        let cp2_b = (wall_x, (y_join - h2_bot).max(limit_top + 1.2));
+
+        let in_t = (bury_x, (limit_top + corner_r).min(y_join));
+        let in_b = (bury_x, y_join);
+        let arc_c = if edge.solid {
+            None
+        } else {
+            Some((wall_x + corner_r, limit_top + corner_r))
+        };
+        (
+            pt,
+            cp1_t,
+            cp2_t,
+            ct,
+            cb,
+            cp2_b,
+            cp1_b,
+            pb,
+            in_t,
+            in_b,
+            arc_c,
+            -PI * 0.5,
+            0.0_f32,
+        )
+    };
+
     let mut b = PathBuilder::fill();
     b.move_to(point(px(p_top.0), px(p_top.1)));
+    // 上轮廓：胶囊上肩 -> 卡片上锚点
     for i in 1..=steps {
         let t = i as f32 / steps as f32;
-        let (x, y) = quad_bezier_pt(p_top, ctrl_top, c_top, t);
+        let (x, y) = cubic_bezier_pt(p_top, cp1_top, cp2_top, c_top, t);
         b.line_to(point(px(x), px(y)));
     }
-    b.line_to(point(px(c_bot.0), px(c_bot.1)));
+    // 卡片侧内埋闭合（经典卡片沿色条右壁与圆帽精确贴合，纯色块浅埋圆角内实现零抗锯齿缝隙）
+    if edge.is_bottom {
+        b.line_to(point(px(inner_top.0), px(inner_top.1)));
+        b.line_to(point(px(inner_bot.0), px(inner_bot.1)));
+        if let Some((acx, acy)) = arc_center {
+            for i in 1..=4 {
+                let a = arc_start_a + (arc_end_a - arc_start_a) * (i as f32 / 4.0);
+                b.line_to(point(px(acx + a.cos() * corner_r), px(acy + a.sin() * corner_r)));
+            }
+        }
+        b.line_to(point(px(c_bot.0), px(c_bot.1)));
+    } else {
+        if let Some((acx, acy)) = arc_center {
+            for i in 1..=4 {
+                let a = arc_start_a + (arc_end_a - arc_start_a) * (i as f32 / 4.0);
+                b.line_to(point(px(acx + a.cos() * corner_r), px(acy + a.sin() * corner_r)));
+            }
+        }
+        b.line_to(point(px(inner_top.0), px(inner_top.1)));
+        b.line_to(point(px(inner_bot.0), px(inner_bot.1)));
+        b.line_to(point(px(c_bot.0), px(c_bot.1)));
+    }
+    // 下轮廓：卡片下锚点 -> 胶囊下肩
     for i in 1..=steps {
         let t = i as f32 / steps as f32;
-        let (x, y) = quad_bezier_pt(c_bot, ctrl_bot, p_bot, t);
+        let (x, y) = cubic_bezier_pt(c_bot, cp2_bot, cp1_bot, p_bot, t);
         b.line_to(point(px(x), px(y)));
     }
+    // 经胶囊右半圆圆心闭合，深埋于同色胶囊内彻底杜绝接缝
+    b.line_to(point(px(rcx), px(pill_cy)));
     b.close();
+
     if let Ok(path) = b.build() {
-        window.paint_path(path, color);
+        window.paint_path(path, fill_col);
     }
 }
 
-/// 渲染覆盖整个 24 小时滚动行的液态时间胶囊浮层（矢量水滴 + 液态桥 + 顶高光 + 投影 + 时间字）。
+/// 渲染覆盖整个 24 小时滚动行的液态时间胶囊浮层（矢量水滴 + G1 液态桥 + 顶高光 + 投影 + 时间字）。
 pub fn render_liquid_pill_overlay(
     frame: LiquidPillFrame,
     pill_bg: Hsla,
@@ -687,37 +1009,42 @@ pub fn render_liquid_pill_overlay(
                     let r = frame.height * 0.5;
                     let a = frame.body_alpha;
 
-                    // 1. 柔和物理漫反射投影
-                    let sh_base = if dark { 0.34 } else { 0.16 };
-                    paint_rrect(
-                        window,
-                        x - 1.0,
-                        y + 3.5,
-                        frame.width + 2.0,
-                        frame.height,
-                        r + 1.0,
-                        gpui::black().alpha(sh_base * 0.45 * a),
-                    );
-                    paint_rrect(
-                        window,
-                        x,
-                        y + 2.0,
-                        frame.width,
-                        frame.height,
-                        r,
-                        gpui::black().alpha(sh_base * 0.65 * a),
-                    );
+                    // 1. 柔和物理漫反射投影（飞返着陆前平滑消退至 0，无缝沉入卡片平面）
+                    let sh_a = frame.shadow_alpha * a;
+                    if sh_a > 0.01 {
+                        let sh_base = if dark { 0.34 } else { 0.16 };
+                        let lift = frame.shadow_y_lift;
+                        paint_rrect(
+                            window,
+                            x - 1.0,
+                            y + lift + 1.5,
+                            frame.width + 2.0,
+                            frame.height,
+                            r + 1.0,
+                            gpui::black().alpha(sh_base * 0.42 * sh_a),
+                        );
+                        paint_rrect(
+                            window,
+                            x,
+                            y + lift,
+                            frame.width,
+                            frame.height,
+                            r,
+                            gpui::black().alpha(sh_base * 0.62 * sh_a),
+                        );
+                    }
 
-                    // 2. 近距离液态凹弧拉丝桥
-                    if let Some((ax, ay)) = frame.bridge_anchor {
+                    // 2. 近距离 / 磁吸相迎 G1 相切凹弧液态桥
+                    if let Some(edge) = frame.bridge_edge {
                         paint_metaball_bridge(
                             window,
                             cx,
                             cy,
                             frame.width,
                             frame.height,
-                            ox + ax,
-                            oy + ay,
+                            ox,
+                            oy,
+                            edge,
                             pill_bg.alpha(a),
                         );
                     }
@@ -725,16 +1052,17 @@ pub fn render_liquid_pill_overlay(
                     // 3. 胶囊主色体
                     paint_rrect(window, x, y, frame.width, frame.height, r, pill_bg.alpha(a));
 
-                    // 4. 顶部 1px 微亮内高光（还原视频里顶光打亮的雕塑质感）
-                    if frame.width > 16.0 {
+                    // 4. 顶部 1px 微亮内高光（随水滴收束柔和淡隐）
+                    let spec_a = specular.a * frame.specular_alpha * a;
+                    if frame.width > 14.0 && spec_a > 0.008 {
                         paint_rrect(
                             window,
-                            x + 3.0,
+                            x + 3.5,
                             y + 1.0,
-                            (frame.width - 6.0).max(2.0),
-                            1.6,
-                            1.0,
-                            specular.alpha(specular.a * a),
+                            (frame.width - 7.0).max(2.0),
+                            1.5,
+                            0.9,
+                            specular.alpha(spec_a),
                         );
                     }
                 },
