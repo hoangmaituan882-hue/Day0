@@ -23,7 +23,9 @@ use crate::palette::Day0Palette;
 use crate::ui::app::{Day0App, TIME_GUTTER_W};
 use crate::ui::drag::{DragKind, DragSession};
 use crate::ui::i18n::UiText;
-use crate::ui::liquid_pill::{ActivePillTarget, render_liquid_pill_overlay};
+use crate::ui::liquid_pill::{
+    ActivePillTarget, rebalance_preferred_right, render_liquid_pill_overlay,
+};
 use crate::ui::nl_composer::{NlMode, candidate_tier_colors};
 
 const VIRTUAL_DRAG_ID: &str = "__drag_virtual__";
@@ -213,8 +215,13 @@ impl Day0App {
         let mut per_day_blocks: Vec<Vec<(PlacedGridBlock, AnimatedPlacedBlock)>> =
             Vec::with_capacity(days.len());
 
+        let prefer_right_id = active_timed_id
+            .as_deref()
+            .or(self.last_dragged_event_id.as_deref());
+
         for (col_idx, &day) in days.iter().enumerate() {
-            let placed = layout_day_timed(&live_events, day, self.prefs.focus_mask);
+            let mut placed = layout_day_timed(&live_events, day, self.prefs.focus_mask);
+            rebalance_preferred_right(&mut placed, prefer_right_id);
             let mut animated_col = Vec::with_capacity(placed.len());
             for block in placed {
                 let raw_top = (block.start_min as f32 / 60.0) * hour_h + 1.0;
@@ -244,16 +251,21 @@ impl Day0App {
                         }
                         if is_active {
                             let card_left_x = TIME_GUTTER_W + col_idx as f32 * col_w + l * col_w + 2.5;
-                            let card_top_y = t + 10.5;
-                            let card_bot_y = (t + h - 10.5).max(card_top_y);
+                            // 胶囊中心对准精确顶/底边线，卡片锚点微收 5.5px 形成优雅弧肩液态颈（`z1_ooze_start`）
+                            let card_top_y = t + 5.5;
+                            let card_bot_y = (t + h - 5.5).max(card_top_y);
                             let anchor_min = if is_resize_bottom {
                                 event.end_min
                             } else {
                                 event.start_min
                             };
+                            let target_edge_y = if is_resize_bottom {
+                                (t + h).clamp(11.0, total_grid_h - 11.0)
+                            } else {
+                                t.clamp(11.0, total_grid_h - 11.0)
+                            };
                             active_pill_target = Some(ActivePillTarget {
-                                target_y: ((anchor_min as f32 / 60.0) * hour_h)
-                                    .clamp(11.0, total_grid_h - 11.0),
+                                target_y: target_edge_y,
                                 card_anchor_x: card_left_x,
                                 card_anchor_y: if is_resize_bottom {
                                     card_bot_y
@@ -1380,21 +1392,14 @@ impl Day0App {
                                     .flex_col()
                                     .justify_start()
                                     .when(compact, |el| {
+                                        // 紧致卡片（15–30m）复刻视频单行层次：加粗标题在前，柔和时刻紧随其后
                                         el.child(
                                             h_flex()
                                                 .w_full()
                                                 .items_center()
-                                                .gap_1()
+                                                .gap_1p5()
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(cc.meta)
-                                                        .flex_shrink_0()
-                                                        .child(time_label.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
                                                         .min_w_0()
                                                         .text_size(px(11.5))
                                                         .font_semibold()
@@ -1402,6 +1407,15 @@ impl Day0App {
                                                         .truncate()
                                                         .when(is_done, |t| t.line_through())
                                                         .child(event.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(10.5))
+                                                        .text_color(cc.meta)
+                                                        .truncate()
+                                                        .child(time_label.clone()),
                                                 )
                                                 .when(recurring, |r| {
                                                     r.child(

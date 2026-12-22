@@ -11,6 +11,97 @@ use gpui_component::StyledExt;
 
 use day0_core::model::{CalendarColor, format_minutes};
 
+/// 拖拽激活期：对重叠事件簇重排子列，使被拖拽（或刚落位）的卡片始终位于最右列，
+/// 其余静止卡片左缘纹丝不动地锚定在左侧时间槽旁，仅右缘平滑内收，杜绝左右跳位混乱。
+pub fn rebalance_preferred_right(
+    blocks: &mut [day0_core::layout::PlacedGridBlock],
+    prefer_right_id: Option<&str>,
+) {
+    let Some(pref_id) = prefer_right_id else {
+        return;
+    };
+    // 找到包含 pref_id 的连通重叠簇
+    let Some(pref_idx) = blocks.iter().position(|b| match &b.kind {
+        day0_core::layout::GridBlockKind::Event { event } => event.id == pref_id,
+        _ => false,
+    }) else {
+        return;
+    };
+    let total_cols = blocks[pref_idx].sub_cols;
+    if total_cols <= 1 {
+        return;
+    }
+    let target_col = total_cols - 1;
+    let cur_col = blocks[pref_idx].sub_col;
+    if cur_col == target_col {
+        return;
+    }
+
+    // 找出与 pref_idx 属于同一重叠簇的索引集合（通过区间连通扩展）
+    let mut in_cluster = vec![false; blocks.len()];
+    in_cluster[pref_idx] = true;
+    loop {
+        let mut added = false;
+        for i in 0..blocks.len() {
+            if in_cluster[i] {
+                continue;
+            }
+            let overlaps = (0..blocks.len()).any(|j| {
+                in_cluster[j]
+                    && blocks[i].start_min < blocks[j].end_min
+                    && blocks[j].start_min < blocks[i].end_min
+            });
+            if overlaps {
+                in_cluster[i] = true;
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    // 将静止事件按贪心算法优先塞入左侧 0..(total_cols - 1) 列，pref_idx 固定置最右列
+    let mut others: Vec<usize> = (0..blocks.len())
+        .filter(|&i| in_cluster[i] && i != pref_idx)
+        .collect();
+    others.sort_by_key(|&i| (blocks[i].start_min, std::cmp::Reverse(blocks[i].end_min)));
+
+    let mut col_ends = vec![0_u16; total_cols.saturating_sub(1)];
+    let mut can_pack_left = true;
+    let mut assigned: Vec<(usize, usize)> = Vec::with_capacity(others.len());
+    for idx in others {
+        let s = blocks[idx].start_min;
+        let e = blocks[idx].end_min;
+        if let Some(c) = col_ends.iter().position(|&end_m| end_m <= s) {
+            col_ends[c] = e;
+            assigned.push((idx, c));
+        } else {
+            can_pack_left = false;
+            break;
+        }
+    }
+
+    if can_pack_left {
+        blocks[pref_idx].sub_col = target_col;
+        for (idx, col) in assigned {
+            blocks[idx].sub_col = col;
+        }
+    } else {
+        // 回退：至少将 cur_col 与 target_col 互换，确保被拖卡落到最右列
+        for (i, blk) in blocks.iter_mut().enumerate() {
+            if !in_cluster[i] {
+                continue;
+            }
+            if blk.sub_col == cur_col {
+                blk.sub_col = target_col;
+            } else if blk.sub_col == target_col {
+                blk.sub_col = cur_col;
+            }
+        }
+    }
+}
+
 /// 单张卡片的 4 自由度临界阻尼弹簧几何状态（用于冲突分列实时优雅避让）。
 #[derive(Clone, Copy, Debug)]
 pub struct CardSpringGeom {
@@ -104,8 +195,8 @@ impl CardFlowAnimator {
             dt,
         );
 
-        // 纵向位置与高度：被拖拽卡快响应（避免粘手），非拖拽卡平滑过渡
-        let omega_v = if is_dragged { 40.0 } else { 24.0 };
+        // 纵向位置与高度：被拖拽卡高刚度水银滑移（平滑消除生硬 15m 阶梯跳变），非拖拽卡柔和跟进
+        let omega_v = if is_dragged { 30.0 } else { 22.0 };
         let moving_t = step_critically_damped(
             &mut entry.top,
             &mut entry.top_vel,
@@ -208,8 +299,8 @@ pub struct LiquidPillFrame {
 
 const PILL_FULL_W: f32 = 46.0;
 const PILL_FULL_H: f32 = 21.0;
-const BRIDGE_BREAK_GAP: f32 = 40.0;
-const LAUNCH_SECS: f32 = 0.25;
+const BRIDGE_BREAK_GAP: f32 = 38.0;
+const LAUNCH_SECS: f32 = 0.24;
 const RETRACT_SECS: f32 = 0.27;
 
 #[inline]
@@ -284,7 +375,7 @@ impl LiquidPillState {
                     color,
                     ..
                 } => {
-                    step_critically_damped(gutter_y, gutter_vel_y, t.target_y, 34.0, dt);
+                    step_critically_damped(gutter_y, gutter_vel_y, t.target_y, 28.0, dt);
                     *card_anchor_x = t.card_anchor_x;
                     *card_anchor_y = t.card_anchor_y;
                     *card_top_left_x = t.card_top_left_x;
@@ -372,16 +463,16 @@ impl LiquidPillState {
                 *live_x = cx;
                 *live_y = cy;
 
-                // 水滴起飞时紧凑小胶囊，落地时间轴后平滑鼓胀展开完整尺寸
-                let inflate = ((u - 0.35) / 0.65).clamp(0.0, 1.0);
-                let width = 18.0 + (PILL_FULL_W - 18.0) * ease_out_cubic(inflate);
-                let height = 12.0 + (PILL_FULL_H - 12.0) * ease_out_cubic(inflate);
-                let label_alpha = ((u - 0.55) / 0.45).clamp(0.0, 1.0);
-                let gutter_presence = ((u - 0.40) / 0.60).clamp(0.0, 1.0);
+                // 水滴起飞时从卡片圆角挤出，落地时间槽后平滑膨胀展开
+                let inflate = ((u - 0.18) / 0.82).clamp(0.0, 1.0);
+                let width = 16.0 + (PILL_FULL_W - 16.0) * ease_out_cubic(inflate);
+                let height = 11.0 + (PILL_FULL_H - 11.0) * ease_out_cubic(inflate);
+                let label_alpha = ((u - 0.32) / 0.55).clamp(0.0, 1.0);
+                let gutter_presence = ((u - 0.35) / 0.65).clamp(0.0, 1.0);
 
                 let gap = *card_anchor_x - (cx + width * 0.5);
                 let dy = (*card_anchor_y - cy).abs();
-                let bridge_anchor = if gap < BRIDGE_BREAK_GAP && dy < 30.0 {
+                let bridge_anchor = if gap < BRIDGE_BREAK_GAP && dy < 32.0 {
                     Some((*card_anchor_x, *card_anchor_y))
                 } else {
                     None
@@ -510,7 +601,7 @@ fn paint_rrect(window: &mut Window, x: f32, y: f32, w: f32, h: f32, r: f32, colo
     }
 }
 
-/// 解析法绘制「胶囊右端 ↔ 卡片角」凹弧液态粘连桥（零高斯模糊开销，高刷锐利）。
+/// 解析法绘制「胶囊右端 ↔ 卡片圆角」弧肩液态拉丝桥（复刻 `z1_ooze_start` 与 `m3_split_col` 精致斜弧）。
 fn paint_metaball_bridge(
     window: &mut Window,
     pill_cx: f32,
@@ -531,21 +622,24 @@ fn paint_metaball_bridge(
     let k = (1.0 - (gap.max(0.0) / BRIDGE_BREAK_GAP)).clamp(0.0, 1.0);
     let k2 = k * k;
 
-    let p_half_h = pr * (0.34 + 0.44 * k);
-    let c_half_h = 3.2 + 7.2 * k;
-    let mid_x = p_right + gap * 0.52;
-    let mid_y = (pill_cy + anchor_y) * 0.5;
-    let waist = 1.2 + 3.8 * k2;
+    // 胶囊中心对准卡片顶/底线，anchor 偏入卡片 6px，形成视频里自然下弯/上翘的液态肩颈
+    let dy_dir = (anchor_y - pill_cy).signum();
+    let p_attach_y = pill_cy + dy_dir * (pr * 0.18);
+    let p_half_h = pr * (0.30 + 0.40 * k);
+    let c_half_h = 2.8 + 6.2 * k;
+    let mid_x = p_right + gap * 0.50;
+    let mid_y = (p_attach_y + anchor_y) * 0.5;
+    let waist = 1.0 + 3.2 * k2;
 
-    let p_top = (p_right - 2.0, pill_cy - p_half_h);
+    let p_top = (p_right - 2.5, p_attach_y - p_half_h);
     let ctrl_top = (mid_x, mid_y - waist);
-    let c_top = (c_left + 2.0, anchor_y - c_half_h);
+    let c_top = (c_left + 2.5, anchor_y - c_half_h);
 
-    let c_bot = (c_left + 2.0, anchor_y + c_half_h);
+    let c_bot = (c_left + 2.5, anchor_y + c_half_h);
     let ctrl_bot = (mid_x, mid_y + waist);
-    let p_bot = (p_right - 2.0, pill_cy + p_half_h);
+    let p_bot = (p_right - 2.5, p_attach_y + p_half_h);
 
-    let steps = 10;
+    let steps = 12;
     let mut b = PathBuilder::fill();
     b.move_to(point(px(p_top.0), px(p_top.1)));
     for i in 1..=steps {
@@ -655,6 +749,8 @@ pub fn render_liquid_pill_overlay(
                 .top(px(pill_top))
                 .w(px(frame.width))
                 .h(px(frame.height))
+                .rounded(px(frame.height * 0.5))
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .justify_center()

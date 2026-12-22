@@ -40,7 +40,7 @@ class LiquidTimePillPainter extends CustomPainter {
   final Color specular;
   final bool dark;
 
-  static const double bridgeBreakGap = 40.0;
+  static const double bridgeBreakGap = 38.0;
 
   const LiquidTimePillPainter({
     required this.frame,
@@ -108,7 +108,7 @@ class LiquidTimePillPainter extends CustomPainter {
       );
     }
 
-    // 5. 等宽时间标签
+    // 5. 等宽时间标签（裁切在胶囊圆角内随膨胀自然显露，复刻 `z1_ooze_start`）
     if (f.labelAlpha > 0.02) {
       final tp = TextPainter(
         text: TextSpan(
@@ -122,10 +122,13 @@ class LiquidTimePillPainter extends CustomPainter {
         ),
         textDirection: TextDirection.ltr,
       )..layout();
+      canvas.save();
+      canvas.clipRRect(rrect);
       tp.paint(
         canvas,
         Offset(f.cx - tp.width * 0.5, f.cy - tp.height * 0.5),
       );
+      canvas.restore();
     }
   }
 
@@ -147,17 +150,19 @@ class LiquidTimePillPainter extends CustomPainter {
     final k = (1.0 - (math.max(0.0, gap) / bridgeBreakGap)).clamp(0.0, 1.0);
     final k2 = k * k;
 
-    final pHalfH = pr * (0.34 + 0.44 * k);
-    final cHalfH = 3.2 + 7.2 * k;
-    final midX = pRight + gap * 0.52;
-    final midY = (pillCy + anchor.dy) * 0.5;
-    final waist = 1.2 + 3.8 * k2;
+    final dyDir = (anchor.dy - pillCy).sign;
+    final pAttachY = pillCy + dyDir * (pr * 0.18);
+    final pHalfH = pr * (0.30 + 0.40 * k);
+    final cHalfH = 2.8 + 6.2 * k;
+    final midX = pRight + gap * 0.50;
+    final midY = (pAttachY + anchor.dy) * 0.5;
+    final waist = 1.0 + 3.2 * k2;
 
     final path = Path()
-      ..moveTo(pRight - 2.0, pillCy - pHalfH)
-      ..quadraticBezierTo(midX, midY - waist, cLeft + 2.0, anchor.dy - cHalfH)
-      ..lineTo(cLeft + 2.0, anchor.dy + cHalfH)
-      ..quadraticBezierTo(midX, midY + waist, pRight - 2.0, pillCy + pHalfH)
+      ..moveTo(pRight - 2.5, pAttachY - pHalfH)
+      ..quadraticBezierTo(midX, midY - waist, cLeft + 2.5, anchor.dy - cHalfH)
+      ..lineTo(cLeft + 2.5, anchor.dy + cHalfH)
+      ..quadraticBezierTo(midX, midY + waist, pRight - 2.5, pAttachY + pHalfH)
       ..close();
 
     canvas.drawPath(path, Paint()..color = color);

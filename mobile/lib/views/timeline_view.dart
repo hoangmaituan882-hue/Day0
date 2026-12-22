@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models/day0_models.dart';
 import '../state/day0_controller.dart';
@@ -63,6 +64,8 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
   late final ScrollController _scrollCtrl;
   late final AnimationController _pillLaunchCtrl;
   late final AnimationController _pillRetractCtrl;
+  late final Ticker _springTicker;
+  Duration _lastSpringElapsed = Duration.zero;
 
   double _pinchStartHourH = 62.0;
   double _pinchFocalHour = 9.0;
@@ -76,17 +79,21 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
 
   // 直接拖拽 / 底边拉长时长 + 液态时间胶囊状态（1:1 复刻桌面端与参考视频）
   _ActiveCardDrag? _cardDrag;
+  String? _lastMovedEventId;
   double _dragOriginStartY = 0.0;
   double _dragOriginEndY = 0.0;
   double _resizeAccumDy = 0.0;
   int _dragOriginColIdx = 0;
   double _lastColW = 300.0;
 
-  // 液态胶囊飞行参数（起飞 / 跟踪 / 回吸）
+  // 液态胶囊飞行与实时弹簧追踪（让分列跨滑时液态颈实时拉断与重融）
   Offset _launchFrom = Offset.zero;
   Offset _livePillPos = Offset.zero;
-  Offset _lastCardAnchor = Offset.zero;
+  Offset _targetCardAnchor = Offset.zero;
+  Offset _animCardAnchor = Offset.zero;
   Offset _lastCardTopLeft = Offset.zero;
+  double _targetPillY = 0.0;
+  double _animPillY = 0.0;
   Offset _retractFrom = Offset.zero;
   Offset _retractTo = Offset.zero;
   int _retractMinutes = 0;
@@ -102,7 +109,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     _scrollCtrl = ScrollController(initialScrollOffset: initOffset);
     _pillLaunchCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 250),
+      duration: const Duration(milliseconds: 240),
     )..addListener(() {
       if (mounted) setState(() {});
     });
@@ -112,15 +119,45 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     )..addListener(() {
       if (mounted) setState(() {});
     });
+    _springTicker = createTicker(_onSpringTick);
   }
 
   @override
   void dispose() {
     _hudTimer?.cancel();
+    _springTicker.dispose();
     _pillLaunchCtrl.dispose();
     _pillRetractCtrl.dispose();
     _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  void _onSpringTick(Duration elapsed) {
+    final dt = ((elapsed - _lastSpringElapsed).inMicroseconds / 1e6).clamp(
+      0.001,
+      0.032,
+    );
+    _lastSpringElapsed = elapsed;
+    if (_cardDrag == null) {
+      _springTicker.stop();
+      return;
+    }
+    final alphaY = 1.0 - math.exp(-26.0 * dt);
+    final alphaX = 1.0 - math.exp(-18.0 * dt);
+    final nextPillY = _animPillY + (_targetPillY - _animPillY) * alphaY;
+    final nextAx =
+        _animCardAnchor.dx + (_targetCardAnchor.dx - _animCardAnchor.dx) * alphaX;
+    final nextAy =
+        _animCardAnchor.dy + (_targetCardAnchor.dy - _animCardAnchor.dy) * alphaY;
+    final moved =
+        (nextPillY - _animPillY).abs() > 0.1 ||
+        (nextAx - _animCardAnchor.dx).abs() > 0.1 ||
+        (nextAy - _animCardAnchor.dy).abs() > 0.1;
+    _animPillY = nextPillY;
+    _animCardAnchor = Offset(nextAx, nextAy);
+    if (moved && mounted) {
+      setState(() {});
+    }
   }
 
   static Offset _quadBezier(Offset p0, Offset p1, Offset p2, double t) {
@@ -154,8 +191,12 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
         : cardAnchorInGrid;
     _pillRetractCtrl.stop();
     _launchFrom = startFrom;
-    _lastCardAnchor = cardAnchorInGrid;
+    _targetCardAnchor = cardAnchorInGrid;
+    _animCardAnchor = cardAnchorInGrid;
     _lastCardTopLeft = cardTopLeftInGrid;
+    final edgeY = isResizeBottom ? _dragOriginEndY : _dragOriginStartY;
+    _targetPillY = edgeY.clamp(11.0, hourH * 24.0 - 11.0);
+    _animPillY = _targetPillY;
 
     setState(() {
       _cardDrag = _ActiveCardDrag(
@@ -167,6 +208,10 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
         targetEndMin: ev.endMin,
       );
     });
+    _lastSpringElapsed = Duration.zero;
+    if (!_springTicker.isActive) {
+      _springTicker.start();
+    }
     _pillLaunchCtrl.forward(from: 0.0);
   }
 
@@ -220,6 +265,9 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     final drag = _cardDrag;
     if (drag == null) return;
     _cardDrag = null;
+    if (_springTicker.isActive) {
+      _springTicker.stop();
+    }
 
     // 无论移动或底边拉长，松手水滴一律飞回卡片左上角（复刻视频 `m4_fly_back` / `m5_v2_retract`）
     _retractFrom = _livePillPos;
@@ -235,6 +283,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
       if (deltaDays != 0 ||
           orig.startMin != drag.targetStartMin ||
           orig.endMin != drag.targetEndMin) {
+        _lastMovedEventId = orig.id;
         HapticFeedback.lightImpact();
         final nextStartDate = orig.recurrence.isRecurring
             ? orig.startDate.add(Duration(days: deltaDays))
@@ -335,7 +384,94 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
       }
       i = j;
     }
-    return out;
+    return _rebalancePreferredRight(out, drag.original.id);
+  }
+
+  /// 冲突分列重排：被拖拽（或刚落位）卡片固定置最右列，静止卡片左缘纹丝不动锚定在时间槽旁。
+  List<AdaptiveGridBlock> _rebalancePreferredRight(
+    List<AdaptiveGridBlock> blocks,
+    String? preferRightId,
+  ) {
+    if (preferRightId == null || blocks.length < 2) return blocks;
+    final prefIdx = blocks.indexWhere(
+      (b) => !b.isCluster && b.event?.id == preferRightId,
+    );
+    if (prefIdx < 0) return blocks;
+    final totalCols = blocks[prefIdx].subCols;
+    if (totalCols <= 1) return blocks;
+    final targetCol = totalCols - 1;
+    final curCol = blocks[prefIdx].subCol;
+    if (curCol == targetCol) return blocks;
+
+    final inCluster = List<bool>.filled(blocks.length, false);
+    inCluster[prefIdx] = true;
+    var added = true;
+    while (added) {
+      added = false;
+      for (var i = 0; i < blocks.length; i++) {
+        if (inCluster[i]) continue;
+        for (var j = 0; j < blocks.length; j++) {
+          if (inCluster[j] &&
+              blocks[i].startMin < blocks[j].endMin &&
+              blocks[j].startMin < blocks[i].endMin) {
+            inCluster[i] = true;
+            added = true;
+            break;
+          }
+        }
+      }
+    }
+
+    final others = <int>[
+      for (var i = 0; i < blocks.length; i++)
+        if (inCluster[i] && i != prefIdx) i,
+    ]..sort((a, b) {
+      final cs = blocks[a].startMin.compareTo(blocks[b].startMin);
+      return cs != 0 ? cs : blocks[b].endMin.compareTo(blocks[a].endMin);
+    });
+
+    final colEnds = List<int>.filled(totalCols - 1, 0);
+    final reassigned = <int, int>{};
+    var canPackLeft = true;
+    for (final idx in others) {
+      var chosen = -1;
+      for (var c = 0; c < colEnds.length; c++) {
+        if (colEnds[c] <= blocks[idx].startMin) {
+          colEnds[c] = blocks[idx].endMin;
+          chosen = c;
+          break;
+        }
+      }
+      if (chosen < 0) {
+        canPackLeft = false;
+        break;
+      }
+      reassigned[idx] = chosen;
+    }
+
+    return List<AdaptiveGridBlock>.generate(blocks.length, (i) {
+      final b = blocks[i];
+      if (!inCluster[i]) return b;
+      int nextCol = b.subCol;
+      if (canPackLeft) {
+        nextCol = i == prefIdx ? targetCol : (reassigned[i] ?? b.subCol);
+      } else if (b.subCol == curCol) {
+        nextCol = targetCol;
+      } else if (b.subCol == targetCol) {
+        nextCol = curCol;
+      }
+      if (nextCol == b.subCol) return b;
+      return AdaptiveGridBlock(
+        isCluster: b.isCluster,
+        event: b.event,
+        clusterEvents: b.clusterEvents,
+        clusterCount: b.clusterCount,
+        startMin: b.startMin,
+        endMin: b.endMin,
+        subCol: nextCol,
+        subCols: b.subCols,
+      );
+    });
   }
 
   LiquidPillFrame? _computeLiquidPillFrame(double hourH) {
@@ -345,10 +481,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
 
     if (drag != null) {
       final u = Curves.easeOutCubic.transform(_pillLaunchCtrl.value);
-      final targetY = ((drag.anchorMin / 60.0) * hourH).clamp(
-        11.0,
-        totalH - 11.0,
-      );
+      final targetY = _animPillY.clamp(11.0, totalH - 11.0);
       final dest = Offset(gutterCx, targetY);
       final dist = (_launchFrom - dest).distance;
       final arcLift = dist > 56.0 ? -math.min(24.0, dist * 0.075) : 0.0;
@@ -359,17 +492,17 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
       final pos = _quadBezier(_launchFrom, ctrl, dest, u);
       _livePillPos = pos;
 
-      final inflate = ((u - 0.35) / 0.65).clamp(0.0, 1.0);
-      final w = 18.0 + (_pillFullW - 18.0) * Curves.easeOutCubic.transform(inflate);
-      final h = 12.0 + (_pillFullH - 12.0) * Curves.easeOutCubic.transform(inflate);
-      final labelAlpha = ((u - 0.55) / 0.45).clamp(0.0, 1.0);
-      final gutterPresence = ((u - 0.40) / 0.60).clamp(0.0, 1.0);
+      final inflate = ((u - 0.18) / 0.82).clamp(0.0, 1.0);
+      final w = 16.0 + (_pillFullW - 16.0) * Curves.easeOutCubic.transform(inflate);
+      final h = 11.0 + (_pillFullH - 11.0) * Curves.easeOutCubic.transform(inflate);
+      final labelAlpha = ((u - 0.32) / 0.55).clamp(0.0, 1.0);
+      final gutterPresence = ((u - 0.35) / 0.65).clamp(0.0, 1.0);
 
-      final gap = _lastCardAnchor.dx - (pos.dx + w * 0.5);
-      final dy = (_lastCardAnchor.dy - pos.dy).abs();
+      final gap = _animCardAnchor.dx - (pos.dx + w * 0.5);
+      final dy = (_animCardAnchor.dy - pos.dy).abs();
       final bridgeAnchor =
-          (gap < LiquidTimePillPainter.bridgeBreakGap && dy < 30.0)
-          ? _lastCardAnchor
+          (gap < LiquidTimePillPainter.bridgeBreakGap && dy < 32.0)
+          ? _animCardAnchor
           : null;
 
       return LiquidPillFrame(
@@ -569,7 +702,12 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
         for (var i = 0; i < days.length; i++) {
           final colBlocks = drag != null
               ? _layoutLiveDayBlocks(days[i], drag)
-              : (i < layout.columns.length ? layout.columns[i] : const <AdaptiveGridBlock>[]);
+              : _rebalancePreferredRight(
+                  i < layout.columns.length
+                      ? layout.columns[i]
+                      : const <AdaptiveGridBlock>[],
+                  _lastMovedEventId,
+                );
           if (drag != null && dateOnly(days[i]) == dateOnly(drag.targetDay)) {
             for (final b in colBlocks) {
               if (!b.isCluster && b.event?.id == drag.original.id) {
@@ -581,13 +719,15 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
                                 hourH -
                             2.0)
                         .clamp(20.0, 2400.0);
-                final topY = cardTop + 10.5;
-                final botY = math.max(topY, cardTop + cardH - 10.5);
+                final topY = cardTop + 5.5;
+                final botY = math.max(topY, cardTop + cardH - 5.5);
                 _lastCardTopLeft = Offset(cardLeft, topY);
-                _lastCardAnchor = Offset(
+                _targetCardAnchor = Offset(
                   cardLeft,
                   drag.isResizeBottom ? botY : topY,
                 );
+                _targetPillY = (drag.isResizeBottom ? cardTop + cardH : cardTop)
+                    .clamp(11.0, hourH * 24.0 - 11.0);
                 break;
               }
             }
@@ -1348,8 +1488,8 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     final isDragging = _cardDrag?.original.id == ev.id;
     final isResizing = isDragging && (_cardDrag?.isResizeBottom ?? false);
     final cardLeftInGrid = _gutterW + colIdx * colW + left;
-    final cardTopY = top + 10.5;
-    final cardBotY = math.max(cardTopY, top + h - 10.5);
+    final cardTopY = top + 5.5;
+    final cardBotY = math.max(cardTopY, top + h - 5.5);
     final canResize = !ultraNarrow && h >= 28.0;
     final durLabel = formatDurationShort(ev.durationMins);
     final specularTop = Colors.white.withValues(alpha: pal.dark ? 0.22 : 0.34);

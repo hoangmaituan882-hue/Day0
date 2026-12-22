@@ -89,6 +89,7 @@ pub struct Day0App {
     pub(crate) agenda_peek_changed_at: Option<Instant>,
     pub(crate) agenda_show_ended: bool,
     pub(crate) drag: Option<DragSession>,
+    pub(crate) last_dragged_event_id: Option<String>,
     pub(crate) card_flow: CardFlowAnimator,
     pub(crate) liquid_pill: LiquidPillState,
     pub(crate) autoscroll_running: bool,
@@ -287,6 +288,7 @@ impl Day0App {
             agenda_peek_changed_at: None,
             agenda_show_ended: false,
             drag: None,
+            last_dragged_event_id: None,
             card_flow: CardFlowAnimator::default(),
             liquid_pill: LiquidPillState::default(),
             autoscroll_running: false,
@@ -1399,18 +1401,18 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) {
         let target_start_min = event.start_min;
-        self.begin_drag(
-            DragSession::new(
-                ev.position,
-                ev.modifiers.alt,
-                DragKind::ResizeTop {
-                    event,
-                    display_date,
-                    target_start_min,
-                },
-            ),
-            cx,
+        // 顶/底拉伸热区永不触发编辑弹窗，按下即激活液态时间胶囊零延迟渗出（复刻 `z1_ooze_start`）
+        let mut session = DragSession::new(
+            ev.position,
+            ev.modifiers.alt,
+            DragKind::ResizeTop {
+                event,
+                display_date,
+                target_start_min,
+            },
         );
+        session.active = true;
+        self.begin_drag(session, cx);
     }
 
     pub(crate) fn start_event_resize_bottom(
@@ -1421,18 +1423,17 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) {
         let target_end_min = event.end_min;
-        self.begin_drag(
-            DragSession::new(
-                ev.position,
-                ev.modifiers.alt,
-                DragKind::ResizeBottom {
-                    event,
-                    display_date,
-                    target_end_min,
-                },
-            ),
-            cx,
+        let mut session = DragSession::new(
+            ev.position,
+            ev.modifiers.alt,
+            DragKind::ResizeBottom {
+                event,
+                display_date,
+                target_end_min,
+            },
         );
+        session.active = true;
+        self.begin_drag(session, cx);
     }
 
     pub(crate) fn start_allday_move_drag(
@@ -1725,6 +1726,7 @@ impl Day0App {
                     }
                     event.start_min = target_start_min;
                     event.end_min = target_end_min;
+                    self.last_dragged_event_id = Some(event.id.clone());
                     self.commit_event_change("移动日程", event, cx);
                 }
             }
@@ -1735,6 +1737,7 @@ impl Day0App {
             } => {
                 if event.start_min != target_start_min {
                     event.start_min = target_start_min;
+                    self.last_dragged_event_id = Some(event.id.clone());
                     self.commit_event_change("调整时长", event, cx);
                 }
             }
@@ -1745,6 +1748,7 @@ impl Day0App {
             } => {
                 if event.end_min != target_end_min {
                     event.end_min = target_end_min;
+                    self.last_dragged_event_id = Some(event.id.clone());
                     self.commit_event_change("调整时长", event, cx);
                 }
             }
