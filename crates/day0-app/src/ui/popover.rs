@@ -1,0 +1,1101 @@
+use chrono::Datelike;
+use gpui::{
+    Bounds, Context, CursorStyle, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, PathBuilder, Pixels, ScrollDelta, ScrollEvent,
+    StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
+    relative,
+};
+use gpui_base::spring;
+use gpui_component::{
+    Icon, Sizable, StyledExt,
+    button::{Button, ButtonVariants},
+    h_flex,
+    input::Input,
+    v_flex,
+};
+use gpui_kit_assets::IconName;
+
+use day0_core::model::{
+    CalendarColor, Recurrence, format_duration_short, weekday_short,
+};
+
+use crate::palette::Day0Palette;
+use crate::ui::app::{Day0App, RulerDrag};
+use crate::ui::editor::EventDraft;
+use crate::ui::i18n::UiText;
+use crate::ui::motion::{
+    SPRING_CONTROL, SPRING_OVER, SPRING_REEL, card_nudge_y, cascade_in,
+};
+
+const POPOVER_W: f32 = 368.0;
+const POPOVER_EST_H: f32 = 430.0;
+
+fn format_time_padded(mins: u16) -> String {
+    let clamped = mins.min(24 * 60);
+    format!("{:02}:{:02}", clamped / 60, clamped % 60)
+}
+
+fn scroll_step_sign(ev: &ScrollEvent) -> i32 {
+    let dy = match ev.delta {
+        ScrollDelta::Lines(p) => p.y,
+        ScrollDelta::Pixels(p) => f32::from(p.y),
+    };
+    if dy > 0.05 {
+        -1
+    } else if dy < -0.05 {
+        1
+    } else {
+        0
+    }
+}
+
+/// 计算机械刻度尺当前可视分钟范围 `[min_m, max_m]`（保持固定 210m 宽视野，超长时长平滑右移）。
+fn ruler_window_mins(current_dur: f32) -> (f32, f32) {
+    let max_m = (current_dur + 75.0).max(210.0);
+    let min_m = (max_m - 210.0).max(0.0);
+    (min_m, max_m)
+}
+
+/// 120fps 纯矢量机械刻度尺时长拨盘（展开态独占空间，与收起态标签彻底错峰，零重叠）。
+fn paint_duration_ruler(
+    bounds: Bounds<Pixels>,
+    needle_dur: f32,
+    alpha: f32,
+    dark: bool,
+    pal: Day0Palette,
+    window: &mut Window,
+) {
+    if alpha <= 0.02 {
+        return;
+    }
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w < 24.0 || h < 14.0 {
+        return;
+    }
+
+    let (min_m, max_m) = ruler_window_mins(needle_dur);
+    let span = (max_m - min_m).max(1.0);
+    let first_tick = ((min_m / 5.0).ceil() as i32) * 5;
+    let last_tick = ((max_m / 5.0).floor() as i32) * 5;
+    let pad_x = 14.0_f32;
+    let usable_w = (w - pad_x * 2.0).max(1.0);
+    // 刻度主体放在下半区，顶部 14px 干净留给 `30m / 1h / 1.5h / 2h / 3h` 标尺数字
+    let cy = oy + 16.0 + (h - 22.0) * 0.5;
+
+    let lit_col: Hsla = if dark {
+        pal.text_primary.alpha(0.86 * alpha)
+    } else {
+        pal.text_primary.alpha(0.78 * alpha)
+    };
+    let dim_col: Hsla = if dark {
+        pal.text_muted.alpha(0.32 * alpha)
+    } else {
+        pal.text_muted.alpha(0.28 * alpha)
+    };
+    let needle_col = pal.today_badge_bg;
+
+    let mut m = first_tick;
+    while m <= last_tick {
+        let ratio = (m as f32 - min_m) / span;
+        let x = ox + pad_x + ratio * usable_w;
+        let edge_fade = (ratio / 0.08).min((1.0 - ratio) / 0.08).clamp(0.0, 1.0);
+        if edge_fade >= 0.04 {
+            let is_major = m % 30 == 0;
+            let is_quarter = m % 15 == 0;
+            let tick_h = if is_major {
+                18.0
+            } else if is_quarter {
+                13.0
+            } else {
+                9.0
+            };
+            let tick_w = if is_major { 1.4 } else { 1.0 };
+            let col = if m as f32 <= needle_dur + 0.5 {
+                lit_col.alpha(lit_col.a * edge_fade)
+            } else {
+                dim_col.alpha(dim_col.a * edge_fade)
+            };
+
+            let mut line = PathBuilder::stroke(px(tick_w));
+            line.move_to(point(px(x), px(cy - tick_h * 0.5)));
+            line.line_to(point(px(x), px(cy + tick_h * 0.5)));
+            if let Ok(path) = line.build() {
+                window.paint_path(path, col);
+            }
+        }
+        m += 5;
+    }
+
+    // 丝滑弹簧跟随的珊瑚橙指针与底部小三角游标
+    let needle_ratio = ((needle_dur - min_m) / span).clamp(0.0, 1.0);
+    let needle_x = ox + pad_x + needle_ratio * usable_w;
+    let mut needle = PathBuilder::stroke(px(2.2));
+    needle.move_to(point(px(needle_x), px(cy - 10.5)));
+    needle.line_to(point(px(needle_x), px(cy + 10.5)));
+    if let Ok(path) = needle.build() {
+        window.paint_path(path, needle_col.alpha(alpha));
+    }
+
+    let tri_y = oy + h - 3.0;
+    let tri_sz = 3.8;
+    let mut tri = PathBuilder::fill();
+    tri.move_to(point(px(needle_x), px(tri_y - tri_sz)));
+    tri.line_to(point(px(needle_x + tri_sz), px(tri_y)));
+    tri.line_to(point(px(needle_x - tri_sz), px(tri_y)));
+    tri.close();
+    if let Ok(path) = tri.build() {
+        window.paint_path(path, needle_col.alpha(alpha));
+    }
+}
+
+impl Day0App {
+    /// Calico 质感轻浮层编辑卡：复刻统一弹簧曲线（SPRING_CONTROL / SPRING_REEL / SPRING_OVER）、
+    /// 无边框大字标题、基线对齐双列大时间、滑动预设胶囊、零重叠展开式机械刻度尺。
+    pub(crate) fn render_event_popover(
+        &self,
+        draft: &EventDraft,
+        pop_t: f32,
+        pal: Day0Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.prefs.lang;
+        let txt = UiText::of(lang);
+        let dark = self.prefs.dark_mode;
+        let reduce = cx.reduce_motion();
+        let is_edit = draft.id.is_some();
+        let all_day = draft.all_day;
+        let selected_color = draft.color;
+        let selected_rec = draft.recurrence;
+        let is_secondary = draft.secondary;
+        let cc_sel = pal.card_styled(selected_color, dark, self.prefs.card_style);
+        let duration = draft.duration_mins();
+        let scrubbing = self.ruler_drag.is_some();
+        let ruler_active = scrubbing || self.ruler_expanded;
+
+        // 驱动级联入场与触感微回弹（仅动画活跃期内请求帧，静止零开销）
+        let open_elapsed = self.popover_opened_at.map(|t| t.elapsed().as_secs_f32());
+        let nudge_elapsed = self.popover_nudge_at.map(|t| t.elapsed().as_secs_f32());
+        if !reduce
+            && (open_elapsed.is_some_and(|e| e < 0.55) || nudge_elapsed.is_some_and(|e| e < 0.72))
+        {
+            window.request_animation_frame();
+        }
+
+        // 复用与快捷设置气泡一致的 SPRING_REEL (380ms) / SPRING_CONTROL (320ms) / SPRING_OVER (220ms)
+        let ruler_t = spring(
+            "day0-ruler-dial",
+            if ruler_active { 1.0_f32 } else { 0.0_f32 },
+            SPRING_REEL,
+            window,
+            cx,
+        );
+        let needle_dur = spring(
+            "day0-ruler-needle",
+            duration as f32,
+            SPRING_OVER,
+            window,
+            cx,
+        );
+
+        let preset_slot: Option<usize> = if all_day {
+            Some(3)
+        } else {
+            match duration {
+                15 => Some(0),
+                30 => Some(1),
+                60 => Some(2),
+                _ => None,
+            }
+        };
+        let preset_target = preset_slot.unwrap_or(2) as f32;
+        let preset_slide = spring("day0-ed-preset-slide", preset_target, SPRING_CONTROL, window, cx);
+        let preset_vis = spring(
+            "day0-ed-preset-vis",
+            if preset_slot.is_some() { 1.0_f32 } else { 0.0_f32 },
+            SPRING_OVER,
+            window,
+            cx,
+        );
+
+        let rec_idx = Recurrence::ALL
+            .iter()
+            .position(|&r| r == selected_rec)
+            .unwrap_or(0);
+        let rec_slide = spring("day0-ed-rec-slide", rec_idx as f32, SPRING_CONTROL, window, cx);
+
+        let win_size = window.viewport_size();
+        let win_w = f32::from(win_size.width).max(600.0);
+        let win_h = f32::from(win_size.height).max(460.0);
+
+        let (left, top) = match draft.anchor {
+            Some(pt) => {
+                let ax = f32::from(pt.x);
+                let ay = f32::from(pt.y);
+                let prefer_right = ax + 18.0 + POPOVER_W <= win_w - 14.0;
+                let x = if prefer_right {
+                    ax + 18.0
+                } else {
+                    (ax - POPOVER_W - 18.0).max(14.0)
+                };
+                let y = (ay - 48.0).clamp(48.0, (win_h - POPOVER_EST_H - 14.0).max(48.0));
+                (x, y)
+            }
+            None => (
+                ((win_w - POPOVER_W) * 0.5).max(14.0),
+                ((win_h - POPOVER_EST_H) * 0.40).max(52.0),
+            ),
+        };
+
+        let slide_y = if reduce {
+            0.0
+        } else {
+            (1.0 - pop_t.clamp(0.0, 1.0)) * 10.0
+        };
+        let nudge_y = card_nudge_y(nudge_elapsed, 0.55, reduce);
+        let card_opacity = if reduce {
+            1.0
+        } else {
+            pop_t.clamp(0.15, 1.0)
+        };
+        let pill_surface = if dark {
+            gpui::white().alpha(0.06)
+        } else {
+            pal.bg_pill
+        };
+
+        let (c0_y, c0_o) = cascade_in(open_elapsed, 0, 0.028, 6.0, reduce);
+        let (c1_y, c1_o) = cascade_in(open_elapsed, 1, 0.028, 6.0, reduce);
+        let (c2_y, c2_o) = cascade_in(open_elapsed, 2, 0.028, 6.0, reduce);
+        let (c3_y, c3_o) = cascade_in(open_elapsed, 3, 0.028, 6.0, reduce);
+        let (c4_y, c4_o) = cascade_in(open_elapsed, 4, 0.028, 6.0, reduce);
+
+        let rt = if reduce {
+            if ruler_active { 1.0 } else { 0.0 }
+        } else {
+            ruler_t.clamp(0.0, 1.0)
+        };
+        // 严格错峰交叉淡变：收起态标签 (0..0.38 淡出) 与 展开态刻度尺 (0.28..1.0 淡入) 永不重叠
+        let label_alpha = (1.0 - rt * 2.6).clamp(0.0, 1.0);
+        let dial_alpha = ((rt - 0.24) / 0.76).clamp(0.0, 1.0);
+
+        let (min_m, max_m) = ruler_window_mins(needle_dur);
+        let span_m = (max_m - min_m).max(1.0);
+        let scale_marks: Vec<(f32, &'static str)> = [
+            (30.0, "30m"),
+            (60.0, "1h"),
+            (90.0, "1.5h"),
+            (120.0, "2h"),
+            (150.0, "2.5h"),
+            (180.0, "3h"),
+            (240.0, "4h"),
+            (300.0, "5h"),
+            (360.0, "6h"),
+        ]
+        .into_iter()
+        .filter(|(m, _)| *m >= min_m + 14.0 && *m <= max_m - 14.0)
+        .map(|(m, lbl)| ((m - min_m) / span_m, lbl))
+        .collect();
+
+        div()
+            .id("popover-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .when(scrubbing, |el| el.cursor(CursorStyle::ResizeLeftRight))
+            .bg(if draft.anchor.is_some() {
+                gpui::transparent_black()
+            } else {
+                gpui::black().alpha(if dark { 0.34 } else { 0.12 })
+            })
+            .on_mouse_move(cx.listener(Self::on_ruler_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_ruler_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_ruler_mouse_up))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_draft(window, cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("editor-card")
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top + slide_y + nudge_y))
+                    .w(px(POPOVER_W))
+                    .p_4()
+                    .rounded(px(18.0))
+                    .bg(pal.bg_elevated)
+                    .border_1()
+                    .border_color(pal.border)
+                    .shadow_xl()
+                    .opacity(card_opacity)
+                    .occlude()
+                    .when(scrubbing, |el| el.cursor(CursorStyle::ResizeLeftRight))
+                    .gap_3()
+                    .on_mouse_move(cx.listener(Self::on_ruler_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_ruler_mouse_up))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    // ─── 1. 极简顶栏：左上圆形 ×（编辑态附红垃圾桶）/ 右上珊瑚橙 ↑ 确认 ───
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id("close-editor")
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .rounded(px(999.0))
+                                            .bg(pill_surface)
+                                            .hover(|s| s.bg(pal.bg_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_draft(window, cx);
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::X)
+                                                    .size(px(14.0))
+                                                    .text_color(pal.text_secondary),
+                                            ),
+                                    )
+                                    .when(is_edit, |el| {
+                                        el.child(
+                                            div()
+                                                .id("ed-delete")
+                                                .w(px(28.0))
+                                                .h(px(28.0))
+                                                .rounded(px(999.0))
+                                                .bg(pill_surface)
+                                                .hover(|s| s.bg(pal.now_red.alpha(0.14)))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.delete_draft(window, cx);
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::Trash)
+                                                        .size(px(13.0))
+                                                        .text_color(pal.now_red),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("ed-save")
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(999.0))
+                                    .bg(pal.today_badge_bg)
+                                    .hover(|s| s.bg(pal.today_badge_bg.alpha(0.88)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .shadow_xs()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_draft(window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::ArrowUp)
+                                            .size(px(14.0))
+                                            .text_color(gpui::white()),
+                                    ),
+                            ),
+                    )
+                    // ─── 2. Calico 无边框色条大字标题直输 ───
+                    .child(
+                        h_flex()
+                            .relative()
+                            .top(px(c0_y))
+                            .opacity(c0_o)
+                            .items_center()
+                            .gap_2p5()
+                            .pb_2()
+                            .border_b_1()
+                            .border_color(pal.grid_line)
+                            .child(
+                                div()
+                                    .w(px(4.0))
+                                    .h(px(24.0))
+                                    .rounded(px(999.0))
+                                    .flex_shrink_0()
+                                    .bg(cc_sel.bar),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.draft_title_input)
+                                        .appearance(false)
+                                        .large(),
+                                ),
+                            ),
+                    )
+                    // ─── 3. 基线严格对齐的 Calico 双列大号时间（支持滚轮微调） ───
+                    .when(!all_day, |el| {
+                        let date_text = format!(
+                            "{}/{} {}",
+                            draft.start_date.month(),
+                            draft.start_date.day(),
+                            weekday_short(draft.start_date, lang)
+                        );
+                        el.child(
+                            h_flex()
+                                .relative()
+                                .top(px(c1_y))
+                                .opacity(c1_o)
+                                .items_center()
+                                .justify_between()
+                                .px_0p5()
+                                // 开始列
+                                .child(
+                                    v_flex()
+                                        .id("ed-start-hero")
+                                        .flex_1()
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded(px(12.0))
+                                        .hover(|s| s.bg(pill_surface))
+                                        .cursor(CursorStyle::ResizeUpDown)
+                                        .on_scroll(cx.listener(
+                                            |this, ev: &ScrollEvent, _, cx| {
+                                                let sign = scroll_step_sign(ev);
+                                                if sign != 0 {
+                                                    let step = if ev.modifiers.alt { 5 } else { 15 };
+                                                    if let Some(d) = &mut this.draft {
+                                                        d.shift_start_min(sign * step);
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            h_flex()
+                                                .h(px(22.0))
+                                                .items_center()
+                                                .gap_0p5()
+                                                .child(
+                                                    Button::new("ed-day-prev")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::ChevronLeft)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(d) = &mut this.draft {
+                                                                d.shift_date(-1);
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(pal.text_secondary)
+                                                        .child(date_text.clone()),
+                                                )
+                                                .child(
+                                                    Button::new("ed-day-next")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::ChevronRight)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(d) = &mut this.draft {
+                                                                d.shift_date(1);
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .mt(px(2.0))
+                                                .pl(px(4.0))
+                                                .text_size(px(24.0))
+                                                .font_bold()
+                                                .text_color(pal.text_primary)
+                                                .child(format_time_padded(draft.start_min)),
+                                        ),
+                                )
+                                .child(
+                                    Icon::new(IconName::ChevronRight)
+                                        .size(px(14.0))
+                                        .text_color(pal.text_muted),
+                                )
+                                // 结束列（平时显示日期避免重复 `1h`，拉刻度尺时切换为珊瑚橙实时时长胶囊）
+                                .child(
+                                    v_flex()
+                                        .id("ed-end-hero")
+                                        .flex_1()
+                                        .items_end()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(px(12.0))
+                                        .bg(if ruler_active {
+                                            pal.today_badge_bg.alpha(0.08 * rt)
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(pill_surface))
+                                        .cursor(CursorStyle::ResizeUpDown)
+                                        .on_scroll(cx.listener(
+                                            |this, ev: &ScrollEvent, _, cx| {
+                                                let sign = scroll_step_sign(ev);
+                                                if sign != 0 {
+                                                    let step = if ev.modifiers.alt { 5 } else { 15 };
+                                                    if let Some(d) = &mut this.draft {
+                                                        d.shift_end_min(sign * step);
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            h_flex()
+                                                .h(px(22.0))
+                                                .items_center()
+                                                .justify_end()
+                                                .child(if ruler_active {
+                                                    div()
+                                                        .px_2()
+                                                        .py(px(1.5))
+                                                        .rounded(px(999.0))
+                                                        .bg(pal.today_badge_bg.alpha(0.16))
+                                                        .text_size(px(10.5))
+                                                        .font_semibold()
+                                                        .text_color(pal.today_badge_bg)
+                                                        .child(format_duration_short(duration))
+                                                } else {
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(pal.text_muted)
+                                                        .child(date_text)
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .mt(px(2.0))
+                                                .text_size(px(24.0))
+                                                .font_bold()
+                                                .text_color(if ruler_active {
+                                                    pal.today_badge_bg
+                                                } else {
+                                                    pal.text_primary
+                                                })
+                                                .child(format_time_padded(draft.end_min)),
+                                        ),
+                                ),
+                        )
+                    })
+                    // 全天模式日期跨度行
+                    .when(all_day, |el| {
+                        let span_days = (draft.end_date - draft.start_date).num_days() + 1;
+                        el.child(
+                            h_flex()
+                                .relative()
+                                .top(px(c1_y))
+                                .opacity(c1_o)
+                                .items_center()
+                                .justify_between()
+                                .px_2p5()
+                                .py_2()
+                                .rounded(px(12.0))
+                                .bg(pill_surface)
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("ed-ad-prev")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::ChevronLeft)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(d) = &mut this.draft {
+                                                        d.shift_date(-1);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(pal.text_primary)
+                                                .child(if draft.end_date > draft.start_date {
+                                                    format!(
+                                                        "{}/{} → {}/{}",
+                                                        draft.start_date.month(),
+                                                        draft.start_date.day(),
+                                                        draft.end_date.month(),
+                                                        draft.end_date.day()
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{}/{} {}",
+                                                        draft.start_date.month(),
+                                                        draft.start_date.day(),
+                                                        weekday_short(draft.start_date, lang)
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("ed-ad-next")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::ChevronRight)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(d) = &mut this.draft {
+                                                        d.shift_date(1);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("ed-span-minus")
+                                                .ghost()
+                                                .xsmall()
+                                                .label(UiText::day_minus_one(lang))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(d) = &mut this.draft {
+                                                        d.adjust_end_span(-1);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(pal.text_secondary)
+                                                .child(UiText::span_days_label(lang, span_days)),
+                                        )
+                                        .child(
+                                            Button::new("ed-span-plus")
+                                                .ghost()
+                                                .xsmall()
+                                                .label(UiText::day_plus_one(lang))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(d) = &mut this.draft {
+                                                        d.adjust_end_span(1);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    // ─── 4. 带弹簧滑块的快捷时长胶囊 [ 15m | 30m | 1h | 全天 ] ───
+                    .child(
+                        div()
+                            .relative()
+                            .top(px(c2_y))
+                            .opacity(c2_o)
+                            .h(px(34.0))
+                            .p(px(3.0))
+                            .rounded(px(11.0))
+                            .bg(pill_surface)
+                            .flex()
+                            .items_center()
+                            // 复用快捷设置气泡同款 320ms 白色浮起滑块（自定义时长时柔和淡出）
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(3.0))
+                                    .bottom(px(3.0))
+                                    .left(relative((preset_slide.clamp(0.0, 3.0) * 0.25) + 0.009))
+                                    .w(relative(0.232))
+                                    .rounded(px(8.0))
+                                    .bg(pal.bg_pill_active)
+                                    .shadow_xs()
+                                    .opacity(preset_vis.clamp(0.0, 1.0)),
+                            )
+                            .children([(15_u16, "15m"), (30, "30m"), (60, "1h")].into_iter().map(
+                                |(mins, label)| {
+                                    let active = !all_day && duration == mins;
+                                    div()
+                                        .id(("ed-preset", mins as usize))
+                                        .relative()
+                                        .flex_1()
+                                        .h_full()
+                                        .rounded(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(if active {
+                                            pal.text_primary
+                                        } else {
+                                            pal.text_secondary
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(d) = &mut this.draft {
+                                                d.all_day = false;
+                                                d.set_duration(mins);
+                                                this.ruler_expanded = false;
+                                                this.trigger_popover_nudge();
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(label)
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .id("ed-allday-toggle")
+                                    .relative()
+                                    .flex_1()
+                                    .h_full()
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(if all_day {
+                                        pal.text_primary
+                                    } else {
+                                        pal.text_secondary
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(d) = &mut this.draft {
+                                            d.all_day = !d.all_day;
+                                            this.ruler_expanded = false;
+                                            this.trigger_popover_nudge();
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(txt.all_day),
+                            ),
+                    )
+                    // ─── 5. 零重叠展开式机械刻度尺：收起态纯净标签 ↔ 按住/点开弹簧展开 120fps 精密刻度盘 ───
+                    .when(!all_day, |el| {
+                        let dial_h = 36.0 + 18.0 * rt;
+                        el.child(
+                            div()
+                                .id("ed-duration-ruler")
+                                .relative()
+                                .top(px(c3_y))
+                                .opacity(c3_o)
+                                .w_full()
+                                .h(px(dial_h))
+                                .rounded(px(12.0))
+                                .bg(if rt > 0.25 {
+                                    pal.bg_window
+                                } else {
+                                    pill_surface
+                                })
+                                .border_1()
+                                .border_color(if rt > 0.25 {
+                                    pal.today_badge_bg.alpha(0.45 * rt)
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(|s| {
+                                    if rt <= 0.25 {
+                                        s.bg(pal.bg_hover)
+                                    } else {
+                                        s
+                                    }
+                                })
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .overflow_hidden()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.ruler_drag = Some(RulerDrag {
+                                            origin_x: f32::from(ev.position.x),
+                                            origin_duration: duration,
+                                            moved: false,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                    let sign = scroll_step_sign(ev);
+                                    if sign != 0 {
+                                        let step = if ev.modifiers.alt { 5 } else { 15 };
+                                        if let Some(d) = &mut this.draft {
+                                            d.adjust_duration(-sign * step);
+                                            cx.notify();
+                                        }
+                                    }
+                                }))
+                                // 展开态精密机械刻度尺 + 顶部整点刻度标签（仅在淡出收起标签后出现，零重叠）
+                                .when(dial_alpha > 0.01, |r| {
+                                    r.child(
+                                        canvas(
+                                            |_, _, _| {},
+                                            move |bounds, _, window, _| {
+                                                paint_duration_ruler(
+                                                    bounds,
+                                                    needle_dur,
+                                                    dial_alpha,
+                                                    dark,
+                                                    pal,
+                                                    window,
+                                                );
+                                            },
+                                        )
+                                        .size_full(),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(3.0))
+                                            .left(px(14.0))
+                                            .right(px(14.0))
+                                            .h(px(12.0))
+                                            .opacity(dial_alpha)
+                                            .children(scale_marks.into_iter().map(
+                                                |(ratio, lbl)| {
+                                                    div()
+                                                        .absolute()
+                                                        .left(relative(ratio))
+                                                        .ml(px(-11.0))
+                                                        .w(px(22.0))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .text_size(px(9.0))
+                                                        .font_medium()
+                                                        .text_color(pal.text_muted)
+                                                        .child(lbl)
+                                                },
+                                            )),
+                                    )
+                                })
+                                // 收起态纯净标签：`↔ 时长           1h`（彻底不与刻度尺同框）
+                                .when(label_alpha > 0.01, |r| {
+                                    r.child(
+                                        h_flex()
+                                            .absolute()
+                                            .inset_0()
+                                            .px_3()
+                                            .items_center()
+                                            .justify_between()
+                                            .opacity(label_alpha)
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Icon::new(IconName::MoveHorizontal)
+                                                            .size(px(12.0))
+                                                            .text_color(pal.text_muted),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(pal.text_secondary)
+                                                            .child(txt.duration_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(pal.text_primary)
+                                                    .child(format_duration_short(duration)),
+                                            ),
+                                    )
+                                }),
+                        )
+                    })
+                    // ─── 6. 圆角胶囊属性区：颜色 / 重复（带弹簧滑块） / 无框胶囊备注 ───
+                    .child(
+                        v_flex()
+                            .relative()
+                            .top(px(c4_y))
+                            .opacity(c4_o)
+                            .gap_2p5()
+                            .child(
+                                h_flex()
+                                    .h(px(36.0))
+                                    .px_3()
+                                    .rounded(px(12.0))
+                                    .bg(pill_surface)
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text_secondary)
+                                            .child(txt.color_label),
+                                    )
+                                    .child(h_flex().gap_1p5().children(
+                                        CalendarColor::ALL.into_iter().enumerate().map(
+                                            |(c_idx, col)| {
+                                                let cc = pal.card_styled(
+                                                    col,
+                                                    dark,
+                                                    self.prefs.card_style,
+                                                );
+                                                let active = selected_color == col;
+                                                div()
+                                                    .id(("ed-col", c_idx))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(cc.bg)
+                                                    .border_2()
+                                                    .border_color(if active {
+                                                        cc.bar
+                                                    } else {
+                                                        cc.border
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(d) = &mut this.draft {
+                                                            d.color = col;
+                                                            this.trigger_popover_nudge();
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .when(active, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .w(px(7.0))
+                                                                .h(px(7.0))
+                                                                .rounded(px(999.0))
+                                                                .bg(cc.bar),
+                                                        )
+                                                    })
+                                            },
+                                        ),
+                                    )),
+                            )
+                            // 重复频率五段弹簧滑动胶囊 + 次要折叠胶囊
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .h(px(30.0))
+                                            .p(px(2.5))
+                                            .rounded(px(10.0))
+                                            .bg(pill_surface)
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(2.5))
+                                                    .bottom(px(2.5))
+                                                    .left(relative(
+                                                        (rec_slide.clamp(0.0, 4.0) * 0.20) + 0.008,
+                                                    ))
+                                                    .w(relative(0.184))
+                                                    .rounded(px(7.5))
+                                                    .bg(pal.bg_pill_active)
+                                                    .shadow_xs(),
+                                            )
+                                            .children(
+                                                Recurrence::ALL.into_iter().enumerate().map(
+                                                    |(r_idx, rec)| {
+                                                        let active = selected_rec == rec;
+                                                        div()
+                                                            .id(("ed-rec", r_idx))
+                                                            .relative()
+                                                            .flex_1()
+                                                            .h_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .text_size(px(11.0))
+                                                            .font_medium()
+                                                            .text_color(if active {
+                                                                pal.text_primary
+                                                            } else {
+                                                                pal.text_secondary
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Some(d) = &mut this.draft
+                                                                    {
+                                                                        d.recurrence = rec;
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(rec.label_for(lang))
+                                                    },
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ed-secondary")
+                                            .px_2p5()
+                                            .h(px(30.0))
+                                            .rounded(px(10.0))
+                                            .bg(if is_secondary {
+                                                pal.accent.alpha(0.16)
+                                            } else {
+                                                pill_surface
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .font_medium()
+                                            .text_color(if is_secondary {
+                                                pal.accent
+                                            } else {
+                                                pal.text_muted
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(d) = &mut this.draft {
+                                                    d.secondary = !d.secondary;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(txt.fold_in_focus),
+                                    ),
+                            )
+                            // 无边框圆角浅灰胶囊备注行（与上面属性行语言完全统一）
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(12.0))
+                                    .bg(pill_surface)
+                                    .child(
+                                        Input::new(&self.draft_notes_input)
+                                            .appearance(false)
+                                            .small(),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}

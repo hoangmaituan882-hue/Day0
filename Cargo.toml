@@ -1,0 +1,35 @@
+[workspace]
+members = ["crates/day0-core", "crates/day0-app"]
+default-members = ["crates/day0-app"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+
+# 调 UI 极速开发 Profile：
+# - 自己的代码零优化、不生成大 PDB，配合 lld-link 增量改 UI 仅需 ~1.5-3 秒
+# - 第三方图形与组件库预优化（opt-level = 2），运行期保持 120fps 丝滑
+[profile.dev]
+opt-level = 0
+debug = 0
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+# 发版 Profile：单二进制极小体积 + 满血优化
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
