@@ -1,0 +1,153 @@
+# Day0 设计规范与工程指南（DESIGN.md）
+
+> 本文档沉淀 **Day0**（纯 Rust GPUI 0.3 桌面端 + Flutter & Rust FFI 移动端）在视觉、交互、动效与架构打磨中确立的**硬性红线（禁止）**、**关键避坑点（注意）**以及**可直接复用的组件与模式（复用）**。
+> 后续新增功能、调整 UI 或跨端同步时，请先对照本规范执行，避免重复踩坑。
+
+---
+
+## 一、核心设计原则
+
+- **macOS / Apple HIG 极简克制**：界面、图标和空间层次本身要能“说话”，文字保持最精炼的语义标签，把呼吸感与焦点留给时间块和当前时刻线。
+- **物理真实与 1:1 跟手**：手势追踪、弹簧回弹、液态融接与逐位数字滚动均遵循苹果临界阻尼物理（零生硬跳变、任意时刻可中断重定向、静止 0% CPU 开销）。
+- **单大脑双形态一致**：`day0-core` 作为桌面端与移动端的唯一逻辑大脑；双端共享 6 色体系、Classic（柔和）/ Solid（色块）双卡片样式、液态时间胶囊与 0ms 离线自然语言求解器。
+
+---
+
+## 二、禁止事项（Red Lines）
+
+### 2.1 文案与信息呈现（严格禁止）
+- **禁止冗余解释文案**：UI 布局、控件或图标本身已经表达清楚的地方，**绝不添加**引导语、解释性长句、提示副标题（如“点击此处可更换…”、“双指可缩放…”）。
+- **禁止拉伸时长挤占标题或截断时间行**：
+  - 禁止将拉伸时长胶囊塞进纯色块卡片标题同一行右侧（会挤压标题导致单行突然折两行、窄卡直接挡字）；
+  - 禁止将 `· 2h 30m` 拼到柔和卡片顶部 `13:30 – 16:00` 同一行（窄卡会被截断为 `13:30 – 16:00 · 2h 3...`）。
+  - **正确做法**：统一浮在卡片**右下角**（色块 `height >= 48px`、柔和 `height >= 52px` 才显示，矮卡直接隐去）。
+- **禁止默认显示农历与冗余装饰**：农历默认关闭（仅设置中手动开启），保持网格清爽留白。
+
+### 2.2 GPUI 0.3 与 Flutter 渲染红线（严格禁止）
+- **禁止依赖 GPUI `overflow_hidden()` 做圆角裁切**：GPUI 0.3 的 `overflow_hidden()` 按**矩形**裁切，不会沿父容器 `rounded(R)` 裁切满宽有底色的子元素（会导致顶部/底部出现 90° 硬直角）。
+  - **正确做法**：任何贴边有 `bg(...)` 的子容器必须显式补齐匹配圆角（如外框 `rounded(16)` + `border_1()`，顶栏子容器配 `.rounded_t(px(15.0))`）；顶部 1px 高光条必须左右内缩 `5–6px` 并 `rounded(999)`。
+- **禁止在动态高度抽屉内放 `.flex_1()` 子行或父级 `.gap_*()`**：
+  - 在 `h(px(156.0 * t))` 内放 `.flex_1()` 会让每帧行高被挤压重排，导致展开/收缩期间**文字剧烈抽搐**；
+  - 卸载阈值过大（如 `t > 0.02`）叠加父级 `gap_2()` 会导致收缩末尾突然吞掉 `11px`，引起**整个面板跳动抽搐**。
+  - **正确做法**：采用「固定内高裁切抽屉范式」（见第四节 4.3）。
+- **禁止在移动端用外层 `GestureDetector(onScale...)` 直接包 `SingleChildScrollView` 做纵向密度捏合**：
+  - Flutter 手势竞技场中内层垂直滚动会优先抢占纵向双指移动；
+  - 禁止用 `horizontalScale / verticalScale` 比例判轴（窄横距除法放大，自然斜向捏合会误触发横向切天数）。
+  - **正确做法**：使用原始多指 `Listener` + 真实像素跨度增量锁轴 + 双指落地瞬切 `NeverScrollableScrollPhysics`。
+- **禁止将 `hour_height` 硬切而仅对卡片做弹簧**：切换密度时若只靠 `CardFlowAnimator` 缓动卡片、直接改 `hour_h`，网格线、整点刻度和红色当前时刻线/胶囊会瞬间跳跃，与卡片严重脱节。
+- **禁止后台空转动画帧**：`window.request_animation_frame()` 或 Flutter `Ticker` 仅允许在弹簧/滚字/拖拽活跃期内驱动，动画收敛后必须自动停帧，静止时保证 0% CPU。
+- **禁止 `day0-core` 引入 GUI 依赖**：`day0-core` 严禁依赖 `gpui`、`gpui-component` 或任何平台窗口 crate。
+
+### 2.3 视觉一致性与交互红线（严格禁止）
+- **禁止给拖拽目标列或列头铺珊瑚橙蒙版发光**：会与「今天」的珊瑚橙圆标撞色（像同时出现两个“今天”），破坏纯白网格留白。同列拉伸/新建保持 100% 纯白；跨天移动至非今日列时，最多仅在目标列头数字给极淡中性灰圆底（`pal.bg_pill`）。
+- **禁止色块卡片拉伸热区铺满宽暗带 & 禁止柔和卡片常驻压字底线**：顶/底拉伸热区平时必须完全隐形，仅悬停到热区时居中柔和浮现一根 `22×2.5px` 圆角微抓手。
+- **禁止液态胶囊与绑定卡片出现色差或黑框割裂**：
+  - 纯色块卡片在按压、拖拽及液态回吸期间必须锁定为纯净 `cc.bg`（与胶囊 100% 同色，不切暗 `cc.bg_hover`，不加深色外描边）；
+  - 柔和卡片拖拽期外框保持柔和 `cc.border`，杜绝深色外框与左侧 3px 彩条并排形成“双竖线”。
+- **禁止柔和卡片液态桥埋入彩条右边缘**：3px 彩条内埋超过中轴线在高 DPI 舍入下会戳出彩条右侧露出 1px 90° 硬台阶（只能埋至彩条中轴线 `wall_x + 1.5`）。
+- **禁止在 `CardStyle::Solid` 下用 `cc.bar` 绘制选中环/中心点**：Solid 色板中 `cc.bg == cc.bar`，选中态会完全隐身；必须改用高对比 `cc.title`。
+
+---
+
+## 三、注意事项（关键细节与避坑清单）
+
+### 3.1 双卡片样式与图标显示规则
+| 维度 | `CardStyle::Classic`（柔和） | `CardStyle::Solid`（色块） |
+|---|---|---|
+| 底色与文字 | 浅粉彩 `cc.bg` + 深色标题 `cc.title` + 次色时间 `cc.meta` | 高饱和 `cc.bg` + WCAG AAA/AA 极深墨字 `cc.title` |
+| 左侧标识 | 内嵌 3px 圆角竖彩条（`cc.bar`，位于 `card_left + 3.2..6.2`） | 无竖彩条，整卡为纯色块 |
+| 图标显示 | 默认纯文字；仅用户手动选定图标（`Some(key)`）时在标题前显示 | 显示 `resolve_event_icon`（`None` 自动匹配 / `Some("")` 隐藏 / `Some(key)` 指定） |
+| 悬停与拖拽反馈 | 闲置悬停 `cc.bg_hover`；液态绑定期锁定 `cc.bg` + 柔边框 | 闲置悬停 `shadow_sm()` 轻浮起不暗化；拖拽期 `shadow_lg()` + 1px 内缩顶高光 |
+| 液态胶囊配色 | `cc.bar` + 白字（浅色 `Slate` 特化为 `#4B5563` 保对比度） | 与卡片完全一致的 `cc.bg` + `cc.title` |
+
+### 3.2 叠层顺序、事件冒泡与面板互斥
+- **绝对定位装饰层必须先绘置底**：例如设置窗口顶栏居中标题 `div().absolute().inset_0()` 必须排在左上角三圆点之前，确保不拦截红点关闭热区。
+- **嵌套交互按钮双重阻断冒泡**：如编辑浮层开始时间块内的 `< 日期 >` 按钮，必须在日期行 `on_mouse_down` 与按钮 `on_click` 上调用 `cx.stop_propagation()`，避免切日期误触展开时间盘。
+- **浮层内联抽屉严格互斥**：编辑浮层中的「图标选择盘」「开始/结束时间盘」「机械时长刻度尺」同一时刻最多展开一个；点开任一个、切换快捷时长或切全天时自动收起另外两个。
+- **新建草稿零闪烁无缝停留**：拖拉新建与草稿预览复用同一个 `VIRTUAL_DRAG_ID`，松手打开编辑浮层时卡片原地不消失、不跳列，输入标题/换图标/改时间/改颜色/切全天即时同步网格与全天带。
+- **跨事件打开必须重置滚动数字轨道**：打开新/旧日程编辑浮层或新一次拖拽时，调用 `numeric_rolls.reset(...)`，防止上一次的旧数字滚动到新日程的初始数字。
+
+### 3.3 液态时间胶囊与时间轴几何精度
+- **三次贝塞尔桥单调不交约束**：胶囊侧切线控制柄限幅在 `<= pr * 0.72`（保证 `cp1_top.y < pill_cy < cp1_bot.y`），无论胶囊在卡片上方、齐平还是弧线斜降切入，均满足 Bernstein 凸包不自交。
+- **穿壁消融防折返**：水滴接近卡片壁面进入 `gap <= 1.5 -> -4.0` 区间时通过 `enter_fade` 平滑消融，并在 `rcx >= wall_x - 1.5` 立即停止绘桥，杜绝吸收瞬间桥身反向折返。
+- **弧线飞回追踪与投影降落**：释放水滴时保留原附着角（底边拉伸吸回底角），每帧通过 `retracting_key` 追踪仍在弹簧回正中的卡片边缘；触碰卡片前提前把投影降为 0，水滴深入 `absorb_point` 卡片/彩条内部后再淡出收尾。
+- **时间槽整点双重避让**：左侧 `1:00..23:00` 整点刻度不仅要避让拖拽中的液态胶囊（`pill_fade`），还必须避让红色当前时刻胶囊（`now_top` 附近 `8..19px` 柔和淡隐），避免 `0:49` 压住 `1:00`。
+- **桌面端密度缩放视口锚定**：由 `day0-grid-hour-h` 弹簧统一驱动 `hour_h`，活跃期内卡片 `snap_vertical = true` 与网格线、红线、红胶囊 1:1 锁帧；滚在 `0:00` 顶部时贴顶自然展开，滚在中段时按视口 `42%` 高度稳住注视时刻。
+
+### 3.4 移动端多指手势与动效细节
+- **锁轴死区与重标定**：双指移动超过 `8–10px` 死区后按像素跨度增量锁定为横向（`dSpanX > dSpanY * 1.25 && max(dx) > 36`）或纵向密度（含自然斜向捏合），锁轴瞬间重标定基准跨度以消除初始阶跃。
+- **卡片零延迟跟随 & 防松手误触**：捏合与弹簧回弹期卡片 `AnimatedPositioned` 切为 `Duration.zero`；`_wasMultiTouch` 必须等到 `_activePointers.isEmpty` 才清零，防止两指先后离屏的 30ms 内误触发滚动、单指横滑切天或长按拖卡。
+- **越界橡皮筋 + 临界阻尼滑停**：超出 `24–108 px/h` 用对数橡皮筋阻尼并在松手后以 `SpringSimulation(mass: 1, stiffness: 320, damping: 35.8)` 回弹；正常范围带温和微惯性滑停，掠过 `1.0×`（`62px/h`）与 `31px/h` 聚簇线给轻量触感反馈。
+
+### 3.5 数据兼容与构建注意
+- **SQLite 演进必须幂等兼容**：`CalendarEvent` 新增字段一律带 `#[serde(default)]`，`Day0Store::open_at` 启动时用幂等 `let _ = conn.execute("ALTER TABLE ... ADD COLUMN ...", []);` 迁移旧库。
+- **Windows 快速编译防锁文件**：链接 `day0.exe` 前需先结束正在运行的 `day0.exe` 进程；设置 `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` 指向 Rust 内置 `rust-lld.exe`，增量编译约 `2–5s`。
+- **避免 `cargo check --workspace` 跨目标缓存冲突**：桌面校验使用 `cargo build --bin day0` + `cargo test -p day0-core -p day0-ffi`；移动端校验使用 `flutter analyze` + `flutter test`。
+- **无障碍动效开关**：所有自定义弹簧、滚字、级联入场与微回弹必须检查 `cx.reduce_motion()`，开启减弱动效时直接呈现终态。
+
+---
+
+## 四、可复用组件与模式清单（Reusable Catalog）
+
+### 4.1 共享核心大脑（`crates/day0-core` — 桌面 & 移动通用）
+| 模块 / API | 位置 | 能力说明 |
+|---|---|---|
+| `layout_all_day` / `layout_day_timed` / `layout_day_timed_adaptive` | [layout.rs](crates/day0-core/src/layout.rs) | 跨天全天排道、重叠贪心分列、聚焦折叠与移动端双向缩放动态 LOD 聚簇 |
+| `snap_minutes` / `y_to_exact_minutes` / `compute_drag_create_range` / `compute_resize_top/bottom` | [layout.rs](crates/day0-core/src/layout.rs) | 15m/5m 磁吸、边界钳位与时长拉伸纯数学函数 |
+| `parse_nl_schedule` + `solve_candidates` | [nlp.rs](crates/day0-core/src/nlp.rs) | 0ms 离线中/日/英自然语言日程解析、软硬约束评分与前后准备/收尾插空求解 |
+| `lunar_short_label` | [lunar.rs](crates/day0-core/src/lunar.rs) | 1900–2100 本地离线农历查表 |
+| `HistoryStack` / `UndoAction` | [history.rs](crates/day0-core/src/history.rs) | 100 步可分支清理撤销/重做栈 |
+| `Day0Store` | [storage.rs](crates/day0-core/src/storage.rs) | SQLite WAL 存储、便携/安装双路径探测与幂等 Schema 升级 |
+
+### 4.2 桌面端动效与物理原语（`crates/day0-app/src/ui/`）
+| 可复用组件 / 常量 | 位置 | 适用场景与用法 |
+|---|---|---|
+| `SPRING_CONTROL` (320ms, d=1.0) | [motion.rs](crates/day0-app/src/ui/motion.rs) | 分段胶囊滑块、抽屉展开/收起、胶囊宽幅变形、时间轴密度缩放（零过冲首选） |
+| `SPRING_OVER` (220ms, d=1.0) | [motion.rs](crates/day0-app/src/ui/motion.rs) | 轻浮微胶囊显隐、刻度尺游标、悬停底条快速跟手 |
+| `SPRING_REEL` (380ms, d=0.96) | [motion.rs](crates/day0-app/src/ui/motion.rs) | 原地生长菜单、浮层入场、刻度尺本体展开 |
+| `SPRING_PANEL` (360ms, d=1.0) | [motion.rs](crates/day0-app/src/ui/motion.rs) | 侧栏、待办抽屉、议程速览面板展开收起 |
+| `NumericRollBank` + `estimate_pill_width` | [motion.rs](crates/day0-app/src/ui/motion.rs) | **Apple `.numericText()` 逐位滚动引擎**：任意动态数字（时长胶囊、液态时刻、浮层大号时间、待办计数）直接调用 `.render(key, text, val, ...)`，自动方向差分滚动 + 前缀锁定 + 静止零开销 |
+| `smoothstep` / `glide` / `cascade_in` / `card_nudge_y` / `row_wave_y` | [motion.rs](crates/day0-app/src/ui/motion.rs) | 浮层分区错峰级联入场、切选项微回弹、菜单行波浪 |
+| `CardFlowAnimator` + `rebalance_preferred_right` | [liquid_pill.rs](crates/day0-app/src/ui/liquid_pill.rs) | 重叠卡片 4 自由度临界阻尼弹簧避让（支持 `snap_vertical` 与密度弹簧锁帧） |
+| `LiquidPillState` + `CardEdgeGeom` + `render_liquid_pill_overlay` | [liquid_pill.rs](crates/day0-app/src/ui/liquid_pill.rs) | G1 三次贝塞尔液态桥、可中断弹射与实时追踪弧线融没胶囊 |
+| `BoundsTracker` | [drag.rs](crates/day0-app/src/ui/drag.rs) | 基于 `gpui::canvas` `prepaint` 的零成本绝对坐标采集器，用于任意拖拽/锚点浮层定位 |
+
+### 4.3 桌面端标准 UI 范式（直接复制结构即可）
+1. **固定内高零抽搐抽屉（已复用于时间盘 & 图标盘）**：
+   ```rust
+   // 父容器不设 gap；8px 间距包在固定内高里；使用临界阻尼 SPRING_CONTROL
+   if drawer_t > 0.003 {
+       div()
+           .w_full()
+           .h(px(TOTAL_H * drawer_t)) // 外框纯裁切，0..TOTAL_H
+           .overflow_hidden()
+           .child(
+               div()
+                   .relative()
+                   .top(px((drawer_t - 1.0) * 8.0))
+                   .w_full()
+                   .h(px(TOTAL_H))    // 内框永远固定像素高度，子行全部固定 h(px(..)) 禁用 flex_1
+                   .pt(px(8.0))
+                   .opacity(smoothstep(0.0, 0.58, drawer_t))
+                   .child(fixed_inner_panel),
+           )
+   }
+   ```
+2. **滚动数字 + 弹簧自适应宽幅微胶囊（已复用于卡片右下角时长 & 浮层右上时长）**：
+   - `target_w = estimate_pill_width(&text, font_size, pad_x)` → `spring(w_id, target_w, SPRING_CONTROL, window, cx)`；
+   - 外壳固定锚点（如 `.right(px(5.5)).bottom(px(4.5))`）+ `.w(px(anim_w)).overflow_hidden()`；
+   - 内部直接塞 `self.numeric_rolls.render(...)`。
+3. **无干扰悬停居中微抓手（已复用于双样式卡片顶/底拉伸热区）**：
+   - 隐形全宽热区加 `.group("ev-res-bot")`；
+   - 内部居中 `22×2.5px` 圆角条设 `.opacity(0.0).group_hover("ev-res-bot", |s| s.opacity(1.0))`。
+
+### 4.4 视觉资产与多语言（`crates/day0-app/src/`）
+- **色板**：[palette.rs](crates/day0-app/src/palette.rs) — `Day0Palette::for_mode(dark)`、`card_styled(color, dark, style)`、`liquid_pill_colors(color, dark, style)`。
+- **图标体系**：[assets.rs](crates/day0-app/src/assets.rs) — `Day0Icons` 按需静态嵌入宏、`EVENT_ICON_CATALOG`（24 枚 6×4 精选图标）、`event_icon_by_key`、`resolve_event_icon`、`infer_event_icon`。
+- **双语文案**：[i18n.rs](crates/day0-app/src/ui/i18n.rs) — `UiText::of(lang)`（简体中文 / 日本語，严格极简词条）。
+
+### 4.5 移动端可复用模块（`mobile/lib/`）
+- **FFI 桥接**：[day0_bridge.dart](mobile/lib/bridge/day0_bridge.dart) — 直接调用 `libday0_ffi.so` 执行布局、存储、农历与 NLP 求解。
+- **原始多指双向捏合引擎**：[timeline_view.dart](mobile/lib/views/timeline_view.dart) — `_onRawPointerDown/Move/UpOrCancel` + `_applyDensityRubberBand` + `_animateHourHeightTo`（可复用于任何可滚动双轴缩放视图）。
+- **液态时间胶囊画笔**：[liquid_time_pill.dart](mobile/lib/views/liquid_time_pill.dart) — `LiquidTimePillPainter` 与 `LiquidPillFrame`。
+- **可中断三段式底卡 & 机械刻度尺**：[peek_detail_sheet.dart](mobile/lib/sheets/peek_detail_sheet.dart)（1:1 拖拽 + 橡皮筋）、[composer_sheet.dart](mobile/lib/sheets/composer_sheet.dart)（渐隐时间滚轮 + 5m 触感机械刻度尺）。

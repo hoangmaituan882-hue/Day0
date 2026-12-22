@@ -28,4 +28,4 @@ cargo test -p day0-core -p day0-ffi
 cd mobile && flutter build apk --debug
 ```
 
-See [DEVELOPMENT.md](./DEVELOPMENT.md) for architecture, workspace layout, build optimizations, and GPUI conventions.
+See [DEVELOPMENT.md](./DEVELOPMENT.md) for architecture, workspace layout, build optimizations, and GPUI conventions, and [DESIGN.md](./DESIGN.md) for UI/motion red lines, pitfalls, and reusable primitives.
