@@ -83,6 +83,8 @@ pub struct Day0App {
     pub(crate) draft: Option<EventDraft>,
     pub(crate) popover_opened_at: Option<Instant>,
     pub(crate) popover_nudge_at: Option<Instant>,
+    /// 轻浮层内联时间选择器状态：0=关闭，1=调开始时间，2=调结束时间
+    pub(crate) popover_time_picker: u8,
     pub(crate) ruler_drag: Option<RulerDrag>,
     pub(crate) ruler_expanded: bool,
     pub(crate) agenda_peek: Option<(String, NaiveDate)>,
@@ -196,10 +198,16 @@ impl Day0App {
         subscriptions.push(cx.subscribe_in(
             &draft_title_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if this.draft.is_some() {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
                     this.save_draft(window, cx);
                 }
+                _ => {}
             },
         ));
 
@@ -282,6 +290,7 @@ impl Day0App {
             draft: None,
             popover_opened_at: None,
             popover_nudge_at: None,
+            popover_time_picker: 0,
             ruler_drag: None,
             ruler_expanded: false,
             agenda_peek: None,
@@ -903,6 +912,7 @@ impl Day0App {
     pub(crate) fn close_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ruler_drag = None;
         self.ruler_expanded = false;
+        self.popover_time_picker = 0;
         if self.draft.take().is_some() {
             window.focus(&self.focus_handle, cx);
             cx.notify();
@@ -1026,6 +1036,7 @@ impl Day0App {
         self.nl_mode = NlMode::Idle;
         self.ruler_drag = None;
         self.ruler_expanded = false;
+        self.popover_time_picker = 0;
         self.popover_opened_at = Some(Instant::now());
         self.popover_nudge_at = None;
         self.draft = Some(EventDraft::new_range(date, start_min, end_min, anchor));
@@ -1051,6 +1062,7 @@ impl Day0App {
         self.span_menu_open = false;
         self.ruler_drag = None;
         self.ruler_expanded = false;
+        self.popover_time_picker = 0;
         self.popover_opened_at = Some(Instant::now());
         self.popover_nudge_at = None;
         self.draft = Some(EventDraft::from_event(&ev, anchor));
@@ -1097,6 +1109,8 @@ impl Day0App {
 
     pub(crate) fn save_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ruler_drag = None;
+        self.ruler_expanded = false;
+        self.popover_time_picker = 0;
         let Some(draft) = self.draft.take() else {
             return;
         };
@@ -1117,6 +1131,8 @@ impl Day0App {
 
     pub(crate) fn delete_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ruler_drag = None;
+        self.ruler_expanded = false;
+        self.popover_time_picker = 0;
         let Some(draft) = self.draft.take() else {
             return;
         };

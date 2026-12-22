@@ -41,11 +41,14 @@ struct AnimatedPlacedBlock {
 }
 
 impl Day0App {
-    /// 构造实时拖拽生效后的虚拟事件列表，驱动冲突分列实时弹簧避让（复刻两段视频核心手感）。
+    /// 构造实时拖拽或草稿编辑生效后的虚拟事件列表：
+    /// 1. 拖拽期间驱动冲突分列实时弹簧避让；
+    /// 2. 拖拉/双击新建松手后，草稿卡片继续以相同 ID 停留在时间轴上（改标题/时间/颜色实时联动网格）。
     /// 返回 `(live_events, active_timed_drag_id, active_day, is_resize_bottom, show_resize_dur)`。
     fn build_live_timed_events(
         &self,
         visible_events: &[CalendarEvent],
+        cx: &Context<Self>,
     ) -> (
         Vec<CalendarEvent>,
         Option<String>,
@@ -55,6 +58,45 @@ impl Day0App {
     ) {
         let mut live = visible_events.to_vec();
         let Some(session) = self.drag.as_ref().filter(|d| d.active) else {
+            // 无活跃拖拽时：若有正在新建/编辑的草稿，持续在时间轴上实时呈现卡片不消失
+            if let Some(draft) = &self.draft {
+                let txt = UiText::of(self.prefs.lang);
+                let raw_title = self.draft_title_input.read(cx).value().trim().to_string();
+                let live_title = if raw_title.is_empty() {
+                    txt.new_event.to_string()
+                } else {
+                    raw_title
+                };
+                if let Some(edit_id) = draft.id.as_deref() {
+                    if let Some(ev) = live.iter_mut().find(|e| e.id == edit_id) {
+                        ev.title = live_title;
+                        ev.start_date = draft.start_date;
+                        ev.end_date = draft.end_date.max(draft.start_date);
+                        ev.all_day = draft.all_day;
+                        ev.start_min = draft.start_min;
+                        ev.end_min = draft.end_min.max(draft.start_min + 15).min(24 * 60);
+                        ev.color = draft.color;
+                        ev.recurrence = draft.recurrence;
+                        ev.secondary = draft.secondary;
+                    }
+                } else {
+                    live.push(CalendarEvent {
+                        id: VIRTUAL_DRAG_ID.to_string(),
+                        title: live_title,
+                        notes: String::new(),
+                        start_date: draft.start_date,
+                        end_date: draft.end_date.max(draft.start_date),
+                        all_day: draft.all_day,
+                        start_min: draft.start_min,
+                        end_min: draft.end_min.max(draft.start_min + 15).min(24 * 60),
+                        color: draft.color,
+                        recurrence: draft.recurrence,
+                        todo_id: draft.todo_id.clone(),
+                        completed: draft.completed,
+                        secondary: draft.secondary,
+                    });
+                }
+            }
             return (live, None, None, false, false);
         };
         match &session.kind {
@@ -189,8 +231,6 @@ impl Day0App {
         let days = self.visible_days();
         let day_count = days.len().max(1);
         let visible_events = self.visible_events();
-        let (all_day_spans, lane_count) = layout_all_day(&visible_events, &days);
-        let all_day_h = (lane_count.max(1) as f32) * 26.0 + 10.0;
         let hour_h = self.prefs.hour_height;
         let total_grid_h = hour_h * 24.0;
         let now_top = (self.now_mins as f32 / 60.0) * hour_h;
@@ -203,9 +243,11 @@ impl Day0App {
             .map(str::to_string);
         let allday_preview = self.active_allday_preview(&days);
 
-        // 实时冲突分列布局 + 弹簧步进 + 液态时间胶囊坐标求解
+        // 实时冲突分列布局 + 弹簧步进 + 液态时间胶囊坐标求解（同时覆盖草稿停留态与全天草稿条）
         let (live_events, active_timed_id, active_timed_day, is_resize_bottom, show_resize_dur) =
-            self.build_live_timed_events(&visible_events);
+            self.build_live_timed_events(&visible_events, cx);
+        let (all_day_spans, lane_count) = layout_all_day(&live_events, &days);
+        let all_day_h = (lane_count.max(1) as f32) * 26.0 + 10.0;
         let dt = self.card_flow.next_dt();
         let content_w = f32::from(self.grid_content_bounds.get().size.width).max(200.0);
         let col_w = content_w / day_count as f32;
@@ -217,6 +259,11 @@ impl Day0App {
 
         let prefer_right_id = active_timed_id
             .as_deref()
+            .or_else(|| {
+                self.draft
+                    .as_ref()
+                    .map(|d| d.id.as_deref().unwrap_or(VIRTUAL_DRAG_ID))
+            })
             .or(self.last_dragged_event_id.as_deref());
 
         for (col_idx, &day) in days.iter().enumerate() {
@@ -1062,12 +1109,14 @@ impl Day0App {
                 let solid = self.prefs.card_style == CardStyle::Solid;
                 let cc = pal.card_styled(event.color, self.prefs.dark_mode, self.prefs.card_style);
                 let is_virtual = event.id == VIRTUAL_DRAG_ID;
-                let is_editing = !is_virtual
-                    && self
-                        .draft
-                        .as_ref()
-                        .and_then(|d| d.id.as_deref())
-                        == Some(event.id.as_str());
+                let is_draft_preview = is_virtual && self.draft.is_some();
+                let is_editing = is_draft_preview
+                    || (!is_virtual
+                        && self
+                            .draft
+                            .as_ref()
+                            .and_then(|d| d.id.as_deref())
+                            == Some(event.id.as_str()));
                 let ev_for_move = event.clone();
                 let ev_for_top = event.clone();
                 let ev_for_bot = event.clone();
@@ -1114,6 +1163,7 @@ impl Day0App {
                                     el.border_1().border_color(cc.title.alpha(0.58))
                                 })
                                 .when(is_active_drag, |el| el.shadow_lg())
+                                .when(is_editing && !is_active_drag, |el| el.shadow_md())
                                 .when(!is_active_drag, |el| el.hover(|s| s.bg(cc.bg_hover)))
                                 .cursor(if is_active_drag {
                                     CursorStyle::ClosedHand
@@ -1140,15 +1190,16 @@ impl Day0App {
                                         }),
                                     )
                                 })
-                                // 拖拽抬起态顶部 1px 微亮内高光（还原视频顶光雕塑感）
+                                // 拖拽抬起态顶部 1px 微亮内高光（内缩避开卡片圆角）
                                 .when(is_active_drag, |el| {
                                     el.child(
                                         div()
                                             .absolute()
                                             .top_0()
-                                            .left(px(2.0))
-                                            .right(px(2.0))
+                                            .left(px(5.0))
+                                            .right(px(5.0))
                                             .h(px(1.2))
+                                            .rounded(px(999.0))
                                             .bg(specular_top),
                                     )
                                 })
@@ -1332,6 +1383,7 @@ impl Day0App {
                                 cc.border.alpha(0.55)
                             })
                             .when(is_active_drag, |el| el.shadow_lg())
+                            .when(is_editing && !is_active_drag, |el| el.shadow_md())
                             .when(!is_active_drag, |el| el.hover(|s| s.bg(cc.bg_hover)))
                             .cursor(if is_active_drag {
                                 CursorStyle::ClosedHand
@@ -1354,15 +1406,16 @@ impl Day0App {
                                     }),
                                 )
                             })
-                            // 拖拽抬起态顶部 1px 微亮内高光
+                            // 拖拽抬起态顶部 1px 微亮内高光（内缩避开卡片圆角）
                             .when(is_active_drag, |el| {
                                 el.child(
                                     div()
                                         .absolute()
                                         .top_0()
-                                        .left(px(4.0))
-                                        .right(px(2.0))
+                                        .left(px(6.0))
+                                        .right(px(5.0))
                                         .h(px(1.2))
+                                        .rounded(px(999.0))
                                         .bg(specular_top),
                                 )
                             })

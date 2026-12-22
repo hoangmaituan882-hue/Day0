@@ -175,6 +175,8 @@ impl Day0App {
         let duration = draft.duration_mins();
         let scrubbing = self.ruler_drag.is_some();
         let ruler_active = scrubbing || self.ruler_expanded;
+        let time_picker_mode = if all_day { 0 } else { self.popover_time_picker };
+        let time_picker_open = matches!(time_picker_mode, 1 | 2);
 
         // 驱动级联入场与触感微回弹（仅动画活跃期内请求帧，静止零开销）
         let open_elapsed = self.popover_opened_at.map(|t| t.elapsed().as_secs_f32());
@@ -227,26 +229,45 @@ impl Day0App {
             .unwrap_or(0);
         let rec_slide = spring("day0-ed-rec-slide", rec_idx as f32, SPRING_CONTROL, window, cx);
 
+        let time_picker_t = spring(
+            "day0-ed-time-picker",
+            if time_picker_open { 1.0_f32 } else { 0.0_f32 },
+            SPRING_REEL,
+            window,
+            cx,
+        );
+
         let win_size = window.viewport_size();
         let win_w = f32::from(win_size.width).max(600.0);
         let win_h = f32::from(win_size.height).max(460.0);
+        let pt_height_t = if reduce {
+            if time_picker_open { 1.0 } else { 0.0 }
+        } else {
+            time_picker_t.clamp(0.0, 1.0)
+        };
+        let rt_height_t = if reduce {
+            if ruler_active { 1.0 } else { 0.0 }
+        } else {
+            ruler_t.clamp(0.0, 1.0)
+        };
+        let dynamic_est_h = POPOVER_EST_H + 164.0 * pt_height_t + 18.0 * rt_height_t;
 
         let (left, top) = match draft.anchor {
             Some(pt) => {
                 let ax = f32::from(pt.x);
                 let ay = f32::from(pt.y);
-                let prefer_right = ax + 18.0 + POPOVER_W <= win_w - 14.0;
+                let prefer_right = ax + 24.0 + POPOVER_W <= win_w - 14.0;
                 let x = if prefer_right {
-                    ax + 18.0
+                    ax + 24.0
                 } else {
-                    (ax - POPOVER_W - 18.0).max(14.0)
+                    (ax - POPOVER_W - 24.0).max(14.0)
                 };
-                let y = (ay - 48.0).clamp(48.0, (win_h - POPOVER_EST_H - 14.0).max(48.0));
+                let y = (ay - 48.0).clamp(44.0, (win_h - dynamic_est_h - 14.0).max(44.0));
                 (x, y)
             }
             None => (
                 ((win_w - POPOVER_W) * 0.5).max(14.0),
-                ((win_h - POPOVER_EST_H) * 0.40).max(52.0),
+                ((win_h - dynamic_est_h) * 0.40).max(48.0),
             ),
         };
 
@@ -445,7 +466,7 @@ impl Day0App {
                                 ),
                             ),
                     )
-                    // ─── 3. 基线严格对齐的 Calico 双列大号时间（支持滚轮微调） ───
+                    // ─── 3. 基线严格对齐的 Calico 双列大号时间（点击展开内联时间选择器 + 滚轮微调） ───
                     .when(!all_day, |el| {
                         let date_text = format!(
                             "{}/{} {}",
@@ -453,152 +474,526 @@ impl Day0App {
                             draft.start_date.day(),
                             weekday_short(draft.start_date, lang)
                         );
+                        let start_active = time_picker_mode == 1;
+                        let end_active = time_picker_mode == 2;
+                        let picker_is_end = matches!(time_picker_mode, 2 | 3);
+                        let pt_val = pt_height_t;
+                        let active_mins = if picker_is_end {
+                            draft.end_min
+                        } else {
+                            draft.start_min
+                        };
+                        let active_hour = active_mins / 60;
+                        let active_rem_min = active_mins % 60;
+                        let min_allowed_hour = if picker_is_end {
+                            (draft.start_min + 15) / 60
+                        } else {
+                            0
+                        };
+                        let end_base_hour = (draft.end_min / 60).min(23);
+
                         el.child(
-                            h_flex()
+                            v_flex()
                                 .relative()
                                 .top(px(c1_y))
                                 .opacity(c1_o)
-                                .items_center()
-                                .justify_between()
-                                .px_0p5()
-                                // 开始列
+                                .gap_2()
                                 .child(
-                                    v_flex()
-                                        .id("ed-start-hero")
-                                        .flex_1()
-                                        .px_2()
-                                        .py_1p5()
-                                        .rounded(px(12.0))
-                                        .hover(|s| s.bg(pill_surface))
-                                        .cursor(CursorStyle::ResizeUpDown)
-                                        .on_scroll(cx.listener(
-                                            |this, ev: &ScrollEvent, _, cx| {
-                                                let sign = scroll_step_sign(ev);
-                                                if sign != 0 {
-                                                    let step = if ev.modifiers.alt { 5 } else { 15 };
-                                                    if let Some(d) = &mut this.draft {
-                                                        d.shift_start_min(sign * step);
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            },
-                                        ))
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px_0p5()
+                                        // 开始列（点击展开开始时间选择器 + 滚轮微调）
                                         .child(
-                                            h_flex()
-                                                .h(px(22.0))
-                                                .items_center()
-                                                .gap_0p5()
-                                                .child(
-                                                    Button::new("ed-day-prev")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(IconName::ChevronLeft)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            v_flex()
+                                                .id("ed-start-hero")
+                                                .flex_1()
+                                                .px_2()
+                                                .py_1p5()
+                                                .rounded(px(12.0))
+                                                .bg(if start_active {
+                                                    pal.today_badge_bg.alpha(0.10)
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .border_1()
+                                                .border_color(if start_active {
+                                                    pal.today_badge_bg.alpha(0.45)
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .hover(|s| {
+                                                    if start_active {
+                                                        s
+                                                    } else {
+                                                        s.bg(pill_surface)
+                                                    }
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.popover_time_picker =
+                                                        if this.popover_time_picker == 1 {
+                                                            0
+                                                        } else {
+                                                            1
+                                                        };
+                                                    this.ruler_expanded = false;
+                                                    cx.notify();
+                                                }))
+                                                .on_scroll(cx.listener(
+                                                    |this, ev: &ScrollEvent, _, cx| {
+                                                        let sign = scroll_step_sign(ev);
+                                                        if sign != 0 {
+                                                            let step =
+                                                                if ev.modifiers.alt { 5 } else { 15 };
                                                             if let Some(d) = &mut this.draft {
-                                                                d.shift_date(-1);
+                                                                d.shift_start_min(sign * step);
                                                                 cx.notify();
                                                             }
-                                                        })),
+                                                        }
+                                                    },
+                                                ))
+                                                .child(
+                                                    h_flex()
+                                                        .h(px(22.0))
+                                                        .items_center()
+                                                        .gap_0p5()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .child(
+                                                            Button::new("ed-day-prev")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::ChevronLeft)
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        if let Some(d) =
+                                                                            &mut this.draft
+                                                                        {
+                                                                            d.shift_date(-1);
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_medium()
+                                                                .text_color(pal.text_secondary)
+                                                                .child(date_text.clone()),
+                                                        )
+                                                        .child(
+                                                            Button::new("ed-day-next")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::ChevronRight)
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        if let Some(d) =
+                                                                            &mut this.draft
+                                                                        {
+                                                                            d.shift_date(1);
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                )),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .text_color(pal.text_secondary)
-                                                        .child(date_text.clone()),
-                                                )
-                                                .child(
-                                                    Button::new("ed-day-next")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(IconName::ChevronRight)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            if let Some(d) = &mut this.draft {
-                                                                d.shift_date(1);
-                                                                cx.notify();
-                                                            }
-                                                        })),
+                                                        .mt(px(2.0))
+                                                        .pl(px(4.0))
+                                                        .text_size(px(24.0))
+                                                        .font_bold()
+                                                        .text_color(if start_active {
+                                                            pal.today_badge_bg
+                                                        } else {
+                                                            pal.text_primary
+                                                        })
+                                                        .child(format_time_padded(draft.start_min)),
                                                 ),
                                         )
                                         .child(
-                                            div()
-                                                .mt(px(2.0))
-                                                .pl(px(4.0))
-                                                .text_size(px(24.0))
-                                                .font_bold()
-                                                .text_color(pal.text_primary)
-                                                .child(format_time_padded(draft.start_min)),
-                                        ),
-                                )
-                                .child(
-                                    Icon::new(IconName::ChevronRight)
-                                        .size(px(14.0))
-                                        .text_color(pal.text_muted),
-                                )
-                                // 结束列（平时显示日期避免重复 `1h`，拉刻度尺时切换为珊瑚橙实时时长胶囊）
-                                .child(
-                                    v_flex()
-                                        .id("ed-end-hero")
-                                        .flex_1()
-                                        .items_end()
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .rounded(px(12.0))
-                                        .bg(if ruler_active {
-                                            pal.today_badge_bg.alpha(0.08 * rt)
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .hover(|s| s.bg(pill_surface))
-                                        .cursor(CursorStyle::ResizeUpDown)
-                                        .on_scroll(cx.listener(
-                                            |this, ev: &ScrollEvent, _, cx| {
-                                                let sign = scroll_step_sign(ev);
-                                                if sign != 0 {
-                                                    let step = if ev.modifiers.alt { 5 } else { 15 };
-                                                    if let Some(d) = &mut this.draft {
-                                                        d.shift_end_min(sign * step);
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            },
-                                        ))
-                                        .child(
-                                            h_flex()
-                                                .h(px(22.0))
-                                                .items_center()
-                                                .justify_end()
-                                                .child(if ruler_active {
-                                                    div()
-                                                        .px_2()
-                                                        .py(px(1.5))
-                                                        .rounded(px(999.0))
-                                                        .bg(pal.today_badge_bg.alpha(0.16))
-                                                        .text_size(px(10.5))
-                                                        .font_semibold()
-                                                        .text_color(pal.today_badge_bg)
-                                                        .child(format_duration_short(duration))
-                                                } else {
-                                                    div()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .text_color(pal.text_muted)
-                                                        .child(date_text)
-                                                }),
+                                            Icon::new(IconName::ChevronRight)
+                                                .size(px(14.0))
+                                                .text_color(pal.text_muted),
                                         )
+                                        // 结束列（点击展开结束时间选择器 + 滚轮微调；拉刻度尺时切换为实时时长胶囊）
                                         .child(
-                                            div()
-                                                .mt(px(2.0))
-                                                .text_size(px(24.0))
-                                                .font_bold()
-                                                .text_color(if ruler_active {
-                                                    pal.today_badge_bg
+                                            v_flex()
+                                                .id("ed-end-hero")
+                                                .flex_1()
+                                                .items_end()
+                                                .px_2p5()
+                                                .py_1p5()
+                                                .rounded(px(12.0))
+                                                .bg(if end_active {
+                                                    pal.today_badge_bg.alpha(0.10)
+                                                } else if ruler_active {
+                                                    pal.today_badge_bg.alpha(0.08 * rt)
                                                 } else {
-                                                    pal.text_primary
+                                                    gpui::transparent_black()
                                                 })
-                                                .child(format_time_padded(draft.end_min)),
+                                                .border_1()
+                                                .border_color(if end_active {
+                                                    pal.today_badge_bg.alpha(0.45)
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .hover(|s| {
+                                                    if end_active {
+                                                        s
+                                                    } else {
+                                                        s.bg(pill_surface)
+                                                    }
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.popover_time_picker =
+                                                        if this.popover_time_picker == 2 {
+                                                            3
+                                                        } else {
+                                                            2
+                                                        };
+                                                    this.ruler_expanded = false;
+                                                    cx.notify();
+                                                }))
+                                                .on_scroll(cx.listener(
+                                                    |this, ev: &ScrollEvent, _, cx| {
+                                                        let sign = scroll_step_sign(ev);
+                                                        if sign != 0 {
+                                                            let step =
+                                                                if ev.modifiers.alt { 5 } else { 15 };
+                                                            if let Some(d) = &mut this.draft {
+                                                                d.shift_end_min(sign * step);
+                                                                cx.notify();
+                                                            }
+                                                        }
+                                                    },
+                                                ))
+                                                .child(
+                                                    h_flex()
+                                                        .h(px(22.0))
+                                                        .items_center()
+                                                        .justify_end()
+                                                        .child(if ruler_active || end_active {
+                                                            div()
+                                                                .px_2()
+                                                                .py(px(1.5))
+                                                                .rounded(px(999.0))
+                                                                .bg(pal.today_badge_bg.alpha(0.16))
+                                                                .text_size(px(10.5))
+                                                                .font_semibold()
+                                                                .text_color(pal.today_badge_bg)
+                                                                .child(format_duration_short(
+                                                                    duration,
+                                                                ))
+                                                        } else {
+                                                            div()
+                                                                .text_xs()
+                                                                .font_medium()
+                                                                .text_color(pal.text_muted)
+                                                                .child(date_text)
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .mt(px(2.0))
+                                                        .text_size(px(24.0))
+                                                        .font_bold()
+                                                        .text_color(
+                                                            if ruler_active || end_active {
+                                                                pal.today_badge_bg
+                                                            } else {
+                                                                pal.text_primary
+                                                            },
+                                                        )
+                                                        .child(format_time_padded(draft.end_min)),
+                                                ),
                                         ),
-                                ),
+                                )
+                                // 点击开始/结束时间原地弹簧展开的内联时刻盘（小时 6×4 网格 + 分钟 4 档 + ±15m 步进）
+                                .when(pt_val > 0.02, |col| {
+                                    col.child(
+                                        v_flex()
+                                            .w_full()
+                                            .h(px(154.0 * pt_val))
+                                            .p_2()
+                                            .rounded(px(12.0))
+                                            .bg(pill_surface)
+                                            .border_1()
+                                            .border_color(pal.border.alpha(0.75))
+                                            .overflow_hidden()
+                                            .opacity(pt_val)
+                                            .gap_1p5()
+                                            // 顶部：-15m / :00 :15 :30 :45 / +15m
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .h(px(24.0))
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .id("ed-tp-minus")
+                                                            .w(px(40.0))
+                                                            .h_full()
+                                                            .rounded(px(7.0))
+                                                            .bg(pal.bg_elevated)
+                                                            .hover(|s| s.bg(pal.bg_hover))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .text_size(px(10.5))
+                                                            .font_semibold()
+                                                            .text_color(pal.text_secondary)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Some(d) = &mut this.draft
+                                                                    {
+                                                                        if picker_is_end {
+                                                                            d.shift_end_min(-15);
+                                                                        } else {
+                                                                            d.shift_start_min(-15);
+                                                                        }
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child("-15m"),
+                                                    )
+                                                    .children(
+                                                        [0_u16, 15, 30, 45].into_iter().map(|m| {
+                                                            let sel = active_mins < 24 * 60
+                                                                && active_rem_min == m;
+                                                            let disabled = picker_is_end
+                                                                && (end_base_hour * 60 + m)
+                                                                    < draft.start_min + 15;
+                                                            div()
+                                                                .id(("ed-tp-min", m as usize))
+                                                                .flex_1()
+                                                                .h_full()
+                                                                .rounded(px(7.0))
+                                                                .bg(if sel {
+                                                                    pal.today_badge_bg
+                                                                } else {
+                                                                    pal.bg_elevated
+                                                                })
+                                                                .when(!sel && !disabled, |el| {
+                                                                    el.hover(|s| {
+                                                                        s.bg(pal.bg_hover)
+                                                                    })
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .when(!disabled, |el| {
+                                                                    el.cursor_pointer()
+                                                                })
+                                                                .opacity(if disabled {
+                                                                    0.32
+                                                                } else {
+                                                                    1.0
+                                                                })
+                                                                .text_size(px(11.0))
+                                                                .font_semibold()
+                                                                .text_color(if sel {
+                                                                    gpui::white().into()
+                                                                } else {
+                                                                    pal.text_primary
+                                                                })
+                                                                .when(!disabled, |el| {
+                                                                    el.on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if let Some(d) =
+                                                                                &mut this.draft
+                                                                            {
+                                                                                if picker_is_end {
+                                                                                    let h =
+                                                                                        (d.end_min
+                                                                                            / 60)
+                                                                                            .min(23);
+                                                                                    let next = (h
+                                                                                        * 60
+                                                                                        + m)
+                                                                                        .clamp(
+                                                                                            d.start_min
+                                                                                                + 15,
+                                                                                            24 * 60,
+                                                                                        );
+                                                                                    d.end_min =
+                                                                                        next;
+                                                                                } else {
+                                                                                    let dur =
+                                                                                        d.duration_mins();
+                                                                                    let h =
+                                                                                        (d.start_min
+                                                                                            / 60)
+                                                                                            .min(23);
+                                                                                    let next = (h
+                                                                                        * 60
+                                                                                        + m)
+                                                                                        .min(
+                                                                                            24 * 60
+                                                                                                - 15,
+                                                                                        );
+                                                                                    d.start_min =
+                                                                                        next;
+                                                                                    d.end_min =
+                                                                                        (next + dur)
+                                                                                            .min(
+                                                                                                24 * 60,
+                                                                                            );
+                                                                                }
+                                                                                cx.notify();
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                                })
+                                                                .child(format!(":{m:02}"))
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("ed-tp-plus")
+                                                            .w(px(40.0))
+                                                            .h_full()
+                                                            .rounded(px(7.0))
+                                                            .bg(pal.bg_elevated)
+                                                            .hover(|s| s.bg(pal.bg_hover))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .text_size(px(10.5))
+                                                            .font_semibold()
+                                                            .text_color(pal.text_secondary)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Some(d) = &mut this.draft
+                                                                    {
+                                                                        if picker_is_end {
+                                                                            d.shift_end_min(15);
+                                                                        } else {
+                                                                            d.shift_start_min(15);
+                                                                        }
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child("+15m"),
+                                                    ),
+                                            )
+                                            // 6×4 小时直选矩阵（00..23）
+                                            .children({
+                                                let mut hour_rows = Vec::with_capacity(4);
+                                                for row in 0_u16..4 {
+                                                    let mut cells = Vec::with_capacity(6);
+                                                    for col_i in 0_u16..6 {
+                                                        let h = row * 6 + col_i;
+                                                        let sel = active_hour == h;
+                                                        let disabled =
+                                                            picker_is_end && h < min_allowed_hour;
+                                                        cells.push(
+                                                            div()
+                                                                .id(("ed-tp-hr", h as usize))
+                                                                .flex_1()
+                                                                .h_full()
+                                                                .rounded(px(6.5))
+                                                                .bg(if sel {
+                                                                    pal.today_badge_bg
+                                                                } else {
+                                                                    gpui::transparent_black()
+                                                                })
+                                                                .when(!sel && !disabled, |el| {
+                                                                    el.hover(|s| {
+                                                                        s.bg(pal.bg_elevated)
+                                                                    })
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .when(!disabled, |el| {
+                                                                    el.cursor_pointer()
+                                                                })
+                                                                .opacity(if disabled {
+                                                                    0.30
+                                                                } else {
+                                                                    1.0
+                                                                })
+                                                                .text_size(px(11.0))
+                                                                .font_semibold()
+                                                                .text_color(if sel {
+                                                                    gpui::white().into()
+                                                                } else {
+                                                                    pal.text_primary
+                                                                })
+                                                                .when(!disabled, |el| {
+                                                                    el.on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if let Some(d) =
+                                                                                &mut this.draft
+                                                                            {
+                                                                                if picker_is_end {
+                                                                                    let rem =
+                                                                                        d.end_min
+                                                                                            % 60;
+                                                                                    let next = (h
+                                                                                        * 60
+                                                                                        + rem)
+                                                                                        .clamp(
+                                                                                            d.start_min
+                                                                                                + 15,
+                                                                                            24 * 60,
+                                                                                        );
+                                                                                    d.end_min =
+                                                                                        next;
+                                                                                } else {
+                                                                                    let dur =
+                                                                                        d.duration_mins();
+                                                                                    let rem =
+                                                                                        d.start_min
+                                                                                            % 60;
+                                                                                    let next = (h
+                                                                                        * 60
+                                                                                        + rem)
+                                                                                        .min(
+                                                                                            24 * 60
+                                                                                                - 15,
+                                                                                        );
+                                                                                    d.start_min =
+                                                                                        next;
+                                                                                    d.end_min =
+                                                                                        (next + dur)
+                                                                                            .min(
+                                                                                                24 * 60,
+                                                                                            );
+                                                                                }
+                                                                                cx.notify();
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                                })
+                                                                .child(format!("{h:02}")),
+                                                        );
+                                                    }
+                                                    hour_rows.push(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .flex_1()
+                                                            .gap_1()
+                                                            .children(cells),
+                                                    );
+                                                }
+                                                hour_rows
+                                            }),
+                                    )
+                                }),
                         )
                     })
                     // 全天模式日期跨度行
@@ -754,6 +1149,11 @@ impl Day0App {
                                                 d.all_day = false;
                                                 d.set_duration(mins);
                                                 this.ruler_expanded = false;
+                                                if this.popover_time_picker == 2 {
+                                                    this.popover_time_picker = 3;
+                                                } else {
+                                                    this.popover_time_picker = 0;
+                                                }
                                                 this.trigger_popover_nudge();
                                                 cx.notify();
                                             }
@@ -783,6 +1183,7 @@ impl Day0App {
                                         if let Some(d) = &mut this.draft {
                                             d.all_day = !d.all_day;
                                             this.ruler_expanded = false;
+                                            this.popover_time_picker = 0;
                                             this.trigger_popover_nudge();
                                             cx.notify();
                                         }
@@ -826,6 +1227,11 @@ impl Day0App {
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
+                                        if this.popover_time_picker == 2 {
+                                            this.popover_time_picker = 3;
+                                        } else if this.popover_time_picker == 1 {
+                                            this.popover_time_picker = 0;
+                                        }
                                         this.ruler_drag = Some(RulerDrag {
                                             origin_x: f32::from(ev.position.x),
                                             origin_duration: duration,
@@ -948,12 +1354,30 @@ impl Day0App {
                                     .child(h_flex().gap_1p5().children(
                                         CalendarColor::ALL.into_iter().enumerate().map(
                                             |(c_idx, col)| {
+                                                let solid_mode =
+                                                    self.prefs.card_style == day0_core::model::CardStyle::Solid;
                                                 let cc = pal.card_styled(
                                                     col,
                                                     dark,
                                                     self.prefs.card_style,
                                                 );
                                                 let active = selected_color == col;
+                                                let ring_col = if active {
+                                                    if solid_mode {
+                                                        cc.title.alpha(0.75)
+                                                    } else {
+                                                        cc.bar
+                                                    }
+                                                } else if solid_mode {
+                                                    cc.bg
+                                                } else {
+                                                    cc.border
+                                                };
+                                                let dot_col = if solid_mode {
+                                                    cc.title
+                                                } else {
+                                                    cc.bar
+                                                };
                                                 div()
                                                     .id(("ed-col", c_idx))
                                                     .w(px(20.0))
@@ -961,11 +1385,7 @@ impl Day0App {
                                                     .rounded(px(999.0))
                                                     .bg(cc.bg)
                                                     .border_2()
-                                                    .border_color(if active {
-                                                        cc.bar
-                                                    } else {
-                                                        cc.border
-                                                    })
+                                                    .border_color(ring_col)
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -983,7 +1403,7 @@ impl Day0App {
                                                                 .w(px(7.0))
                                                                 .h(px(7.0))
                                                                 .rounded(px(999.0))
-                                                                .bg(cc.bar),
+                                                                .bg(dot_col),
                                                         )
                                                     })
                                             },

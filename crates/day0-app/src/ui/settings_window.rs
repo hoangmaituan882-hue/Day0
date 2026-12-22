@@ -244,10 +244,11 @@ impl Day0App {
                     .on_mouse_move(cx.listener(Self::on_prefs_drag_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_prefs_drag_up))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // ─── 1. macOS 设置窗口顶栏 + 水平图标工具栏 ───
+                    // ─── 1. macOS 设置窗口顶栏 + 水平图标工具栏（rounded_t 贴合外框圆角，彻底消除上方直角） ───
                     .child(
                         v_flex()
                             .w_full()
+                            .rounded_t(px(15.0))
                             .bg(header_bg)
                             .border_b_1()
                             .border_color(pal.border)
@@ -274,9 +275,23 @@ impl Day0App {
                                             cx.notify();
                                         }),
                                     )
-                                    // 左上角 macOS 三圆点（红点可点击关闭）
+                                    // 居中当前标签大标题（先绘置底，绝不遮挡左上红点关闭热区）
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(pal.text_primary)
+                                            .child(active_tab.label(txt)),
+                                    )
+                                    // 左上角 macOS 三圆点（红点置顶可点击关闭）
                                     .child(
                                         h_flex()
+                                            .relative()
                                             .items_center()
                                             .gap(px(7.5))
                                             .child(
@@ -320,19 +335,6 @@ impl Day0App {
                                                         gpui::black().alpha(0.11)
                                                     }),
                                             ),
-                                    )
-                                    // 居中当前标签大标题（如 Privacy / 隐私）
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .inset_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(pal.text_primary)
-                                            .child(active_tab.label(txt)),
                                     )
                                     .child(div().w(px(52.0))),
                             )
