@@ -9,7 +9,9 @@ Minimalist local-first calendar & todo workspace — **Pure-Rust GPU Desktop (GP
 - [`crates/day0-ffi`](./crates/day0-ffi): Lightweight C-ABI bridge (`cdylib` / `staticlib`) exposing `day0-core` directly to Flutter `dart:ffi`.
 - [`mobile`](./mobile): Cross-platform Android & iOS client (Flutter 3.50+) replicating Calico mobile interactions:
   - **Bidirectional Timeline Pinch-to-Zoom**: Vertical pinch scales hour height and dynamically merges/splits adjacent events into clean grey cluster cards (`layout_day_timed_adaptive`); horizontal pinch steps `1–7 days` with haptic detents and 3-tier responsive headers; scrolling auto-collapses the floating glass dock into a minimal centered `Up Next` pill.
-  - **List / Split / Timeline Views** + **Non-Blocking 3-Stage Peek Detail Sheet** (with Mini Context Timeline) + **Composer Sheet** (3-column haptic time wheel, hold-and-slide mechanical duration ruler, and 0ms natural language constraint solver with in-timeline Green/Amber/Coral candidate picking).
+  - **List / Split / Timeline / Week Grid Views**:
+    - **Week Grid**: 2-column Bento grid (7 day cards + interactive mini month calendar with live week scrubbing & long-press drag-to-reorder across slots, per-card `Small / Medium / Large` resizing, and swipeable expanded day card pager with live ongoing event banner).
+    - **Non-Blocking 3-Stage Peek Detail Sheet** (1:1 vertical drag with rubber-band resistance + Mini Context Timeline) + **Composer Sheet** (fade-masked 3-column haptic time wheel, 5-minute haptic mechanical duration ruler, and 0ms natural language constraint solver with in-timeline Green/Amber/Coral candidate picking).
   - **Dual Card Styles**: Switch in Settings between **Classic** (pastel fill + inset rounded left bar) and **Solid** (vivid high-contrast color blocks + title-only layout + 0ms automatic keyword icons).
 
 ## Quick Start

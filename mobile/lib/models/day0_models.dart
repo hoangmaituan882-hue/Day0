@@ -93,7 +93,25 @@ enum Recurrence {
   }
 }
 
-enum MobileViewMode { list, split, timeline }
+enum MobileViewMode { list, split, timeline, weekGrid }
+
+enum WeekCardSize {
+  small,
+  medium,
+  large;
+
+  double get height => switch (this) {
+    WeekCardSize.small => 84.0,
+    WeekCardSize.medium => 142.0,
+    WeekCardSize.large => 204.0,
+  };
+
+  int get maxVisibleEvents => switch (this) {
+    WeekCardSize.small => 1,
+    WeekCardSize.medium => 3,
+    WeekCardSize.large => 6,
+  };
+}
 
 @immutable
 class CalendarEvent {

@@ -180,29 +180,45 @@ class DayAgendaSection extends StatelessWidget {
             ),
           // 全天胶囊
           for (final ev in allDay) _buildAllDayRow(ev),
-          // 今日已结束折叠行
+          // 今日已结束折叠行（复刻 `v1_split.png` 的时钟回溯图标 + 右侧箭头 + 细底线）
           if (isToday && ended.isNotEmpty)
             GestureDetector(
-              onTap: onToggleEnded,
-              child: Padding(
-                padding: const EdgeInsets.only(bottom: 8),
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                HapticFeedback.selectionClick();
+                onToggleEnded();
+              },
+              child: Container(
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                decoration: BoxDecoration(
+                  border: Border(
+                    bottom: BorderSide(color: pal.gridLine, width: 0.7),
+                  ),
+                ),
                 child: Row(
                   children: [
                     Icon(
-                      showEndedToday
-                          ? Icons.expand_less_rounded
-                          : Icons.expand_more_rounded,
-                      size: 15,
+                      Icons.history_rounded,
+                      size: 16,
                       color: pal.textMuted,
                     ),
-                    const SizedBox(width: 4),
+                    const SizedBox(width: 8),
                     Text(
                       '${txt.ended} · ${ended.length}',
                       style: TextStyle(
-                        fontSize: 11.5,
+                        fontSize: 13,
                         fontWeight: FontWeight.w500,
                         color: pal.textMuted,
                       ),
+                    ),
+                    const Spacer(),
+                    Icon(
+                      showEndedToday
+                          ? Icons.keyboard_arrow_down_rounded
+                          : Icons.chevron_right_rounded,
+                      size: 17,
+                      color: pal.textMuted,
                     ),
                   ],
                 ),
@@ -233,6 +249,10 @@ class DayAgendaSection extends StatelessWidget {
             _buildTimedRow(
               displayTimed[i],
               isUpNext: displayTimed[i].id == upNextId,
+              isOngoing:
+                  isToday &&
+                  c.nowMins >= displayTimed[i].startMin &&
+                  c.nowMins < displayTimed[i].endMin,
               isEnded: isToday && displayTimed[i].endMin <= c.nowMins,
             ),
           ],
@@ -307,12 +327,97 @@ class DayAgendaSection extends StatelessWidget {
   Widget _buildTimedRow(
     CalendarEvent ev, {
     required bool isUpNext,
+    required bool isOngoing,
     required bool isEnded,
   }) {
     final cc = pal.cardStyled(ev.color, controller.prefs.cardStyle);
     final solid = controller.prefs.cardStyle == CardStyle.solid;
     final selected = controller.peekEvent?.id == ev.id;
     final icon = solid ? inferEventIcon(ev.title) : null;
+
+    if (isOngoing) {
+      final elapsed = (controller.nowMins - ev.startMin).clamp(
+        0,
+        ev.durationMins,
+      );
+      return GestureDetector(
+        onTap: () {
+          HapticFeedback.selectionClick();
+          controller.openPeek(ev, day);
+        },
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.fromLTRB(12, 9, 12, 10),
+          decoration: BoxDecoration(
+            color: cc.bar,
+            borderRadius: BorderRadius.circular(13),
+            border: selected
+                ? Border.all(color: pal.textPrimary, width: 1.4)
+                : null,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Text(
+                    '${txt.nowPrefix} ${formatMinutes(controller.nowMins)}',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white.withValues(alpha: 0.9),
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    txt.elapsedDuration(elapsed),
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white.withValues(alpha: 0.9),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 17,
+                    color: Colors.white.withValues(alpha: 0.92),
+                  ),
+                  const SizedBox(width: 2),
+                  Expanded(
+                    child: Text(
+                      ev.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '${formatMinutesPadded(ev.startMin)} – ${formatMinutesPadded(ev.endMin)}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white.withValues(alpha: 0.92),
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    }
 
     return GestureDetector(
       onTap: () {

@@ -12,6 +12,12 @@ class UiText {
   String get viewList => _zh ? '列表' : 'リスト';
   String get viewSplit => _zh ? '分屏' : '分割';
   String get viewTimeline => _zh ? '时间轴' : 'タイムライン';
+  String get viewWeekGrid => _zh ? '周格' : '週グリッド';
+  String get sizeLabel => _zh ? '尺寸' : 'サイズ';
+  String get sizeSmall => _zh ? '小' : '小';
+  String get sizeMedium => _zh ? '中' : '中';
+  String get sizeLarge => _zh ? '大' : '大';
+  String get interval => _zh ? '时长' : '長さ';
   String get todos => _zh ? '待办' : 'タスク';
   String get search => _zh ? '搜索' : '検索';
   String get settings => _zh ? '设置' : '設定';
@@ -55,6 +61,13 @@ class UiText {
 
   String daysBadge(int count) => _zh ? '$count 天' : '$count日';
   String clusterCount(int count) => _zh ? '$count 项' : '$count件';
+  String eventCount(int count) => _zh ? '$count 项日程' : '$count件の予定';
+  String elapsedDuration(int mins) => _zh
+      ? '已过 ${formatDurationShort(mins)}'
+      : '${formatDurationShort(mins)}経過';
+  String remainingDuration(int mins) => _zh
+      ? '剩余 ${formatDurationShort(mins)}'
+      : '残り${formatDurationShort(mins)}';
   String freeGap(int mins) => _zh
       ? '空闲 ${formatDurationShort(mins)}'
       : '空き ${formatDurationShort(mins)}';

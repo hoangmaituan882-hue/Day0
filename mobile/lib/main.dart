@@ -14,6 +14,7 @@ import 'theme/day0_palette.dart';
 import 'views/list_view.dart';
 import 'views/split_view.dart';
 import 'views/timeline_view.dart';
+import 'views/week_grid_view.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -178,29 +179,47 @@ class _Day0HomeShell extends StatelessWidget {
               children: [
                 _buildTopBar(context, txt),
                 Expanded(
-                  child: switch (controller.viewMode) {
-                    MobileViewMode.list => Day0ListView(
-                      controller: controller,
-                      pal: pal,
-                      txt: txt,
-                    ),
-                    MobileViewMode.split => Day0SplitView(
-                      controller: controller,
-                      pal: pal,
-                      txt: txt,
-                    ),
-                    MobileViewMode.timeline => Day0TimelineView(
-                      controller: controller,
-                      pal: pal,
-                      txt: txt,
-                      onCreateAtSlot: (d, s, e) => _openComposer(
-                        context,
-                        date: d,
-                        startMin: s,
-                        endMin: e,
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 220),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeInCubic,
+                    child: switch (controller.viewMode) {
+                      MobileViewMode.list => Day0ListView(
+                        key: const ValueKey('view-list'),
+                        controller: controller,
+                        pal: pal,
+                        txt: txt,
                       ),
-                    ),
-                  },
+                      MobileViewMode.split => Day0SplitView(
+                        key: const ValueKey('view-split'),
+                        controller: controller,
+                        pal: pal,
+                        txt: txt,
+                      ),
+                      MobileViewMode.timeline => Day0TimelineView(
+                        key: const ValueKey('view-timeline'),
+                        controller: controller,
+                        pal: pal,
+                        txt: txt,
+                        onCreateAtSlot: (d, s, e) => _openComposer(
+                          context,
+                          date: d,
+                          startMin: s,
+                          endMin: e,
+                        ),
+                      ),
+                      MobileViewMode.weekGrid => Day0WeekGridView(
+                        key: const ValueKey('view-weekgrid'),
+                        controller: controller,
+                        pal: pal,
+                        txt: txt,
+                        onCreateForDate: (d) => _openComposer(
+                          context,
+                          date: d,
+                        ),
+                      ),
+                    },
+                  ),
                 ),
               ],
             ),
@@ -360,238 +379,263 @@ class _Day0HomeShell extends StatelessWidget {
       left: 16,
       right: 16,
       bottom: bottomSafe + 12,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // 1. 收起态：仅居中极轻 `Now: ...` 迷你胶囊（点一下立即展开双层浮岛）
-          if (collapsed)
-            GestureDetector(
-              onTap: () {
-                HapticFeedback.selectionClick();
-                controller.setDockCollapsed(false);
-              },
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(999),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 8,
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 240),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        transitionBuilder: (child, anim) {
+          return FadeTransition(
+            opacity: anim,
+            child: ScaleTransition(
+              scale: Tween<double>(begin: 0.94, end: 1.0).animate(anim),
+              alignment: Alignment.bottomCenter,
+              child: child,
+            ),
+          );
+        },
+        child: collapsed
+            // 1. 收起态：仅居中极轻 `Now: ...` 迷你胶囊（点一下立即展开双层浮岛）
+            ? Center(
+                key: const ValueKey('dock-collapsed'),
+                child: GestureDetector(
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    controller.setDockCollapsed(false);
+                  },
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(999),
+                    child: BackdropFilter(
+                      filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: pal.bgElevated.withValues(alpha: 0.90),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: pal.border),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(
+                                alpha: pal.dark ? 0.35 : 0.08,
+                              ),
+                              blurRadius: 14,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 6.5,
+                              height: 6.5,
+                              decoration: BoxDecoration(
+                                color: upNext?.isOngoing == true
+                                    ? pal.nowRed
+                                    : pal.todayBadgeBg,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 7),
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 220),
+                              child: Text(
+                                upNextLabel(),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: pal.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
+                  ),
+                ),
+              )
+            // 2. 展开态：Calico 双层圆角玻璃浮岛（上层 4 视图可滑切胶囊 + 下层「下一场倒计时」条）
+            : ClipRRect(
+                key: const ValueKey('dock-expanded'),
+                borderRadius: BorderRadius.circular(26),
+                child: BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
                     decoration: BoxDecoration(
-                      color: pal.bgElevated.withValues(alpha: 0.90),
-                      borderRadius: BorderRadius.circular(999),
+                      color: pal.bgElevated.withValues(alpha: 0.92),
+                      borderRadius: BorderRadius.circular(26),
                       border: Border.all(color: pal.border),
                       boxShadow: [
                         BoxShadow(
                           color: Colors.black.withValues(
-                            alpha: pal.dark ? 0.35 : 0.08,
+                            alpha: pal.dark ? 0.42 : 0.11,
                           ),
-                          blurRadius: 14,
-                          offset: const Offset(0, 4),
+                          blurRadius: 22,
+                          offset: const Offset(0, 8),
                         ),
                       ],
                     ),
-                    child: Row(
+                    child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        // 上层：Calico 可滑切 4 视图玻璃胶囊轨（自然留白不挤压，适配中/日长标签）
                         Container(
-                          width: 6.5,
-                          height: 6.5,
+                          height: 38,
+                          padding: const EdgeInsets.all(3),
                           decoration: BoxDecoration(
-                            color: upNext?.isOngoing == true
-                                ? pal.nowRed
-                                : pal.todayBadgeBg,
-                            shape: BoxShape.circle,
+                            color: pal.bgPill,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            physics: const BouncingScrollPhysics(),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                _modeTab(
+                                  MobileViewMode.list,
+                                  Icons.format_list_bulleted_rounded,
+                                  txt.viewList,
+                                ),
+                                _modeTab(
+                                  MobileViewMode.split,
+                                  Icons.view_agenda_outlined,
+                                  txt.viewSplit,
+                                ),
+                                _modeTab(
+                                  MobileViewMode.timeline,
+                                  Icons.view_week_outlined,
+                                  txt.viewTimeline,
+                                ),
+                                _modeTab(
+                                  MobileViewMode.weekGrid,
+                                  Icons.grid_view_rounded,
+                                  txt.viewWeekGrid,
+                                ),
+                              ],
+                            ),
                           ),
                         ),
-                        const SizedBox(width: 7),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 220),
-                          child: Text(
-                            upNextLabel(),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: pal.textPrimary,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            )
-          else
-            // 2. 展开态：Calico 双层圆角玻璃浮岛（上层 3 视图切换 + 下层「下一场倒计时」条）
-            ClipRRect(
-              borderRadius: BorderRadius.circular(24),
-              child: BackdropFilter(
-                filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-                child: Container(
-                  padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
-                  decoration: BoxDecoration(
-                    color: pal.bgElevated.withValues(alpha: 0.92),
-                    borderRadius: BorderRadius.circular(24),
-                    border: Border.all(color: pal.border),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: pal.dark ? 0.42 : 0.11,
-                        ),
-                        blurRadius: 22,
-                        offset: const Offset(0, 8),
-                      ),
-                    ],
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      // 上层：List | Split View | Timeline 分段切换
-                      Container(
-                        height: 36,
-                        padding: const EdgeInsets.all(3),
-                        decoration: BoxDecoration(
-                          color: pal.bgPill,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Row(
-                          children: [
-                            _modeTab(
-                              MobileViewMode.list,
-                              Icons.format_list_bulleted_rounded,
-                              txt.viewList,
-                            ),
-                            _modeTab(
-                              MobileViewMode.split,
-                              Icons.view_agenda_outlined,
-                              txt.viewSplit,
-                            ),
-                            _modeTab(
-                              MobileViewMode.timeline,
-                              Icons.view_week_outlined,
-                              txt.viewTimeline,
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      // 下层：手机专属「下一场倒计时」条（轻点打开速览，右侧 … 打开设置）
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        child: Row(
-                          children: [
-                            GestureDetector(
-                              onTap: () {
-                                HapticFeedback.selectionClick();
-                                controller.jumpToday();
-                              },
-                              child: Icon(
-                                Icons.schedule_rounded,
-                                size: 15,
-                                color: upNext?.isOngoing == true
-                                    ? pal.nowRed
-                                    : pal.textMuted,
+                        const SizedBox(height: 6),
+                        // 下层：手机专属「下一场倒计时」条（轻点打开速览，右侧 … 打开设置）
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          child: Row(
+                            children: [
+                              GestureDetector(
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  controller.jumpToday();
+                                },
+                                child: Icon(
+                                  Icons.schedule_rounded,
+                                  size: 15,
+                                  color: upNext?.isOngoing == true
+                                      ? pal.nowRed
+                                      : pal.textMuted,
+                                ),
                               ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: GestureDetector(
-                                onTap: upNext == null
-                                    ? null
-                                    : () {
-                                        HapticFeedback.selectionClick();
-                                        controller.openPeek(
-                                          upNext.event,
-                                          controller.today,
-                                        );
-                                      },
-                                child: Text(
-                                  upNextLabel(),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w500,
-                                    color: pal.textSecondary,
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: GestureDetector(
+                                  onTap: upNext == null
+                                      ? null
+                                      : () {
+                                          HapticFeedback.selectionClick();
+                                          controller.openPeek(
+                                            upNext.event,
+                                            controller.today,
+                                          );
+                                        },
+                                  child: Text(
+                                    upNextLabel(),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                      color: pal.textSecondary,
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 8),
-                            GestureDetector(
-                              onTap: () {
-                                HapticFeedback.selectionClick();
-                                _openSettings(context);
-                              },
-                              child: Icon(
-                                Icons.more_horiz_rounded,
-                                size: 18,
-                                color: pal.textMuted,
+                              const SizedBox(width: 8),
+                              GestureDetector(
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  _openSettings(context);
+                                },
+                                child: Icon(
+                                  Icons.more_horiz_rounded,
+                                  size: 18,
+                                  color: pal.textMuted,
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
-        ],
       ),
     );
   }
 
   Widget _modeTab(MobileViewMode mode, IconData icon, String label) {
     final active = controller.viewMode == mode;
-    return Expanded(
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () {
-          HapticFeedback.selectionClick();
-          controller.setViewMode(mode);
-        },
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOutCubic,
-          decoration: BoxDecoration(
-            color: active ? pal.bgPillActive : Colors.transparent,
-            borderRadius: BorderRadius.circular(999),
-            boxShadow: active
-                ? [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.06),
-                      blurRadius: 6,
-                      offset: const Offset(0, 1),
-                    ),
-                  ]
-                : null,
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                icon,
-                size: 14,
-                color: active ? pal.textPrimary : pal.textMuted,
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        HapticFeedback.selectionClick();
+        controller.setViewMode(mode);
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
+        height: 32,
+        padding: const EdgeInsets.symmetric(horizontal: 13),
+        decoration: BoxDecoration(
+          color: active ? pal.bgPillActive : Colors.transparent,
+          borderRadius: BorderRadius.circular(999),
+          boxShadow: active
+              ? [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.07),
+                    blurRadius: 6,
+                    offset: const Offset(0, 1),
+                  ),
+                ]
+              : null,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              icon,
+              size: 14.5,
+              color: active ? pal.textPrimary : pal.textMuted,
+            ),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              maxLines: 1,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                color: active ? pal.textPrimary : pal.textSecondary,
               ),
-              const SizedBox(width: 4),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                  color: active ? pal.textPrimary : pal.textSecondary,
-                ),
-              ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

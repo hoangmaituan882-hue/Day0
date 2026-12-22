@@ -7,8 +7,9 @@ import '../theme/day0_i18n.dart';
 import '../theme/day0_palette.dart';
 
 /// 复刻 Calico 手机端三段式阻尼底卡（Peek 迷你态 ↔ 全展开含当日迷你上下文时间轴 + 双列 Bento 方块）：
-/// - 处于 Peek 态时不遮挡上方日程列表，手指可继续滚动并点选其他日程无感切换内容。
-class Day0PeekDetailSheet extends StatelessWidget {
+/// - 处于 Peek 态时不遮挡上方日程列表，手指可继续滚动并点选其他日程无感切换内容；
+/// - 拖动全程 1:1 跟手位移 + 苹果橡皮筋越界阻力 + 速度预测落位。
+class Day0PeekDetailSheet extends StatefulWidget {
   final Day0Controller controller;
   final Day0Palette pal;
   final UiText txt;
@@ -23,6 +24,22 @@ class Day0PeekDetailSheet extends StatelessWidget {
   });
 
   @override
+  State<Day0PeekDetailSheet> createState() => _Day0PeekDetailSheetState();
+}
+
+class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
+  double _dragDy = 0.0;
+  bool _dragging = false;
+
+  Day0Controller get controller => widget.controller;
+  Day0Palette get pal => widget.pal;
+  UiText get txt => widget.txt;
+
+  static double _rubberBand(double offset, double dimension) {
+    return (offset * dimension * 0.55) / (dimension + 0.55 * offset.abs());
+  }
+
+  @override
   Widget build(BuildContext context) {
     final ev = controller.peekEvent;
     final day = controller.peekEventDate;
@@ -33,26 +50,48 @@ class Day0PeekDetailSheet extends StatelessWidget {
     final solid = controller.prefs.cardStyle == CardStyle.solid;
     final bottomInset = MediaQuery.paddingOf(context).bottom;
 
+    // 向上拉过顶边时施加物理橡皮筋阻尼；向下拖时 1:1 跟手
+    final visualDy = _dragDy < 0
+        ? (expanded ? _rubberBand(_dragDy, 90.0) : _dragDy.clamp(-84.0, 0.0))
+        : _dragDy.clamp(0.0, 220.0);
+
     return Align(
       alignment: Alignment.bottomCenter,
       child: GestureDetector(
+        onVerticalDragStart: (_) => setState(() => _dragging = true),
+        onVerticalDragUpdate: (details) {
+          setState(() => _dragDy += details.delta.dy);
+        },
         onVerticalDragEnd: (details) {
           final vy = details.primaryVelocity ?? 0;
-          if (vy < -180 && !expanded) {
+          // 苹果动量预测：将瞬时释放速度投影到停稳位移，决定展开 / 收起 / 关闭
+          final projected = _dragDy + (vy / 1000.0) * 140.0;
+          setState(() {
+            _dragging = false;
+            _dragDy = 0.0;
+          });
+          if (projected < -44 && !expanded) {
             HapticFeedback.lightImpact();
             controller.setPeekExpanded(true);
-          } else if (vy > 180) {
+          } else if (projected > 54) {
             HapticFeedback.selectionClick();
-            if (expanded) {
+            if (expanded && projected < 185) {
               controller.setPeekExpanded(false);
             } else {
               controller.closePeek();
             }
           }
         },
+        onVerticalDragCancel: () {
+          setState(() {
+            _dragging = false;
+            _dragDy = 0.0;
+          });
+        },
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 280),
+          duration: _dragging ? Duration.zero : const Duration(milliseconds: 280),
           curve: Curves.easeOutCubic,
+          transform: Matrix4.translationValues(0, visualDy, 0),
           margin: EdgeInsets.fromLTRB(10, 0, 10, bottomInset + 10),
           padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
           decoration: BoxDecoration(
@@ -286,7 +325,7 @@ class Day0PeekDetailSheet extends StatelessWidget {
                   children: [
                     _iconBtn(Icons.edit_outlined, pal.textSecondary, () {
                       HapticFeedback.lightImpact();
-                      onEdit(ev);
+                      widget.onEdit(ev);
                     }),
                     const SizedBox(width: 10),
                     _iconBtn(Icons.delete_outline_rounded, pal.nowRed, () {

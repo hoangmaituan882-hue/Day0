@@ -46,6 +46,26 @@ class Day0Controller extends ChangeNotifier {
   // 底部自动收隐控制（时间轴滚动时丝滑隐藏导航层，仅留居中 Now 胶囊）
   bool dockCollapsed = false;
 
+  // Week Grid Bento 状态：迷你月历在 0..7 中的槽位 & 每日（0=周日..6=周六）卡片尺寸
+  int weekGridMiniCalSlot = 0;
+  final Map<int, WeekCardSize> weekGridDaySizes = {};
+
+  WeekCardSize weekCardSizeFor(int weekdayIndex) =>
+      weekGridDaySizes[weekdayIndex] ?? WeekCardSize.medium;
+
+  void setWeekCardSize(int weekdayIndex, WeekCardSize size) {
+    if (weekGridDaySizes[weekdayIndex] == size) return;
+    weekGridDaySizes[weekdayIndex] = size;
+    notifyListeners();
+  }
+
+  void setWeekGridMiniCalSlot(int slot) {
+    final clamped = slot.clamp(0, 7);
+    if (weekGridMiniCalSlot == clamped) return;
+    weekGridMiniCalSlot = clamped;
+    notifyListeners();
+  }
+
   Timer? _clockTimer;
   final Map<String, String> _lunarCache = {};
 

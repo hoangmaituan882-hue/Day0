@@ -53,9 +53,13 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
 
   // Inline iOS 时间滚轮展开状态：0=关闭，1=调开始，2=调结束
   int _wheelMode = 0;
+  FixedExtentScrollController? _dayWheelCtrl;
+  FixedExtentScrollController? _hourWheelCtrl;
+  FixedExtentScrollController? _minWheelCtrl;
 
-  // 机械刻度尺滑动拨盘状态（按住时长胶囊左右滑扫）
+  // 机械刻度尺滑动拨盘状态（5 分钟精度 + 30m/1h 物理卡顿感 + 自定义时长条态）
   bool _rulerScrubbing = false;
+  bool _customIntervalMode = false;
   double _rulerOriginX = 0;
   int _rulerOriginDur = 60;
 
@@ -91,10 +95,36 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
     if (!_isEdit && _titleCtrl.text.trim().isNotEmpty) {
       _refreshNl();
     }
+    final dur = (_endMin - _startMin).clamp(15, 8 * 60);
+    _customIntervalMode =
+        !_allDay && dur != 15 && dur != 30 && dur != 60;
+  }
+
+  void _toggleWheel(int mode) {
+    HapticFeedback.selectionClick();
+    if (_wheelMode == mode) {
+      setState(() => _wheelMode = 0);
+      return;
+    }
+    final activeMin = mode == 1 ? _startMin : _endMin;
+    final baseDay = widget.controller.today.subtract(const Duration(days: 30));
+    final dayIdx = _date.difference(baseDay).inDays.clamp(0, 180);
+    final h = (activeMin ~/ 60).clamp(0, 23);
+    final s = ((activeMin % 60) ~/ 5).clamp(0, 11);
+    _dayWheelCtrl?.dispose();
+    _hourWheelCtrl?.dispose();
+    _minWheelCtrl?.dispose();
+    _dayWheelCtrl = FixedExtentScrollController(initialItem: dayIdx);
+    _hourWheelCtrl = FixedExtentScrollController(initialItem: h);
+    _minWheelCtrl = FixedExtentScrollController(initialItem: s);
+    setState(() => _wheelMode = mode);
   }
 
   @override
   void dispose() {
+    _dayWheelCtrl?.dispose();
+    _hourWheelCtrl?.dispose();
+    _minWheelCtrl?.dispose();
     _titleCtrl.removeListener(_onTitleChanged);
     _titleCtrl.dispose();
     _notesCtrl.dispose();
@@ -161,13 +191,13 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
   bool get _hasNlTokens =>
       !_isEdit && _nlSpec != null && _nlSpec!.tokens.isNotEmpty;
 
-  int get _durationMins => (_endMin - _startMin).clamp(15, 8 * 60);
+  int get _durationMins => (_endMin - _startMin).clamp(5, 8 * 60);
 
   void _setDuration(int mins) {
-    final d = mins.clamp(15, 8 * 60);
+    final d = mins.clamp(5, 8 * 60);
     setState(() {
       _allDay = false;
-      _endMin = (_startMin + d).clamp(_startMin + 15, 24 * 60);
+      _endMin = (_startMin + d).clamp(_startMin + 5, 24 * 60);
     });
   }
 
@@ -322,47 +352,91 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
             // 3. 自然语言实时约束面板（当检测到自然语言词条时自动丝滑展开）
             if (_hasNlTokens) _buildNlLivePanel(pal, txt),
             const SizedBox(height: 18),
-            // 4. Calico 基线对齐双列大时间（点一下原地展开 iOS 滚轮时间选择器）
+            // 4. Calico 基线对齐双列大时间（带 ↗/↘ 图标、选中底框，点击原地展开渐隐滚轮）
             if (!_allDay) ...[
               Row(
                 children: [
                   Expanded(
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        setState(() => _wheelMode = _wheelMode == 1 ? 0 : 1);
-                      },
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '${txt.starts} · ${txt.fullDayPill(_date)}',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: _wheelMode == 1
-                                  ? pal.todayBadgeBg
-                                  : pal.textMuted,
+                      onTap: () => _toggleWheel(1),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: _wheelMode == 1
+                              ? pal.bgPill
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 15,
+                                  height: 15,
+                                  decoration: BoxDecoration(
+                                    color: _wheelMode == 1
+                                        ? pal.textPrimary
+                                        : pal.textMuted,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Icon(
+                                    Icons.north_east_rounded,
+                                    size: 10,
+                                    color: pal.bgElevated,
+                                  ),
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  txt.starts,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    color: _wheelMode == 1
+                                        ? pal.textPrimary
+                                        : pal.textMuted,
+                                  ),
+                                ),
+                              ],
                             ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            formatMinutesPadded(_startMin),
-                            style: TextStyle(
-                              fontSize: 28,
-                              fontWeight: FontWeight.w700,
-                              color: _wheelMode == 1
-                                  ? pal.todayBadgeBg
-                                  : pal.textPrimary,
-                              fontFeatures: const [FontFeature.tabularFigures()],
+                            const SizedBox(height: 4),
+                            Text(
+                              txt.fullDayPill(_date),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: pal.textSecondary,
+                              ),
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 1),
+                            Text(
+                              formatMinutesPadded(_startMin),
+                              style: TextStyle(
+                                fontSize: 28,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: -0.6,
+                                color: pal.textPrimary,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
                   Padding(
-                    padding: const EdgeInsets.only(top: 14, left: 6, right: 6),
+                    padding: const EdgeInsets.only(top: 18, left: 4, right: 4),
                     child: Icon(
                       Icons.chevron_right_rounded,
                       size: 18,
@@ -372,41 +446,113 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                   Expanded(
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        setState(() => _wheelMode = _wheelMode == 2 ? 0 : 2);
-                      },
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          Text(
-                            '${txt.ends} · ${formatDurationShort(_durationMins)}',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: _wheelMode == 2
-                                  ? pal.todayBadgeBg
-                                  : pal.textMuted,
+                      onTap: () => _toggleWheel(2),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: _wheelMode == 2
+                              ? pal.bgPill
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 15,
+                                  height: 15,
+                                  decoration: BoxDecoration(
+                                    color: _wheelMode == 2
+                                        ? pal.textPrimary
+                                        : pal.textMuted,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Icon(
+                                    Icons.south_east_rounded,
+                                    size: 10,
+                                    color: pal.bgElevated,
+                                  ),
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  txt.ends,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    color: _wheelMode == 2
+                                        ? pal.textPrimary
+                                        : pal.textMuted,
+                                  ),
+                                ),
+                              ],
                             ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            formatMinutesPadded(_endMin),
-                            style: TextStyle(
-                              fontSize: 28,
-                              fontWeight: FontWeight.w700,
-                              color: _wheelMode == 2
-                                  ? pal.todayBadgeBg
-                                  : pal.textPrimary,
-                              fontFeatures: const [FontFeature.tabularFigures()],
+                            const SizedBox(height: 4),
+                            // 刻度尺滑动时原地变为实时时长胶囊（复刻 `v1_ruler.png`）
+                            AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 150),
+                              child: _rulerScrubbing
+                                  ? Container(
+                                      key: const ValueKey('dur-pill'),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 7,
+                                        vertical: 1,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: pal.bgPill,
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Text(
+                                        formatDurationShort(_durationMins),
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                          color: pal.textPrimary,
+                                          fontFeatures: const [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                        ),
+                                      ),
+                                    )
+                                  : Text(
+                                      key: const ValueKey('end-date'),
+                                      txt.fullDayPill(_date),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: pal.textSecondary,
+                                      ),
+                                    ),
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 1),
+                            Text(
+                              formatMinutesPadded(_endMin),
+                              style: TextStyle(
+                                fontSize: 28,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: -0.6,
+                                color: pal.textPrimary,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ],
               ),
-              // 复刻 Calico 三列物理滚轮时间选择器（日期 / 时 / 5分步进 + 线性马达微震）
+              // 复刻 Calico 三列物理滚轮时间选择器（上下线性渐隐 + 持久化滚动控制器 + 线性马达微震）
               AnimatedSize(
                 duration: const Duration(milliseconds: 240),
                 curve: Curves.easeOutCubic,
@@ -582,20 +728,20 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
         _date = nextDate;
         if (_wheelMode == 1) {
           final dur = _durationMins;
-          _startMin = mins.clamp(0, 23 * 60 + 45);
-          _endMin = (_startMin + dur).clamp(_startMin + 15, 24 * 60);
+          _startMin = mins.clamp(0, 23 * 60 + 50);
+          _endMin = (_startMin + dur).clamp(_startMin + 5, 24 * 60);
         } else {
-          _endMin = mins.clamp(_startMin + 15, 24 * 60);
+          _endMin = mins.clamp(_startMin + 5, 24 * 60);
         }
       });
     }
 
     return Container(
       key: ValueKey('wheel-$_wheelMode'),
-      height: 144,
+      height: 152,
       margin: const EdgeInsets.only(top: 10),
       decoration: BoxDecoration(
-        color: pal.bgSidebar,
+        color: pal.bgElevated,
         borderRadius: BorderRadius.circular(14),
       ),
       child: Stack(
@@ -603,109 +749,134 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
         children: [
           Container(
             height: 34,
-            margin: const EdgeInsets.symmetric(horizontal: 10),
+            margin: const EdgeInsets.symmetric(horizontal: 6),
             decoration: BoxDecoration(
               color: pal.bgPill,
               borderRadius: BorderRadius.circular(9),
             ),
           ),
-          Row(
-            children: [
-              // 日期滚轮
-              Expanded(
-                flex: 3,
-                child: ListWheelScrollView.useDelegate(
-                  controller: FixedExtentScrollController(
-                    initialItem: dayIndex,
-                  ),
-                  itemExtent: 34,
-                  perspective: 0.003,
-                  physics: const FixedExtentScrollPhysics(),
-                  onSelectedItemChanged: (idx) => applyTime(
-                    baseDay.add(Duration(days: idx)),
-                    activeHour,
-                    activeStep,
-                  ),
-                  childDelegate: ListWheelChildBuilderDelegate(
-                    childCount: 181,
-                    builder: (_, idx) {
-                      final d = baseDay.add(Duration(days: idx));
-                      final sel = idx == dayIndex;
-                      return Center(
-                        child: Text(
-                          widget.txt.fullDayPill(d),
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: sel ? FontWeight.w700 : FontWeight.w400,
-                            color: sel ? pal.textPrimary : pal.textMuted,
+          ShaderMask(
+            shaderCallback: (bounds) => const LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                Colors.transparent,
+                Colors.black,
+                Colors.black,
+                Colors.transparent,
+              ],
+              stops: [0.0, 0.24, 0.76, 1.0],
+            ).createShader(bounds),
+            blendMode: BlendMode.dstIn,
+            child: Row(
+              children: [
+                // 日期滚轮
+                Expanded(
+                  flex: 3,
+                  child: ListWheelScrollView.useDelegate(
+                    controller: _dayWheelCtrl,
+                    itemExtent: 34,
+                    diameterRatio: 1.35,
+                    perspective: 0.0025,
+                    physics: const FixedExtentScrollPhysics(),
+                    onSelectedItemChanged: (idx) => applyTime(
+                      baseDay.add(Duration(days: idx)),
+                      activeHour,
+                      activeStep,
+                    ),
+                    childDelegate: ListWheelChildBuilderDelegate(
+                      childCount: 181,
+                      builder: (_, idx) {
+                        final d = baseDay.add(Duration(days: idx));
+                        final sel = idx == dayIndex;
+                        return Center(
+                          child: Text(
+                            d == widget.controller.today
+                                ? widget.txt.today
+                                : widget.txt.fullDayPill(d),
+                            style: TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: sel
+                                  ? FontWeight.w700
+                                  : FontWeight.w400,
+                              color: sel ? pal.textPrimary : pal.textMuted,
+                            ),
                           ),
-                        ),
-                      );
-                    },
+                        );
+                      },
+                    ),
                   ),
                 ),
-              ),
-              // 小时滚轮
-              Expanded(
-                flex: 1,
-                child: ListWheelScrollView.useDelegate(
-                  controller: FixedExtentScrollController(
-                    initialItem: activeHour,
-                  ),
-                  itemExtent: 34,
-                  perspective: 0.003,
-                  physics: const FixedExtentScrollPhysics(),
-                  onSelectedItemChanged: (h) => applyTime(_date, h, activeStep),
-                  childDelegate: ListWheelChildBuilderDelegate(
-                    childCount: 24,
-                    builder: (_, h) {
-                      final sel = h == activeHour;
-                      return Center(
-                        child: Text(
-                          h.toString().padLeft(2, '0'),
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: sel ? FontWeight.w700 : FontWeight.w400,
-                            color: sel ? pal.textPrimary : pal.textMuted,
-                            fontFeatures: const [FontFeature.tabularFigures()],
+                // 小时滚轮
+                Expanded(
+                  flex: 1,
+                  child: ListWheelScrollView.useDelegate(
+                    controller: _hourWheelCtrl,
+                    itemExtent: 34,
+                    diameterRatio: 1.35,
+                    perspective: 0.0025,
+                    physics: const FixedExtentScrollPhysics(),
+                    onSelectedItemChanged: (h) =>
+                        applyTime(_date, h, activeStep),
+                    childDelegate: ListWheelChildBuilderDelegate(
+                      childCount: 24,
+                      builder: (_, h) {
+                        final sel = h == activeHour;
+                        return Center(
+                          child: Text(
+                            h.toString().padLeft(2, '0'),
+                            style: TextStyle(
+                              fontSize: 15.5,
+                              fontWeight: sel
+                                  ? FontWeight.w700
+                                  : FontWeight.w400,
+                              color: sel ? pal.textPrimary : pal.textMuted,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
                           ),
-                        ),
-                      );
-                    },
+                        );
+                      },
+                    ),
                   ),
                 ),
-              ),
-              // 分钟滚轮（5m 步进）
-              Expanded(
-                flex: 1,
-                child: ListWheelScrollView.useDelegate(
-                  controller: FixedExtentScrollController(
-                    initialItem: activeStep,
-                  ),
-                  itemExtent: 34,
-                  perspective: 0.003,
-                  physics: const FixedExtentScrollPhysics(),
-                  onSelectedItemChanged: (s) => applyTime(_date, activeHour, s),
-                  childDelegate: ListWheelChildBuilderDelegate(
-                    childCount: 12,
-                    builder: (_, s) {
-                      final sel = s == activeStep;
-                      return Center(
-                        child: Text(
-                          (s * 5).toString().padLeft(2, '0'),
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: sel ? FontWeight.w700 : FontWeight.w400,
-                            color: sel ? pal.textPrimary : pal.textMuted,
-                            fontFeatures: const [FontFeature.tabularFigures()],
+                // 分钟滚轮（5m 步进）
+                Expanded(
+                  flex: 1,
+                  child: ListWheelScrollView.useDelegate(
+                    controller: _minWheelCtrl,
+                    itemExtent: 34,
+                    diameterRatio: 1.35,
+                    perspective: 0.0025,
+                    physics: const FixedExtentScrollPhysics(),
+                    onSelectedItemChanged: (s) =>
+                        applyTime(_date, activeHour, s),
+                    childDelegate: ListWheelChildBuilderDelegate(
+                      childCount: 12,
+                      builder: (_, s) {
+                        final sel = s == activeStep;
+                        return Center(
+                          child: Text(
+                            (s * 5).toString().padLeft(2, '0'),
+                            style: TextStyle(
+                              fontSize: 15.5,
+                              fontWeight: sel
+                                  ? FontWeight.w700
+                                  : FontWeight.w400,
+                              color: sel ? pal.textPrimary : pal.textMuted,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
                           ),
-                        ),
-                      );
-                    },
+                        );
+                      },
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ],
       ),
@@ -726,65 +897,98 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
         setState(() {
           _rulerScrubbing = true;
           _allDay = false;
+          _wheelMode = 0;
           _rulerOriginX = d.localPosition.dx;
           _rulerOriginDur = _durationMins;
         });
       },
       onHorizontalDragUpdate: (d) {
         final dx = d.localPosition.dx - _rulerOriginX;
-        final deltaMins = (dx / 12.0).round() * 15;
-        final next = (_rulerOriginDur + deltaMins).clamp(15, 6 * 60);
+        // Calico 5 分钟精密刻度步进，每跨过 30m / 1h 给更清晰的物理微震卡顿
+        final deltaMins = (dx / 6.0).round() * 5;
+        final next = (_rulerOriginDur + deltaMins).clamp(5, 6 * 60);
         if (next != _durationMins) {
-          HapticFeedback.selectionClick();
+          if (next % 30 == 0) {
+            HapticFeedback.lightImpact();
+          } else {
+            HapticFeedback.selectionClick();
+          }
           _setDuration(next);
         }
       },
-      onHorizontalDragEnd: (_) => setState(() => _rulerScrubbing = false),
+      onHorizontalDragEnd: (_) => setState(() {
+        _rulerScrubbing = false;
+        _customIntervalMode =
+            _durationMins != 15 && _durationMins != 30 && _durationMins != 60;
+      }),
       onHorizontalDragCancel: () => setState(() => _rulerScrubbing = false),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 220),
         curve: Curves.easeOutCubic,
-        height: _rulerScrubbing ? 52 : 38,
-        padding: const EdgeInsets.all(3),
+        height: _rulerScrubbing ? 56 : 40,
+        padding: EdgeInsets.all(_rulerScrubbing ? 0 : 3),
         decoration: BoxDecoration(
-          color: pal.bgPill,
+          color: _rulerScrubbing ? pal.bgElevated : pal.bgPill,
           borderRadius: BorderRadius.circular(13),
+          border: _rulerScrubbing
+              ? Border.all(color: pal.border.withValues(alpha: 0.7))
+              : null,
         ),
         child: _rulerScrubbing
-            ? Stack(
-                alignment: Alignment.center,
-                children: [
-                  CustomPaint(
-                    size: const Size(double.infinity, 44),
-                    painter: _MechanicalRulerPainter(
-                      durationMins: _durationMins,
-                      tickColor: pal.textPrimary,
-                      mutedColor: pal.textMuted,
-                      needleColor: pal.todayBadgeBg,
-                    ),
-                  ),
-                  Positioned(
-                    right: 10,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
+            ? CustomPaint(
+                size: const Size(double.infinity, 56),
+                painter: _MechanicalRulerPainter(
+                  durationMins: _durationMins,
+                  tickColor: pal.textPrimary,
+                  mutedColor: pal.textMuted,
+                  needleColor: pal.todayBadgeBg,
+                ),
+              )
+            : _customIntervalMode && !_allDay
+            // 复刻 `v1_after_ruler.png`：自定义时长后的「↔ 时长   1h 30m ↕」条（滑动继续拨盘，轻点切回快捷档位）
+            ? GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  setState(() => _customIntervalMode = false);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.swap_horiz_rounded,
+                        size: 16,
+                        color: pal.textSecondary,
                       ),
-                      decoration: BoxDecoration(
-                        color: pal.bgElevated,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        formatDurationShort(_durationMins),
+                      const SizedBox(width: 8),
+                      Text(
+                        txt.interval,
                         style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
                           color: pal.textPrimary,
                         ),
                       ),
-                    ),
+                      const Spacer(),
+                      Text(
+                        formatDurationShort(_durationMins),
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: pal.textPrimary,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Icon(
+                        Icons.unfold_more_rounded,
+                        size: 15,
+                        color: pal.textMuted,
+                      ),
+                    ],
                   ),
-                ],
+                ),
               )
             : Row(
                 children: [
@@ -1079,34 +1283,71 @@ class _MechanicalRulerPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final maxM = math.max(durationMins + 60.0, 180.0);
-    final minM = math.max(maxM - 180.0, 0.0);
-    final span = math.max(maxM - minM, 1.0);
-    final padX = 12.0;
-    final usableW = math.max(size.width - padX * 2 - 52, 20.0);
-    final cy = size.height * 0.5;
+    // 复刻 `v1_ruler.png`：居中窗口显示 ±90m（每 5m 一竖刻，每 30m 顶部标 30/1h/1.5h，当前处橙色竖针+底部小三角）
+    const windowMins = 180.0;
+    final minM = math.max(0.0, durationMins - 90.0);
+    final maxM = minM + windowMins;
+    const padX = 10.0;
+    final usableW = math.max(size.width - padX * 2, 40.0);
+    final tickTop = 17.0;
+    final tickBottom = size.height - 10.0;
 
-    for (var m = (minM / 5).ceil() * 5; m <= maxM; m += 5) {
-      final ratio = (m - minM) / span;
-      final x = padX + ratio * usableW;
-      final isMajor = m % 30 == 0;
-      final isQuarter = m % 15 == 0;
-      final h = isMajor ? 18.0 : (isQuarter ? 13.0 : 8.0);
-      final paint = Paint()
-        ..color = m <= durationMins
-            ? tickColor.withValues(alpha: 0.78)
-            : mutedColor.withValues(alpha: 0.35)
-        ..strokeWidth = isMajor ? 1.5 : 1.0
-        ..strokeCap = StrokeCap.round;
-      canvas.drawLine(Offset(x, cy - h / 2), Offset(x, cy + h / 2), paint);
+    String markLabel(int m) {
+      if (m == 30) return '30';
+      if (m % 60 == 0) return '${m ~/ 60}h';
+      final hrs = m / 60.0;
+      return '${hrs.toStringAsFixed(1)}h';
     }
 
-    final nx = padX + ((durationMins - minM) / span).clamp(0.0, 1.0) * usableW;
-    final needlePaint = Paint()
-      ..color = needleColor
-      ..strokeWidth = 2.4
-      ..strokeCap = StrokeCap.round;
-    canvas.drawLine(Offset(nx, cy - 12), Offset(nx, cy + 12), needlePaint);
+    for (var m = (minM / 5).ceil() * 5; m <= maxM; m += 5) {
+      final ratio = (m - minM) / windowMins;
+      final x = padX + ratio * usableW;
+      final isMajor = m % 30 == 0 && m > 0;
+      final isSelected = m == durationMins;
+      final passed = m <= durationMins;
+
+      final paint = Paint()
+        ..color = isSelected
+            ? needleColor
+            : passed
+            ? tickColor.withValues(alpha: isMajor ? 0.92 : 0.72)
+            : mutedColor.withValues(alpha: isMajor ? 0.55 : 0.32)
+        ..strokeWidth = isSelected ? 2.0 : (isMajor ? 1.55 : 1.1)
+        ..strokeCap = StrokeCap.round;
+
+      final t0 = isMajor ? tickTop - 2.0 : tickTop + 2.0;
+      final t1 = isMajor ? tickBottom + 1.0 : tickBottom - 2.0;
+      canvas.drawLine(Offset(x, t0), Offset(x, t1), paint);
+
+      if (isMajor) {
+        final tp = TextPainter(
+          text: TextSpan(
+            text: markLabel(m),
+            style: TextStyle(
+              fontSize: 9.5,
+              fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
+              color: isSelected
+                  ? needleColor
+                  : passed
+                  ? tickColor.withValues(alpha: 0.85)
+                  : mutedColor.withValues(alpha: 0.65),
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        tp.paint(canvas, Offset(x - tp.width / 2, 2.0));
+      }
+    }
+
+    // 橙色底部指示小三角 ▲
+    final nx = padX + ((durationMins - minM) / windowMins).clamp(0.0, 1.0) * usableW;
+    final tri = Path()
+      ..moveTo(nx, size.height - 8.0)
+      ..lineTo(nx - 3.6, size.height - 2.5)
+      ..lineTo(nx + 3.6, size.height - 2.5)
+      ..close();
+    canvas.drawPath(tri, Paint()..color = needleColor);
   }
 
   @override

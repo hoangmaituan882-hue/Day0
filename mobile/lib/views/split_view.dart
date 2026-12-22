@@ -129,15 +129,13 @@ class _Day0SplitViewState extends State<Day0SplitView> {
                       final isToday = d == c.today;
                       final isSelected = d == c.selectedDate;
                       final dayEvents = c.eventsForDay(d);
+                      // 复刻 `v1_split.png`：每格最多显示 4 颗事件色点，直观映射当日日程密度
                       final dots = <Color>[];
                       for (final ev in dayEvents) {
-                        final col = pal
-                            .cardStyled(ev.color, c.prefs.cardStyle)
-                            .bar;
-                        if (!dots.contains(col)) {
-                          dots.add(col);
-                          if (dots.length == 3) break;
-                        }
+                        dots.add(
+                          pal.cardStyled(ev.color, c.prefs.cardStyle).bar,
+                        );
+                        if (dots.length == 4) break;
                       }
 
                       return GestureDetector(

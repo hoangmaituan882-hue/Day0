@@ -11,6 +11,7 @@ import 'package:day0_mobile/theme/day0_palette.dart';
 import 'package:day0_mobile/views/list_view.dart';
 import 'package:day0_mobile/views/split_view.dart';
 import 'package:day0_mobile/views/timeline_view.dart';
+import 'package:day0_mobile/views/week_grid_view.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -105,7 +106,7 @@ void main() {
             dark: dark,
           );
 
-          // Split View & List View
+          // Split View, List View & Week Grid Bento View (with size + slot reflow)
           await pumpView(
             Day0SplitView(controller: ctrl, pal: pal, txt: txt),
             dark: dark,
@@ -114,6 +115,24 @@ void main() {
             Day0ListView(controller: ctrl, pal: pal, txt: txt),
             dark: dark,
           );
+          ctrl.setWeekCardSize(0, WeekCardSize.small);
+          ctrl.setWeekCardSize(6, WeekCardSize.large);
+          ctrl.setWeekGridMiniCalSlot(dark ? 3 : 0);
+          await pumpView(
+            Day0WeekGridView(
+              controller: ctrl,
+              pal: pal,
+              txt: txt,
+              onCreateForDate: (_) {},
+            ),
+            dark: dark,
+          );
+          // Tap a day card in Week Grid to exercise expanded swipeable day card overlay
+          final monCard = find.byKey(const ValueKey('wg-day-1'));
+          if (monCard.evaluate().isNotEmpty) {
+            await tester.tap(monCard);
+            await tester.pumpAndSettle();
+          }
 
           // Expanded Peek Sheet with Mini Context Timeline
           final firstTimed = ctrl.events.firstWhere((e) => !e.allDay);
@@ -128,7 +147,7 @@ void main() {
             dark: dark,
           );
 
-          // Composer Sheet + Settings Sheet
+          // Composer Sheet (open inline wheel + scrub 5m mechanical ruler) + Settings Sheet
           await pumpView(
             Day0ComposerSheet(
               controller: ctrl,
@@ -141,6 +160,11 @@ void main() {
             ),
             dark: dark,
           );
+          final startTimeBtn = find.text('10:00');
+          if (startTimeBtn.evaluate().isNotEmpty) {
+            await tester.tap(startTimeBtn.first);
+            await tester.pumpAndSettle();
+          }
           await pumpView(
             Day0SettingsSheet(controller: ctrl, pal: pal, txt: txt),
             dark: dark,

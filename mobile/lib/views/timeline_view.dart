@@ -36,12 +36,14 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
 
   late final ScrollController _scrollCtrl;
   double _pinchStartHourH = 62.0;
+  double _pinchFocalHour = 9.0;
   int _pinchStartDays = 1;
   bool _pinchWasClustered = false;
   String? _zoomHudText;
   Timer? _hudTimer;
   double _lastScrollOffset = 0.0;
   double _horizDragAccum = 0.0;
+  double _vertDragAccum = 0.0;
 
   @override
   void initState() {
@@ -84,9 +86,16 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
 
   void _onScaleStart(ScaleStartDetails details) {
     _pinchStartHourH = widget.controller.timelineHourHeight;
+    final scrollOff = _scrollCtrl.hasClients ? _scrollCtrl.offset : 0.0;
+    _pinchFocalHour =
+        ((scrollOff + details.localFocalPoint.dy) / _pinchStartHourH).clamp(
+          0.0,
+          24.0,
+        );
     _pinchStartDays = widget.controller.timelineDays;
     _pinchWasClustered = _pinchStartHourH <= 31.0;
     _horizDragAccum = 0.0;
+    _vertDragAccum = 0.0;
   }
 
   void _onScaleUpdate(ScaleUpdateDetails details) {
@@ -106,7 +115,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
           _flashZoomHud(widget.txt.daysBadge(nextDays));
         }
       } else if (vDelta > 0.04) {
-        // 纵向双指捏合：连续缩放每小时高度，跨过 31px 阈值触发动态簇合并并给微震反馈
+        // 纵向双指捏合：以两指焦点时刻为锚点实时缩放每小时高度，跨过 31px 触发动态聚簇微震
         final nextH = (_pinchStartHourH * details.verticalScale).clamp(
           24.0,
           108.0,
@@ -117,18 +126,30 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
           HapticFeedback.lightImpact();
         }
         c.setTimelineZoom(hourHeight: nextH);
+        if (_scrollCtrl.hasClients) {
+          final maxScroll = _scrollCtrl.position.maxScrollExtent;
+          final anchored =
+              (_pinchFocalHour * nextH - details.localFocalPoint.dy).clamp(
+                0.0,
+                maxScroll,
+              );
+          _scrollCtrl.jumpTo(anchored);
+        }
       }
     } else if (details.pointerCount == 1) {
       _horizDragAccum += details.focalPointDelta.dx;
+      _vertDragAccum += details.focalPointDelta.dy.abs();
     }
   }
 
   void _onScaleEnd(ScaleEndDetails details) {
     final c = widget.controller;
-    if (_horizDragAccum.abs() > 64.0) {
+    if (_horizDragAccum.abs() > 64.0 &&
+        _horizDragAccum.abs() > _vertDragAccum * 1.35) {
       _shiftDays(_horizDragAccum < 0 ? 1 : -1);
     }
     _horizDragAccum = 0.0;
+    _vertDragAccum = 0.0;
     c.setTimelineZoom(
       days: c.timelineDays,
       hourHeight: c.timelineHourHeight,
@@ -246,41 +267,53 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
                 ),
               ],
             ),
-            // 右上角双指捏合实时天数档位徽标（复刻 `f_76` 的 `5 days` / `7 days`）
-            if (_zoomHudText != null)
-              Positioned(
-                top: 6,
-                right: 14,
-                child: AnimatedOpacity(
-                  duration: const Duration(milliseconds: 160),
-                  opacity: 1.0,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: pal.textPrimary,
-                      borderRadius: BorderRadius.circular(999),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.14),
-                          blurRadius: 10,
-                          offset: const Offset(0, 3),
-                        ),
-                      ],
-                    ),
-                    child: Text(
-                      _zoomHudText!,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        color: pal.bgWindow,
-                      ),
+            // 右上角双指捏合实时天数档位徽标（平滑淡入淡出缩放，复刻 `f_76` 的 `5 days` / `7 days`）
+            Positioned(
+              top: 6,
+              right: 14,
+              child: IgnorePointer(
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 180),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  transitionBuilder: (child, anim) => FadeTransition(
+                    opacity: anim,
+                    child: ScaleTransition(
+                      scale: Tween<double>(begin: 0.9, end: 1.0).animate(anim),
+                      child: child,
                     ),
                   ),
+                  child: _zoomHudText == null
+                      ? const SizedBox.shrink(key: ValueKey('hud-empty'))
+                      : Container(
+                          key: ValueKey('hud-$_zoomHudText'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: pal.textPrimary,
+                            borderRadius: BorderRadius.circular(999),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.14),
+                                blurRadius: 10,
+                                offset: const Offset(0, 3),
+                              ),
+                            ],
+                          ),
+                          child: Text(
+                            _zoomHudText!,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: pal.bgWindow,
+                            ),
+                          ),
+                        ),
                 ),
               ),
+            ),
           ],
         );
       },
