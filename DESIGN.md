@@ -35,6 +35,8 @@
   - 禁止用 `horizontalScale / verticalScale` 比例判轴（窄横距除法放大，自然斜向捏合会误触发横向切天数）。
   - **正确做法**：使用原始多指 `Listener` + 真实像素跨度增量锁轴 + 双指落地瞬切 `NeverScrollableScrollPhysics`。
 - **禁止将 `hour_height` 硬切而仅对卡片做弹簧**：切换密度时若只靠 `CardFlowAnimator` 缓动卡片、直接改 `hour_h`，网格线、整点刻度和红色当前时刻线/胶囊会瞬间跳跃，与卡片严重脱节。
+- **禁止 `NumericRollBank` 滚动态与静止态混用「逐字拆分 `div`」与「整串单节点」**：GPUI `TextMeasure::measure` 会对每个独立文本节点做 `line.width.ceil()` 向上取整；若滚动期逐字拆分、停手收尾切回整串单节点，数字会在停手瞬间水平坍缩跳小（约 4–8px）。
+  - **正确做法**：滚动态、不等长尾段与静止态统一复用同一套 `char_cell` 逐字符槽位，静止时仅停帧不换布局结构，保证 `0px` 位移与字宽零跳变。
 - **禁止后台空转动画帧**：`window.request_animation_frame()` 或 Flutter `Ticker` 仅允许在弹簧/滚字/拖拽活跃期内驱动，动画收敛后必须自动停帧，静止时保证 0% CPU。
 - **禁止 `day0-core` 引入 GUI 依赖**：`day0-core` 严禁依赖 `gpui`、`gpui-component` 或任何平台窗口 crate。
 

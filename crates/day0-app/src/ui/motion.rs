@@ -111,18 +111,18 @@ pub fn cascade_in(
     ((1.0 - p) * travel_px, op)
 }
 
-/// 估算极简数字胶囊内容宽度（供 `gpui_base::spring` 驱动平滑胶囊宽幅变形，如 `2h ↔ 2h 15m`）。
+/// 估算极简数字胶囊内容宽度（与 `NumericRollBank` 逐字符槽位宽度保持 1:1 匹配，供 `gpui_base::spring` 驱动平滑宽幅变形）。
 pub fn estimate_pill_width(text: &str, font_size: f32, pad_x: f32) -> f32 {
     let text_w: f32 = text
         .chars()
         .map(|ch| match ch {
-            '0'..='9' => font_size * 0.62,
-            ':' | '.' => font_size * 0.32,
-            ' ' => font_size * 0.30,
-            'm' | 'w' | 'M' | 'W' => font_size * 0.90,
-            'h' | 'd' => font_size * 0.64,
-            c if c.is_ascii() => font_size * 0.56,
-            _ => font_size * 1.04,
+            ' ' => (font_size * 0.28).round().max(2.5),
+            '0'..='9' => (font_size * 0.62).ceil(),
+            ':' | '.' => (font_size * 0.34).ceil(),
+            'm' | 'w' | 'M' | 'W' => (font_size * 0.90).ceil(),
+            'h' | 'd' => (font_size * 0.64).ceil(),
+            c if c.is_ascii() => (font_size * 0.58).ceil(),
+            _ => (font_size * 1.04).ceil(),
         })
         .sum();
     (text_w + pad_x * 2.0 + 3.0).ceil()
@@ -200,44 +200,44 @@ impl NumericRollBank {
         };
 
         let Some(elapsed) = elapsed_opt else {
-            return Self::plain_node(curr_text, font_size, line_height, weight, color);
+            return Self::plain_node(&curr_text, font_size, line_height, weight, color);
         };
         if reduce_motion {
-            return Self::plain_node(curr_text, font_size, line_height, weight, color);
+            return Self::plain_node(&curr_text, font_size, line_height, weight, color);
         }
 
         let prev_chars: Vec<char> = prev_text.chars().collect();
         let curr_chars: Vec<char> = curr_text.chars().collect();
-        let max_dur = ROLL_SLOT_SECS + (curr_chars.len().min(6) as f32) * ROLL_STAGGER_SECS;
+        let equal_len = prev_chars.len() == curr_chars.len();
+        let max_dur = if equal_len {
+            let changed_cnt = prev_chars
+                .iter()
+                .zip(curr_chars.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            ROLL_SLOT_SECS + (changed_cnt.saturating_sub(1).min(5) as f32) * ROLL_STAGGER_SECS
+        } else {
+            ROLL_SLOT_SECS
+        };
 
         if elapsed >= max_dur {
             if let Some(tr) = self.tracks.borrow_mut().get_mut(key) {
                 tr.changed_at = None;
             }
-            return Self::plain_node(curr_text, font_size, line_height, weight, color);
+            return Self::plain_node(&curr_text, font_size, line_height, weight, color);
         }
 
         window.request_animation_frame();
         let travel = line_height * 0.72;
 
-        // 1. 等长逐字符差分（如 `14:30 → 14:45`、`2h 30m → 2h 45m`）：仅变更位独立滚动，其余位纹丝不动
-        if prev_chars.len() == curr_chars.len() {
+        // 1. 等长逐字符差分（如 `17:30 → 17:45`、`2h 30m → 2h 45m`）：仅变更位独立滚动，其余位纹丝不动；
+        //    静止与滚动复用完全一致的 `char_cell` 槽位布局，杜绝停手收尾时整串数字突然收缩跳变。
+        if equal_len {
             let mut change_idx = 0usize;
             let mut children: Vec<AnyElement> = Vec::with_capacity(curr_chars.len());
             for (&old_c, &new_c) in prev_chars.iter().zip(curr_chars.iter()) {
                 if old_c == new_c {
-                    children.push(
-                        div()
-                            .h(px(line_height))
-                            .flex()
-                            .items_center()
-                            .text_size(px(font_size))
-                            .line_height(px(line_height))
-                            .font_weight(weight)
-                            .text_color(color)
-                            .child(new_c.to_string())
-                            .into_any_element(),
-                    );
+                    children.push(Self::char_cell(new_c, font_size, line_height, weight, color));
                 } else {
                     let delay = (change_idx as f32) * ROLL_STAGGER_SECS;
                     change_idx += 1;
@@ -248,38 +248,48 @@ impl NumericRollBank {
                     let in_y = dir * (1.0 - p) * travel;
                     let in_a = smoothstep(0.0, 0.72, p);
 
-                    children.push(
-                        div()
-                            .relative()
-                            .h(px(line_height))
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .relative()
-                                    .top(px(in_y))
-                                    .opacity(in_a)
-                                    .text_size(px(font_size))
-                                    .line_height(px(line_height))
-                                    .font_weight(weight)
-                                    .text_color(color)
-                                    .child(new_c.to_string()),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(out_y))
-                                    .opacity(out_a)
-                                    .text_size(px(font_size))
-                                    .line_height(px(line_height))
-                                    .font_weight(weight)
-                                    .text_color(color)
-                                    .child(old_c.to_string()),
-                            )
-                            .into_any_element(),
-                    );
+                    let mut slot = div()
+                        .relative()
+                        .h(px(line_height))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .relative()
+                                .top(px(in_y))
+                                .opacity(in_a)
+                                .child(Self::char_cell(
+                                    new_c,
+                                    font_size,
+                                    line_height,
+                                    weight,
+                                    color,
+                                )),
+                        );
+                    if out_a > 0.01 {
+                        slot = slot.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(out_y))
+                                .opacity(out_a)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Self::char_cell(
+                                    old_c,
+                                    font_size,
+                                    line_height,
+                                    weight,
+                                    color,
+                                )),
+                        );
+                    }
+                    children.push(slot.into_any_element());
                 }
             }
             return h_flex()
@@ -290,15 +300,12 @@ impl NumericRollBank {
                 .into_any_element();
         }
 
-        // 2. 不等长切换（如 `2h → 2h 15m`、`45m → 1h`、`9:45 → 10:00`）：公共前缀锁定不动，差异尾段垂直滚入/滚出
+        // 2. 不等长切换（如 `2h → 2h 15m`、`45m → 1h`、`9:45 → 10:00`）：公共前缀与差异尾段均保持 `char_cell` 一致排布
         let prefix_len = prev_chars
             .iter()
             .zip(curr_chars.iter())
             .take_while(|(a, b)| a == b)
             .count();
-        let prefix: String = curr_chars[..prefix_len].iter().collect();
-        let old_tail: String = prev_chars[prefix_len..].iter().collect();
-        let new_tail: String = curr_chars[prefix_len..].iter().collect();
 
         let local = (elapsed / ROLL_SLOT_SECS).clamp(0.0, 1.0);
         let p = 1.0 - (1.0 - local).powi(3);
@@ -312,18 +319,8 @@ impl NumericRollBank {
             .items_center()
             .justify_center();
 
-        if !prefix.is_empty() {
-            row = row.child(
-                div()
-                    .h(px(line_height))
-                    .flex()
-                    .items_center()
-                    .text_size(px(font_size))
-                    .line_height(px(line_height))
-                    .font_weight(weight)
-                    .text_color(color)
-                    .child(prefix),
-            );
+        for &ch in &curr_chars[..prefix_len] {
+            row = row.child(Self::char_cell(ch, font_size, line_height, weight, color));
         }
 
         let mut tail_slot = div()
@@ -331,59 +328,90 @@ impl NumericRollBank {
             .h(px(line_height))
             .overflow_hidden()
             .flex()
-            .items_center();
+            .items_center()
+            .flex_shrink_0();
+
+        let new_tail = &curr_chars[prefix_len..];
+        let old_tail = &prev_chars[prefix_len..];
 
         if !new_tail.is_empty() {
             tail_slot = tail_slot.child(
-                div()
+                h_flex()
                     .relative()
+                    .h(px(line_height))
                     .top(px(in_y))
                     .opacity(in_a)
-                    .whitespace_nowrap()
-                    .text_size(px(font_size))
-                    .line_height(px(line_height))
-                    .font_weight(weight)
-                    .text_color(color)
-                    .child(new_tail),
+                    .items_center()
+                    .children(
+                        new_tail
+                            .iter()
+                            .map(|&ch| Self::char_cell(ch, font_size, line_height, weight, color)),
+                    ),
             );
         }
         if !old_tail.is_empty() && out_a > 0.01 {
             tail_slot = tail_slot.child(
-                div()
+                h_flex()
                     .absolute()
                     .left_0()
+                    .h(px(line_height))
                     .top(px(out_y))
                     .opacity(out_a)
-                    .whitespace_nowrap()
-                    .text_size(px(font_size))
-                    .line_height(px(line_height))
-                    .font_weight(weight)
-                    .text_color(color)
-                    .child(old_tail),
+                    .items_center()
+                    .children(
+                        old_tail
+                            .iter()
+                            .map(|&ch| Self::char_cell(ch, font_size, line_height, weight, color)),
+                    ),
             );
         }
 
         row.child(tail_slot).into_any_element()
     }
 
-    fn plain_node(
-        text: String,
+    fn char_cell(
+        ch: char,
         font_size: f32,
         line_height: f32,
         weight: FontWeight,
         color: Hsla,
     ) -> AnyElement {
+        if ch == ' ' {
+            return div()
+                .w(px((font_size * 0.28).round().max(2.5)))
+                .h(px(line_height))
+                .flex_shrink_0()
+                .into_any_element();
+        }
         div()
             .h(px(line_height))
             .flex()
             .items_center()
             .justify_center()
-            .whitespace_nowrap()
+            .flex_shrink_0()
             .text_size(px(font_size))
             .line_height(px(line_height))
             .font_weight(weight)
             .text_color(color)
-            .child(text)
+            .child(ch.to_string())
+            .into_any_element()
+    }
+
+    fn plain_node(
+        text: &str,
+        font_size: f32,
+        line_height: f32,
+        weight: FontWeight,
+        color: Hsla,
+    ) -> AnyElement {
+        h_flex()
+            .h(px(line_height))
+            .items_center()
+            .justify_center()
+            .children(
+                text.chars()
+                    .map(|ch| Self::char_cell(ch, font_size, line_height, weight, color)),
+            )
             .into_any_element()
     }
 }

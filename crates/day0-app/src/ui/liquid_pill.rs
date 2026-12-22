@@ -312,6 +312,7 @@ pub enum LiquidPillState {
         launch_from_y: f32,
         live_x: f32,
         live_y: f32,
+        live_w: f32,
         edge: CardEdgeGeom,
         bridge_blend: f32,
         target_key: (String, NaiveDate),
@@ -323,6 +324,7 @@ pub enum LiquidPillState {
         duration: f32,
         from_x: f32,
         from_y: f32,
+        from_w: f32,
         edge: CardEdgeGeom,
         bridge_blend: f32,
         target_key: (String, NaiveDate),
@@ -363,10 +365,15 @@ pub struct LiquidPillFrame {
     pub still_animating: bool,
 }
 
-const PILL_FULL_W: f32 = 46.0;
-const PILL_FULL_H: f32 = 21.0;
+const PILL_FULL_H: f32 = 22.0;
 const BRIDGE_BREAK_GAP: f32 = 36.0;
 const LAUNCH_SECS: f32 = 0.23;
+
+#[inline]
+fn pill_target_width(minutes: u16) -> f32 {
+    // 4 字符时刻（如 `6:15`）取 46px，5 字符时刻（如 `17:45`）取 50px，与 11px 粗体逐位数字居中饱满匹配
+    if minutes >= 10 * 60 { 50.0 } else { 46.0 }
+}
 
 #[inline]
 fn ease_out_cubic(t: f32) -> f32 {
@@ -467,6 +474,7 @@ impl LiquidPillState {
         if let LiquidPillState::Active {
             live_x,
             live_y,
+            live_w,
             edge,
             bridge_blend,
             target_key,
@@ -487,6 +495,7 @@ impl LiquidPillState {
                 duration,
                 from_x: live_x,
                 from_y: live_y,
+                from_w: live_w.max(12.0),
                 edge,
                 bridge_blend,
                 target_key,
@@ -544,6 +553,7 @@ impl LiquidPillState {
                         launch_from_y: cur_y,
                         live_x: cur_x,
                         live_y: cur_y,
+                        live_w: 12.0,
                         edge: t.edge,
                         bridge_blend: prev_blend,
                         target_key: t.target_key,
@@ -561,6 +571,7 @@ impl LiquidPillState {
                         launch_from_y: ay,
                         live_x: ax,
                         live_y: ay,
+                        live_w: 12.0,
                         edge: t.edge,
                         bridge_blend: 0.0,
                         target_key: t.target_key,
@@ -583,6 +594,7 @@ impl LiquidPillState {
                 launch_from_y,
                 live_x,
                 live_y,
+                live_w,
                 edge,
                 bridge_blend,
                 minutes,
@@ -612,9 +624,18 @@ impl LiquidPillState {
                 *live_y = cy;
 
                 let inflate = ((u - 0.14) / 0.86).clamp(0.0, 1.0);
-                // 4 字符时刻（如 `9:30`）取 44px，5 字符时刻（如 `15:30`）微扩至 48px，居中紧凑饱满
-                let target_full_w = if *minutes >= 10 * 60 { 48.0 } else { 44.0 };
-                let width = 12.0 + (target_full_w - 12.0) * ease_out_cubic(inflate);
+                let target_full_w = pill_target_width(*minutes);
+                let width = if raw_t < 1.0 {
+                    12.0 + (target_full_w - 12.0) * ease_out_cubic(inflate)
+                } else {
+                    // 4↔5 字符跨段（如 `9:45 ↔ 10:00`）柔和伸缩，杜绝宽幅硬跳
+                    let mut next_w = *live_w + (target_full_w - *live_w) * (1.0 - (-24.0 * dt).exp());
+                    if (next_w - target_full_w).abs() < 0.08 {
+                        next_w = target_full_w;
+                    }
+                    next_w
+                };
+                *live_w = width;
                 let height = 10.0 + (PILL_FULL_H - 10.0) * ease_out_cubic(inflate);
                 let label_alpha = ((u - 0.30) / 0.52).clamp(0.0, 1.0);
                 let gutter_presence = ((u - 0.32) / 0.68).clamp(0.0, 1.0);
@@ -638,6 +659,7 @@ impl LiquidPillState {
 
                 let still_animating = raw_t < 1.0
                     || gutter_vel_y.abs() > 0.05
+                    || (width - target_full_w).abs() > 0.08
                     || (*bridge_blend - blend_target).abs() > 0.01;
                 Some(LiquidPillFrame {
                     cx,
@@ -662,6 +684,7 @@ impl LiquidPillState {
                 duration,
                 from_x,
                 from_y,
+                from_w,
                 edge,
                 bridge_blend,
                 minutes,
@@ -694,17 +717,18 @@ impl LiquidPillState {
                 } else {
                     (3.0_f32, 7.0_f32)
                 };
+                let start_w = *from_w;
                 let (width, height) = if is_far_arc {
                     let s1 = ease_out_cubic((raw_t / 0.36).clamp(0.0, 1.0));
                     let s2 = smoothstep(0.72, 1.0, raw_t);
                     let mid_w = 15.0;
                     let mid_h = 11.5;
-                    let w = (PILL_FULL_W + (mid_w - PILL_FULL_W) * s1) * (1.0 - s2) + end_w * s2;
+                    let w = (start_w + (mid_w - start_w) * s1) * (1.0 - s2) + end_w * s2;
                     let h = (PILL_FULL_H + (mid_h - PILL_FULL_H) * s1) * (1.0 - s2) + end_h * s2;
                     (w, h)
                 } else {
                     let s = ease_out_cubic(raw_t);
-                    let w = PILL_FULL_W + (end_w - PILL_FULL_W) * s;
+                    let w = start_w + (end_w - start_w) * s;
                     let h = PILL_FULL_H + (end_h - PILL_FULL_H) * s;
                     (w, h)
                 };
@@ -1047,8 +1071,8 @@ pub fn render_liquid_pill_overlay(
         "liquid-pill-time",
         &time_str,
         frame.minutes as i32,
-        10.5,
-        14.0,
+        11.0,
+        15.0,
         FontWeight::BOLD,
         pill_fg,
         reduce_motion,
