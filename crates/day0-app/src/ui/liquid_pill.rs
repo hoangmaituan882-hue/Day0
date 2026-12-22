@@ -4,12 +4,13 @@ use std::time::Instant;
 
 use chrono::NaiveDate;
 use gpui::{
-    AnyElement, Bounds, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Styled, Window,
-    canvas, div, point, px,
+    AnyElement, Bounds, FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Styled,
+    Window, canvas, div, point, px,
 };
-use gpui_component::StyledExt;
 
 use day0_core::model::{CalendarColor, format_minutes};
+
+use crate::ui::motion::NumericRollBank;
 
 /// 拖拽激活期：对重叠事件簇重排子列，使被拖拽（或刚落位）的卡片始终位于最右列，
 /// 其余静止卡片左缘纹丝不动地锚定在左侧时间槽旁，仅右缘平滑内收，杜绝左右跳位混乱。
@@ -168,6 +169,7 @@ impl CardFlowAnimator {
         target_height: f32,
         dt: f32,
         is_dragged: bool,
+        snap_vertical: bool,
     ) -> (f32, f32, f32, f32, bool) {
         let entry = self
             .map
@@ -191,21 +193,31 @@ impl CardFlowAnimator {
             dt,
         );
 
-        let omega_v = if is_dragged { 30.0 } else { 22.0 };
-        let moving_t = step_critically_damped(
-            &mut entry.top,
-            &mut entry.top_vel,
-            target_top,
-            omega_v,
-            dt,
-        );
-        let moving_h = step_critically_damped(
-            &mut entry.height,
-            &mut entry.height_vel,
-            target_height,
-            omega_v,
-            dt,
-        );
+        let (moving_t, moving_h) = if snap_vertical {
+            // 密度缩放弹簧驱动期间，卡片纵坐标/高度与小时线、红线 1:1 严格锁帧同步，杜绝二次弹簧滞后
+            entry.top = target_top;
+            entry.top_vel = 0.0;
+            entry.height = target_height;
+            entry.height_vel = 0.0;
+            (false, false)
+        } else {
+            let omega_v = if is_dragged { 30.0 } else { 22.0 };
+            let mt = step_critically_damped(
+                &mut entry.top,
+                &mut entry.top_vel,
+                target_top,
+                omega_v,
+                dt,
+            );
+            let mh = step_critically_damped(
+                &mut entry.height,
+                &mut entry.height_vel,
+                target_height,
+                omega_v,
+                dt,
+            );
+            (mt, mh)
+        };
 
         let moving = moving_l || moving_w || moving_t || moving_h;
         (
@@ -600,7 +612,9 @@ impl LiquidPillState {
                 *live_y = cy;
 
                 let inflate = ((u - 0.14) / 0.86).clamp(0.0, 1.0);
-                let width = 12.0 + (PILL_FULL_W - 12.0) * ease_out_cubic(inflate);
+                // 4 字符时刻（如 `9:30`）取 44px，5 字符时刻（如 `15:30`）微扩至 48px，居中紧凑饱满
+                let target_full_w = if *minutes >= 10 * 60 { 48.0 } else { 44.0 };
+                let width = 12.0 + (target_full_w - 12.0) * ease_out_cubic(inflate);
                 let height = 10.0 + (PILL_FULL_H - 10.0) * ease_out_cubic(inflate);
                 let label_alpha = ((u - 0.30) / 0.52).clamp(0.0, 1.0);
                 let gutter_presence = ((u - 0.32) / 0.68).clamp(0.0, 1.0);
@@ -1014,17 +1028,32 @@ fn paint_metaball_bridge(
     }
 }
 
-/// 渲染覆盖整个 24 小时滚动行的液态时间胶囊浮层（矢量水滴 + G1 液态桥 + 顶高光 + 投影 + 时间字）。
+/// 渲染覆盖整个 24 小时滚动行的液态时间胶囊浮层（矢量水滴 + G1 液态桥 + 顶高光 + 投影 + Apple 滚动时刻字）。
+#[allow(clippy::too_many_arguments)]
 pub fn render_liquid_pill_overlay(
     frame: LiquidPillFrame,
     pill_bg: Hsla,
     pill_fg: Hsla,
     specular: Hsla,
     dark: bool,
+    numeric_rolls: &NumericRollBank,
+    reduce_motion: bool,
+    window: &mut Window,
 ) -> AnyElement {
     let pill_left = frame.cx - frame.width * 0.5;
     let pill_top = frame.cy - frame.height * 0.5;
     let time_str = format_minutes(frame.minutes);
+    let label_el = numeric_rolls.render(
+        "liquid-pill-time",
+        &time_str,
+        frame.minutes as i32,
+        10.5,
+        14.0,
+        FontWeight::BOLD,
+        pill_fg,
+        reduce_motion,
+        window,
+    );
 
     div()
         .absolute()
@@ -1117,10 +1146,7 @@ pub fn render_liquid_pill_overlay(
                 .items_center()
                 .justify_center()
                 .opacity(frame.label_alpha * frame.body_alpha)
-                .text_size(px(10.5))
-                .font_bold()
-                .text_color(pill_fg)
-                .child(time_str),
+                .child(label_el),
         )
         .into_any_element()
 }

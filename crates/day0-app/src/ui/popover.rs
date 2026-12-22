@@ -1,6 +1,6 @@
 use chrono::Datelike;
 use gpui::{
-    Bounds, Context, CursorStyle, Hsla, InteractiveElement, IntoElement, MouseButton,
+    Bounds, Context, CursorStyle, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, PathBuilder, Pixels, ScrollDelta, ScrollEvent,
     StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
     relative,
@@ -24,7 +24,7 @@ use crate::ui::app::{Day0App, RulerDrag};
 use crate::ui::editor::EventDraft;
 use crate::ui::i18n::UiText;
 use crate::ui::motion::{
-    SPRING_CONTROL, SPRING_OVER, SPRING_REEL, card_nudge_y, cascade_in,
+    SPRING_CONTROL, SPRING_OVER, SPRING_REEL, card_nudge_y, cascade_in, estimate_pill_width,
 };
 
 const POPOVER_W: f32 = 368.0;
@@ -235,6 +235,67 @@ impl Day0App {
             SPRING_REEL,
             window,
             cx,
+        );
+        let ed_dur_text = format_duration_short(duration);
+        let ed_dur_target_w = estimate_pill_width(&ed_dur_text, 10.5, 8.0);
+        let ed_dur_pill_w = if reduce {
+            ed_dur_target_w
+        } else {
+            spring("day0-ed-dur-w", ed_dur_target_w, SPRING_CONTROL, window, cx).max(28.0)
+        };
+        let start_hero_color = if time_picker_mode == 1 {
+            pal.today_badge_bg
+        } else {
+            pal.text_primary
+        };
+        let end_hero_color = if ruler_active || time_picker_mode == 2 {
+            pal.today_badge_bg
+        } else {
+            pal.text_primary
+        };
+        let start_hero_el = self.numeric_rolls.render(
+            "ed-start",
+            &format_time_padded(draft.start_min),
+            draft.start_min as i32,
+            24.0,
+            29.0,
+            FontWeight::BOLD,
+            start_hero_color,
+            reduce,
+            window,
+        );
+        let end_hero_el = self.numeric_rolls.render(
+            "ed-end",
+            &format_time_padded(draft.end_min),
+            draft.end_min as i32,
+            24.0,
+            29.0,
+            FontWeight::BOLD,
+            end_hero_color,
+            reduce,
+            window,
+        );
+        let ed_dur_pill_el = self.numeric_rolls.render(
+            "ed-dur-pill",
+            &ed_dur_text,
+            duration as i32,
+            10.5,
+            15.0,
+            FontWeight::SEMIBOLD,
+            pal.today_badge_bg,
+            reduce,
+            window,
+        );
+        let ed_dur_row_el = self.numeric_rolls.render(
+            "ed-dur-row",
+            &ed_dur_text,
+            duration as i32,
+            12.0,
+            16.0,
+            FontWeight::SEMIBOLD,
+            pal.text_primary,
+            reduce,
+            window,
         );
 
         let win_size = window.viewport_size();
@@ -608,14 +669,7 @@ impl Day0App {
                                                     div()
                                                         .mt(px(2.0))
                                                         .pl(px(4.0))
-                                                        .text_size(px(24.0))
-                                                        .font_bold()
-                                                        .text_color(if start_active {
-                                                            pal.today_badge_bg
-                                                        } else {
-                                                            pal.text_primary
-                                                        })
-                                                        .child(format_time_padded(draft.start_min)),
+                                                        .child(start_hero_el),
                                                 ),
                                         )
                                         .child(
@@ -683,16 +737,15 @@ impl Day0App {
                                                         .justify_end()
                                                         .child(if ruler_active || end_active {
                                                             div()
-                                                                .px_2()
-                                                                .py(px(1.5))
+                                                                .w(px(ed_dur_pill_w))
+                                                                .h(px(19.0))
                                                                 .rounded(px(999.0))
                                                                 .bg(pal.today_badge_bg.alpha(0.16))
-                                                                .text_size(px(10.5))
-                                                                .font_semibold()
-                                                                .text_color(pal.today_badge_bg)
-                                                                .child(format_duration_short(
-                                                                    duration,
-                                                                ))
+                                                                .overflow_hidden()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(ed_dur_pill_el)
                                                         } else {
                                                             div()
                                                                 .text_xs()
@@ -704,16 +757,7 @@ impl Day0App {
                                                 .child(
                                                     div()
                                                         .mt(px(2.0))
-                                                        .text_size(px(24.0))
-                                                        .font_bold()
-                                                        .text_color(
-                                                            if ruler_active || end_active {
-                                                                pal.today_badge_bg
-                                                            } else {
-                                                                pal.text_primary
-                                                            },
-                                                        )
-                                                        .child(format_time_padded(draft.end_min)),
+                                                        .child(end_hero_el),
                                                 ),
                                         ),
                                 )
@@ -1319,13 +1363,7 @@ impl Day0App {
                                                             .child(txt.duration_label),
                                                     ),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(pal.text_primary)
-                                                    .child(format_duration_short(duration)),
-                                            ),
+                                            .child(ed_dur_row_el),
                                     )
                                 }),
                         )

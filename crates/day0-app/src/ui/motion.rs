@@ -1,11 +1,17 @@
-use std::time::Duration;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
+use gpui::{
+    AnyElement, FontWeight, Hsla, IntoElement, ParentElement, Styled, Window, div, px,
+};
 use gpui_base::Spring;
+use gpui_component::h_flex;
 
 /// Day0 统一物理弹簧与时序规范（复刻自 UI Library `CountryMenu` + Apple iOS 曲线）：
-/// - `SPRING_CONTROL` (320ms, damping 1.0)：对齐 `cubic-bezier(.32, .72, 0, 1)`，用于分段胶囊滑块、开关、小按钮变形
+/// - `SPRING_CONTROL` (320ms, damping 1.0)：对齐 `cubic-bezier(.32, .72, 0, 1)`，用于分段胶囊滑块、开关、小按钮变形、胶囊尺寸
 /// - `SPRING_REEL`    (380ms, damping 0.96)：对齐 `LangReel` 原地生长胶囊、浮层入场、刻度尺展开
-/// - `SPRING_OVER`    (220ms, damping 1.0)：对齐跟手悬停高亮底条 `over` 与刻度尺游标跟随
+/// - `SPRING_OVER`    (220ms, damping 1.0)：对齐跟手悬停高亮底条 `over`、胶囊显隐与刻度尺游标跟随
 /// - `SPRING_PANEL`   (360ms, damping 1.0)：对齐左右侧栏、待办抽屉、议程速览面板平滑展开收起
 pub const SPRING_CONTROL: Spring = Spring::new(Duration::from_millis(320)).with_damping(1.0);
 pub const SPRING_REEL: Spring = Spring::new(Duration::from_millis(380)).with_damping(0.96);
@@ -103,4 +109,281 @@ pub fn cascade_in(
     let p = glide(local * 1.45).clamp(0.0, 1.0);
     let op = smoothstep(0.0, 0.18, local);
     ((1.0 - p) * travel_px, op)
+}
+
+/// 估算极简数字胶囊内容宽度（供 `gpui_base::spring` 驱动平滑胶囊宽幅变形，如 `2h ↔ 2h 15m`）。
+pub fn estimate_pill_width(text: &str, font_size: f32, pad_x: f32) -> f32 {
+    let text_w: f32 = text
+        .chars()
+        .map(|ch| match ch {
+            '0'..='9' => font_size * 0.62,
+            ':' | '.' => font_size * 0.32,
+            ' ' => font_size * 0.30,
+            'm' | 'w' | 'M' | 'W' => font_size * 0.90,
+            'h' | 'd' => font_size * 0.64,
+            c if c.is_ascii() => font_size * 0.56,
+            _ => font_size * 1.04,
+        })
+        .sum();
+    (text_w + pad_x * 2.0 + 3.0).ceil()
+}
+
+#[derive(Clone, Debug)]
+struct NumericRollTrack {
+    prev_text: String,
+    curr_text: String,
+    curr_val: i32,
+    changed_at: Option<Instant>,
+    /// `+1.0` = 增大（旧字上滚退场，新字自下而上滚入）；`-1.0` = 减小（旧字下滚退场，新字自上而下滚入）
+    direction: f32,
+}
+
+const ROLL_SLOT_SECS: f32 = 0.21;
+const ROLL_STAGGER_SECS: f32 = 0.015;
+
+/// 复刻 Apple SwiftUI `.contentTransition(.numericText())` 的逐位数字滚动引擎：
+/// - 相同位保持纹丝不动，仅发生变化的数字沿增减方向（上/下）错峰顺滑滚动；
+/// - 长度变化（如 `2h ↔ 2h 15m`）保留公共前缀不动，仅滚入/滚出差异尾段，配合外层弹簧宽幅丝滑伸缩；
+/// - 仅在 220ms 滚动期内请求动画帧，静止后自动收敛为单节点零 CPU 开销，严格遵守 `reduce_motion`。
+#[derive(Default)]
+pub struct NumericRollBank {
+    tracks: RefCell<HashMap<&'static str, NumericRollTrack>>,
+}
+
+impl NumericRollBank {
+    /// 切换不同对象（如重新打开编辑浮层）时重置指定轨道，避免跨日程误滚。
+    pub fn reset(&self, key: &'static str) {
+        self.tracks.borrow_mut().remove(key);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &self,
+        key: &'static str,
+        text: &str,
+        numeric_val: i32,
+        font_size: f32,
+        line_height: f32,
+        weight: FontWeight,
+        color: Hsla,
+        reduce_motion: bool,
+        window: &mut Window,
+    ) -> AnyElement {
+        let now = Instant::now();
+        let (prev_text, curr_text, elapsed_opt, dir) = {
+            let mut map = self.tracks.borrow_mut();
+            match map.get_mut(key) {
+                None => {
+                    map.insert(
+                        key,
+                        NumericRollTrack {
+                            prev_text: text.to_string(),
+                            curr_text: text.to_string(),
+                            curr_val: numeric_val,
+                            changed_at: None,
+                            direction: 1.0,
+                        },
+                    );
+                    (String::new(), text.to_string(), None, 1.0_f32)
+                }
+                Some(tr) => {
+                    if tr.curr_text != text {
+                        tr.prev_text = std::mem::replace(&mut tr.curr_text, text.to_string());
+                        tr.direction = if numeric_val >= tr.curr_val { 1.0 } else { -1.0 };
+                        tr.curr_val = numeric_val;
+                        tr.changed_at = if reduce_motion { None } else { Some(now) };
+                    }
+                    let elapsed = tr.changed_at.map(|t| now.duration_since(t).as_secs_f32());
+                    (tr.prev_text.clone(), tr.curr_text.clone(), elapsed, tr.direction)
+                }
+            }
+        };
+
+        let Some(elapsed) = elapsed_opt else {
+            return Self::plain_node(curr_text, font_size, line_height, weight, color);
+        };
+        if reduce_motion {
+            return Self::plain_node(curr_text, font_size, line_height, weight, color);
+        }
+
+        let prev_chars: Vec<char> = prev_text.chars().collect();
+        let curr_chars: Vec<char> = curr_text.chars().collect();
+        let max_dur = ROLL_SLOT_SECS + (curr_chars.len().min(6) as f32) * ROLL_STAGGER_SECS;
+
+        if elapsed >= max_dur {
+            if let Some(tr) = self.tracks.borrow_mut().get_mut(key) {
+                tr.changed_at = None;
+            }
+            return Self::plain_node(curr_text, font_size, line_height, weight, color);
+        }
+
+        window.request_animation_frame();
+        let travel = line_height * 0.72;
+
+        // 1. 等长逐字符差分（如 `14:30 → 14:45`、`2h 30m → 2h 45m`）：仅变更位独立滚动，其余位纹丝不动
+        if prev_chars.len() == curr_chars.len() {
+            let mut change_idx = 0usize;
+            let mut children: Vec<AnyElement> = Vec::with_capacity(curr_chars.len());
+            for (&old_c, &new_c) in prev_chars.iter().zip(curr_chars.iter()) {
+                if old_c == new_c {
+                    children.push(
+                        div()
+                            .h(px(line_height))
+                            .flex()
+                            .items_center()
+                            .text_size(px(font_size))
+                            .line_height(px(line_height))
+                            .font_weight(weight)
+                            .text_color(color)
+                            .child(new_c.to_string())
+                            .into_any_element(),
+                    );
+                } else {
+                    let delay = (change_idx as f32) * ROLL_STAGGER_SECS;
+                    change_idx += 1;
+                    let local = ((elapsed - delay) / ROLL_SLOT_SECS).clamp(0.0, 1.0);
+                    let p = 1.0 - (1.0 - local).powi(3);
+                    let out_y = -dir * p * travel;
+                    let out_a = (1.0 - p * 1.25).clamp(0.0, 1.0);
+                    let in_y = dir * (1.0 - p) * travel;
+                    let in_a = smoothstep(0.0, 0.72, p);
+
+                    children.push(
+                        div()
+                            .relative()
+                            .h(px(line_height))
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .relative()
+                                    .top(px(in_y))
+                                    .opacity(in_a)
+                                    .text_size(px(font_size))
+                                    .line_height(px(line_height))
+                                    .font_weight(weight)
+                                    .text_color(color)
+                                    .child(new_c.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(out_y))
+                                    .opacity(out_a)
+                                    .text_size(px(font_size))
+                                    .line_height(px(line_height))
+                                    .font_weight(weight)
+                                    .text_color(color)
+                                    .child(old_c.to_string()),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+            return h_flex()
+                .h(px(line_height))
+                .items_center()
+                .justify_center()
+                .children(children)
+                .into_any_element();
+        }
+
+        // 2. 不等长切换（如 `2h → 2h 15m`、`45m → 1h`、`9:45 → 10:00`）：公共前缀锁定不动，差异尾段垂直滚入/滚出
+        let prefix_len = prev_chars
+            .iter()
+            .zip(curr_chars.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let prefix: String = curr_chars[..prefix_len].iter().collect();
+        let old_tail: String = prev_chars[prefix_len..].iter().collect();
+        let new_tail: String = curr_chars[prefix_len..].iter().collect();
+
+        let local = (elapsed / ROLL_SLOT_SECS).clamp(0.0, 1.0);
+        let p = 1.0 - (1.0 - local).powi(3);
+        let out_y = -dir * p * travel;
+        let out_a = (1.0 - p * 1.25).clamp(0.0, 1.0);
+        let in_y = dir * (1.0 - p) * travel;
+        let in_a = smoothstep(0.0, 0.72, p);
+
+        let mut row = h_flex()
+            .h(px(line_height))
+            .items_center()
+            .justify_center();
+
+        if !prefix.is_empty() {
+            row = row.child(
+                div()
+                    .h(px(line_height))
+                    .flex()
+                    .items_center()
+                    .text_size(px(font_size))
+                    .line_height(px(line_height))
+                    .font_weight(weight)
+                    .text_color(color)
+                    .child(prefix),
+            );
+        }
+
+        let mut tail_slot = div()
+            .relative()
+            .h(px(line_height))
+            .overflow_hidden()
+            .flex()
+            .items_center();
+
+        if !new_tail.is_empty() {
+            tail_slot = tail_slot.child(
+                div()
+                    .relative()
+                    .top(px(in_y))
+                    .opacity(in_a)
+                    .whitespace_nowrap()
+                    .text_size(px(font_size))
+                    .line_height(px(line_height))
+                    .font_weight(weight)
+                    .text_color(color)
+                    .child(new_tail),
+            );
+        }
+        if !old_tail.is_empty() && out_a > 0.01 {
+            tail_slot = tail_slot.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(out_y))
+                    .opacity(out_a)
+                    .whitespace_nowrap()
+                    .text_size(px(font_size))
+                    .line_height(px(line_height))
+                    .font_weight(weight)
+                    .text_color(color)
+                    .child(old_tail),
+            );
+        }
+
+        row.child(tail_slot).into_any_element()
+    }
+
+    fn plain_node(
+        text: String,
+        font_size: f32,
+        line_height: f32,
+        weight: FontWeight,
+        color: Hsla,
+    ) -> AnyElement {
+        div()
+            .h(px(line_height))
+            .flex()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap()
+            .text_size(px(font_size))
+            .line_height(px(line_height))
+            .font_weight(weight)
+            .text_color(color)
+            .child(text)
+            .into_any_element()
+    }
 }

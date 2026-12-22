@@ -38,7 +38,7 @@ use crate::ui::drag::{AUTO_SCROLL_EDGE_PX, BoundsTracker, DragKind, DragSession}
 use crate::ui::editor::EventDraft;
 use crate::ui::i18n::UiText;
 use crate::ui::liquid_pill::{CardFlowAnimator, LiquidPillState};
-use crate::ui::motion::{SPRING_CONTROL, SPRING_OVER, SPRING_PANEL, SPRING_REEL};
+use crate::ui::motion::{NumericRollBank, SPRING_CONTROL, SPRING_OVER, SPRING_PANEL, SPRING_REEL};
 use crate::ui::nl_composer::{
     NlMode, rewrite_buffer_phrase, rewrite_duration_phrase, rewrite_soft_cue,
 };
@@ -94,6 +94,12 @@ pub struct Day0App {
     pub(crate) last_dragged_event_id: Option<String>,
     pub(crate) card_flow: CardFlowAnimator,
     pub(crate) liquid_pill: LiquidPillState,
+    /// Apple `.numericText()` 风格逐位数字滚动状态银行（零静止开销）
+    pub(crate) numeric_rolls: NumericRollBank,
+    /// 当前帧平滑弹簧渲染中的每小时高度（驱动网格线、红线、红胶囊与卡片 1:1 同步缩放）
+    pub(crate) rendered_hour_h: f32,
+    /// 最近一次拉伸时长卡片缓存（用于松手/缩成矮卡时右下角时长胶囊丝滑淡出退场）
+    pub(crate) last_resize_pill: Option<(String, NaiveDate, u16)>,
     pub(crate) autoscroll_running: bool,
     pub(crate) status_hint: Option<SharedString>,
     pub(crate) now_mins: u16,
@@ -264,6 +270,7 @@ impl Day0App {
         window.focus(&focus_handle, cx);
         let init_nl_spec = parse_nl_schedule("", today, prefs.lang);
 
+        let init_hour_h = prefs.hour_height;
         Self {
             store,
             events,
@@ -300,6 +307,9 @@ impl Day0App {
             last_dragged_event_id: None,
             card_flow: CardFlowAnimator::default(),
             liquid_pill: LiquidPillState::default(),
+            numeric_rolls: NumericRollBank::default(),
+            rendered_hour_h: init_hour_h,
+            last_resize_pill: None,
             autoscroll_running: false,
             status_hint: None,
             now_mins,
@@ -1039,6 +1049,10 @@ impl Day0App {
         self.popover_time_picker = 0;
         self.popover_opened_at = Some(Instant::now());
         self.popover_nudge_at = None;
+        self.numeric_rolls.reset("ed-start");
+        self.numeric_rolls.reset("ed-end");
+        self.numeric_rolls.reset("ed-dur-pill");
+        self.numeric_rolls.reset("ed-dur-row");
         self.draft = Some(EventDraft::new_range(date, start_min, end_min, anchor));
         self.draft_title_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -1065,6 +1079,10 @@ impl Day0App {
         self.popover_time_picker = 0;
         self.popover_opened_at = Some(Instant::now());
         self.popover_nudge_at = None;
+        self.numeric_rolls.reset("ed-start");
+        self.numeric_rolls.reset("ed-end");
+        self.numeric_rolls.reset("ed-dur-pill");
+        self.numeric_rolls.reset("ed-dur-row");
         self.draft = Some(EventDraft::from_event(&ev, anchor));
         self.draft_title_input
             .update(cx, |s, cx| s.set_value(ev.title.clone(), window, cx));
@@ -2068,13 +2086,17 @@ impl Day0App {
                                             }),
                                     )
                                     .when(pending_todos > 0, |el| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .text_color(pal.text_secondary)
-                                                .child(format!("{pending_todos}")),
-                                        )
+                                        el.child(self.numeric_rolls.render(
+                                            "tb-todo-cnt",
+                                            &format!("{pending_todos}"),
+                                            pending_todos as i32,
+                                            12.0,
+                                            16.0,
+                                            gpui::FontWeight::MEDIUM,
+                                            pal.text_secondary,
+                                            cx.reduce_motion(),
+                                            window,
+                                        ))
                                     }),
                             )
                             .child(self.render_settings_trigger(

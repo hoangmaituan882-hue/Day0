@@ -1,9 +1,10 @@
 use chrono::{Datelike, Duration, NaiveDate};
 use gpui::{
-    AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
-    relative,
+    AnyElement, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, div, point,
+    prelude::FluentBuilder, px, relative,
 };
+use gpui_base::spring;
 use gpui_component::{Icon, StyledExt, h_flex, scroll::ScrollableElement, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -26,6 +27,7 @@ use crate::ui::i18n::UiText;
 use crate::ui::liquid_pill::{
     ActivePillTarget, CardEdgeGeom, rebalance_preferred_right, render_liquid_pill_overlay,
 };
+use crate::ui::motion::{SPRING_CONTROL, SPRING_OVER, estimate_pill_width};
 use crate::ui::nl_composer::{NlMode, candidate_tier_colors};
 
 const VIRTUAL_DRAG_ID: &str = "__drag_virtual__";
@@ -38,6 +40,12 @@ struct AnimatedPlacedBlock {
     height: f32,
     is_active_drag: bool,
     show_resize_dur: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ResizeDurPillAnim {
+    vis: f32,
+    width: f32,
 }
 
 impl Day0App {
@@ -231,7 +239,39 @@ impl Day0App {
         let days = self.visible_days();
         let day_count = days.len().max(1);
         let visible_events = self.visible_events();
-        let hour_h = self.prefs.hour_height;
+        let reduce = cx.reduce_motion();
+        // 平滑弹簧驱动时间轴密度（每小时高度）：网格线、当前时刻红线/红胶囊、时间刻度和所有卡片 1:1 锁帧呼吸缩放
+        let hour_h = if reduce {
+            self.prefs.hour_height
+        } else {
+            spring(
+                "day0-grid-hour-h",
+                self.prefs.hour_height,
+                SPRING_CONTROL,
+                window,
+                cx,
+            )
+            .clamp(38.0, 96.0)
+        };
+        let density_animating = !reduce && (hour_h - self.prefs.hour_height).abs() > 0.08;
+        // 密度平滑缩放期间自动围绕视窗视觉焦点稳住滚动位置（顶在 0:00 附近时贴顶自然展开，中段按视口中心锚定）
+        let prev_h = self.rendered_hour_h;
+        if (hour_h - prev_h).abs() > 0.02 && prev_h > 10.0 {
+            let vp_h = f32::from(self.grid_viewport_bounds.get().size.height);
+            if vp_h > 40.0 {
+                let cur = self.grid_scroll.offset();
+                let scroll_top = (-f32::from(cur.y)).max(0.0);
+                let anchor_y = (scroll_top / 160.0).clamp(0.0, 1.0) * (vp_h * 0.42);
+                let anchor_hour = (scroll_top + anchor_y) / prev_h;
+                let max_scroll = (hour_h * 24.0 - vp_h).max(0.0);
+                let next_top = (anchor_hour * hour_h - anchor_y).clamp(0.0, max_scroll);
+                if (next_top - scroll_top).abs() > 0.1 {
+                    self.grid_scroll.set_offset(point(cur.x, px(-next_top)));
+                }
+            }
+        }
+        self.rendered_hour_h = hour_h;
+
         let total_grid_h = hour_h * 24.0;
         let now_top = (self.now_mins as f32 / 60.0) * hour_h;
 
@@ -276,6 +316,7 @@ impl Day0App {
             })
             .or(self.last_dragged_event_id.as_deref());
 
+        let mut active_resize_pill: Option<(String, NaiveDate, u16)> = None;
         for (col_idx, &day) in days.iter().enumerate() {
             let mut placed = layout_day_timed(&live_events, day, self.prefs.focus_mask);
             rebalance_preferred_right(&mut placed, prefer_right_id);
@@ -302,6 +343,7 @@ impl Day0App {
                             raw_h,
                             dt,
                             is_active,
+                            density_animating,
                         );
                         if moving {
                             any_animating = true;
@@ -310,6 +352,11 @@ impl Day0App {
                         let card_left_x =
                             TIME_GUTTER_W + col_idx as f32 * col_w + l * col_w + card_pad_x;
                         if is_active {
+                            let min_dur_h = if solid_style { 48.0 } else { 52.0 };
+                            if show_resize_dur && h >= min_dur_h {
+                                let dur = event.end_min.saturating_sub(event.start_min).max(15);
+                                active_resize_pill = Some((event.id.clone(), day, dur));
+                            }
                             let anchor_min = if is_resize_bottom {
                                 event.end_min
                             } else {
@@ -367,6 +414,59 @@ impl Day0App {
             per_day_blocks.push(animated_col);
         }
 
+        // 右下角拉伸时长胶囊：弹簧显隐（出现/退场柔和上浮）+ 弹簧自适应宽度（`1h ↔ 1h 15m` 丝滑伸缩）
+        if let Some(ref cur_rp) = active_resize_pill {
+            let switched_card = self
+                .last_resize_pill
+                .as_ref()
+                .is_none_or(|(pid, pday, _)| pid != &cur_rp.0 || pday != &cur_rp.1);
+            if switched_card {
+                self.numeric_rolls.reset("grid-resize-dur");
+            }
+            self.last_resize_pill = Some(cur_rp.clone());
+        }
+        let resize_vis_target = if active_resize_pill.is_some() {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let resize_pill_vis = if reduce {
+            resize_vis_target
+        } else {
+            spring(
+                "day0-resize-dur-vis",
+                resize_vis_target,
+                SPRING_OVER,
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0)
+        };
+        if active_resize_pill.is_none() && resize_pill_vis < 0.02 {
+            self.last_resize_pill = None;
+        }
+        let target_pill_dur_w = self
+            .last_resize_pill
+            .as_ref()
+            .map(|(_, _, dur)| estimate_pill_width(&format_duration_short(*dur), 10.0, 6.0))
+            .unwrap_or(28.0);
+        let resize_pill_w = if reduce {
+            target_pill_dur_w
+        } else {
+            spring(
+                "day0-resize-dur-w",
+                target_pill_dur_w,
+                SPRING_CONTROL,
+                window,
+                cx,
+            )
+            .max(22.0)
+        };
+        let resize_pill_anim = ResizeDurPillAnim {
+            vis: resize_pill_vis,
+            width: resize_pill_w,
+        };
+
         let pill_frame = self.liquid_pill.evaluate_frame(
             active_pill_target,
             retract_live_edge,
@@ -382,11 +482,23 @@ impl Day0App {
             self.card_flow.clear_idle_clock();
         }
 
+        if pill_frame.is_none() {
+            self.numeric_rolls.reset("liquid-pill-time");
+        }
         let pill_fade = pill_frame.map(|f| (f.cy, f.gutter_presence));
         let liquid_overlay = pill_frame.map(|frame| {
             let (bg, fg, spec) =
                 pal.liquid_pill_colors(frame.color, self.prefs.dark_mode, self.prefs.card_style);
-            render_liquid_pill_overlay(frame, bg, fg, spec, self.prefs.dark_mode)
+            render_liquid_pill_overlay(
+                frame,
+                bg,
+                fg,
+                spec,
+                self.prefs.dark_mode,
+                &self.numeric_rolls,
+                reduce,
+                window,
+            )
         });
 
         let lang = self.prefs.lang;
@@ -600,7 +712,9 @@ impl Day0App {
                                                         hour_h,
                                                         now_top,
                                                         placed,
+                                                        resize_pill_anim,
                                                         pal,
+                                                        window,
                                                         cx,
                                                     ));
                                                 }
@@ -638,13 +752,16 @@ impl Day0App {
             .flex_shrink_0()
             .children((0..24).map(|h| {
                 let y = h as f32 * hour_h;
-                let alpha = if let Some((py, presence)) = pill_fade {
+                // 靠近当前时刻红色胶囊（如 0:49 紧邻 1:00）自动柔和淡避，避免红胶囊压住整点数字
+                let now_prox = (((y - now_top).abs() - 8.0) / 11.0).clamp(0.0, 1.0);
+                let pill_alpha = if let Some((py, presence)) = pill_fade {
                     let dy = (y - py).abs();
                     let prox = ((dy - 8.0) / 22.0).clamp(0.0, 1.0);
                     1.0 - (1.0 - prox) * presence * 0.94
                 } else {
                     1.0
                 };
+                let alpha = pill_alpha * now_prox;
                 div()
                     .absolute()
                     .top(px(y - 7.0))
@@ -918,7 +1035,9 @@ impl Day0App {
         hour_h: f32,
         now_top: f32,
         placed: Vec<(PlacedGridBlock, AnimatedPlacedBlock)>,
+        resize_pill_anim: ResizeDurPillAnim,
         pal: Day0Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let picking = self.nl_mode == NlMode::Picking;
@@ -959,7 +1078,7 @@ impl Day0App {
                     let local_y = f32::from(ev.position.y - content_bounds.origin.y);
                     let fine = ev.modifiers.alt;
                     let step = if fine { 5 } else { 15 };
-                    let exact = y_to_exact_minutes(local_y, this.prefs.hour_height);
+                    let exact = y_to_exact_minutes(local_y, this.rendered_hour_h);
                     let snapped = snap_minutes(exact, step);
 
                     if ev.click_count >= 2 {
@@ -1028,7 +1147,9 @@ impl Day0App {
                         block,
                         anim,
                         col_idx * 100 + b_idx,
+                        resize_pill_anim,
                         pal,
+                        window,
                         cx,
                     );
                     if is_lifted {
@@ -1057,7 +1178,9 @@ impl Day0App {
         block: PlacedGridBlock,
         anim: AnimatedPlacedBlock,
         uid: usize,
+        resize_pill_anim: ResizeDurPillAnim,
         pal: Day0Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let top = anim.top;
@@ -1135,7 +1258,25 @@ impl Day0App {
                 let is_done = event.completed;
                 let recurring = event.recurrence.is_recurring();
                 let dur_mins = event.end_min.saturating_sub(event.start_min).max(15);
-                let dur_badge = format_duration_short(dur_mins);
+                let is_resize_pill_owner = self
+                    .last_resize_pill
+                    .as_ref()
+                    .is_some_and(|(pid, pday, _)| pid == &event.id && *pday == display_date);
+                let pill_dur_mins = if show_resize_dur {
+                    dur_mins
+                } else if is_resize_pill_owner {
+                    self.last_resize_pill
+                        .as_ref()
+                        .map(|(_, _, d)| *d)
+                        .unwrap_or(dur_mins)
+                } else {
+                    dur_mins
+                };
+                let pill_dur_text = format_duration_short(pill_dur_mins);
+                let show_animated_dur_pill = resize_pill_anim.vis > 0.02
+                    && (show_resize_dur || is_resize_pill_owner)
+                    && height >= if solid { 44.0 } else { 48.0 };
+                let dur_pill_float_y = (1.0 - resize_pill_anim.vis) * 4.0;
                 // 柔和卡片顶行始终保持纯粹起止时刻，不被时长后缀撑爆截断；时长统一浮现于右下角
                 let time_label = if compact {
                     format_minutes(event.start_min)
@@ -1297,21 +1438,34 @@ impl Day0App {
                                             )
                                         }),
                                 )
-                                // 方案 A：拉伸时长时仅在右下角浮现极简时长小胶囊（矮卡自动隐去，绝不挤压顶部标题）
-                                .when(show_resize_dur && height >= 48.0, |el| {
+                                // 方案 A：拉伸时长时右下角浮现极简时长小胶囊（Apple 逐位数字滚动 + 弹簧自适应胶囊宽 + 柔顺进退场）
+                                .when(show_animated_dur_pill, |el| {
+                                    let num_el = self.numeric_rolls.render(
+                                        "grid-resize-dur",
+                                        &pill_dur_text,
+                                        pill_dur_mins as i32,
+                                        10.0,
+                                        14.0,
+                                        FontWeight::SEMIBOLD,
+                                        cc.title,
+                                        cx.reduce_motion(),
+                                        window,
+                                    );
                                     el.child(
                                         div()
                                             .absolute()
                                             .right(px(5.5))
-                                            .bottom(px(4.5))
-                                            .px(px(5.5))
-                                            .py(px(1.0))
+                                            .bottom(px(4.5 - dur_pill_float_y))
+                                            .w(px(resize_pill_anim.width))
+                                            .h(px(17.0))
                                             .rounded(px(999.0))
                                             .bg(cc.title.alpha(0.14))
-                                            .text_size(px(10.0))
-                                            .font_semibold()
-                                            .text_color(cc.title)
-                                            .child(dur_badge.clone()),
+                                            .opacity(resize_pill_anim.vis)
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(num_el),
                                     )
                                 })
                                 // 静置隐藏的顶/底拉伸热区（去整条暗色横带，悬停仅居中柔和浮现极细圆角小抓手）
@@ -1598,21 +1752,34 @@ impl Day0App {
                                         )
                                     }),
                             )
-                            // 方案 A：柔和卡片拉伸时长时同样在右下角浮现极简时长小胶囊（矮卡隐去，绝不截断顶行时间）
-                            .when(show_resize_dur && height >= 52.0, |el| {
+                            // 方案 A：柔和卡片拉伸时长时同样在右下角浮现极简时长小胶囊（Apple 逐位数字滚动 + 弹簧宽幅 + 矮卡隐去）
+                            .when(show_animated_dur_pill, |el| {
+                                let num_el = self.numeric_rolls.render(
+                                    "grid-resize-dur",
+                                    &pill_dur_text,
+                                    pill_dur_mins as i32,
+                                    10.0,
+                                    14.0,
+                                    FontWeight::SEMIBOLD,
+                                    cc.title,
+                                    cx.reduce_motion(),
+                                    window,
+                                );
                                 el.child(
                                     div()
                                         .absolute()
                                         .right(px(5.5))
-                                        .bottom(px(4.5))
-                                        .px(px(5.5))
-                                        .py(px(1.0))
+                                        .bottom(px(4.5 - dur_pill_float_y))
+                                        .w(px(resize_pill_anim.width))
+                                        .h(px(17.0))
                                         .rounded(px(999.0))
                                         .bg(cc.bar.alpha(0.16))
-                                        .text_size(px(10.0))
-                                        .font_semibold()
-                                        .text_color(cc.title)
-                                        .child(dur_badge.clone()),
+                                        .opacity(resize_pill_anim.vis)
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(num_el),
                                 )
                             })
                             // 顶/底隐形拉伸热区（平时彻底隐藏绝不压字，悬停底边时居中柔和浮现极细小抓手）
