@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +8,7 @@ import '../models/day0_models.dart';
 import '../state/day0_controller.dart';
 import '../theme/day0_i18n.dart';
 import '../theme/day0_palette.dart';
+import 'liquid_time_pill.dart';
 
 /// 复刻 Calico 手机端时间轴核心交互：
 /// 1. 纵向双指捏合缩放小时高度（24–108 px/h）+ 实时语义 LOD 灰卡合并/拆开
@@ -31,10 +33,37 @@ class Day0TimelineView extends StatefulWidget {
   State<Day0TimelineView> createState() => _Day0TimelineViewState();
 }
 
-class _Day0TimelineViewState extends State<Day0TimelineView> {
-  static const double _gutterW = 46.0;
+class _ActiveCardDrag {
+  final CalendarEvent original;
+  final DateTime originDay;
+  final bool isResizeBottom;
+  DateTime targetDay;
+  int targetStartMin;
+  int targetEndMin;
+
+  _ActiveCardDrag({
+    required this.original,
+    required this.originDay,
+    required this.isResizeBottom,
+    required this.targetDay,
+    required this.targetStartMin,
+    required this.targetEndMin,
+  });
+
+  int get anchorMin => isResizeBottom ? targetEndMin : targetStartMin;
+  int get durationMins => (targetEndMin - targetStartMin).clamp(15, 24 * 60);
+}
+
+class _Day0TimelineViewState extends State<Day0TimelineView>
+    with TickerProviderStateMixin {
+  static const double _gutterW = 48.0;
+  static const double _pillFullW = 44.0;
+  static const double _pillFullH = 21.0;
 
   late final ScrollController _scrollCtrl;
+  late final AnimationController _pillLaunchCtrl;
+  late final AnimationController _pillRetractCtrl;
+
   double _pinchStartHourH = 62.0;
   double _pinchFocalHour = 9.0;
   int _pinchStartDays = 1;
@@ -45,6 +74,24 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
   double _horizDragAccum = 0.0;
   double _vertDragAccum = 0.0;
 
+  // 直接拖拽 / 底边拉长时长 + 液态时间胶囊状态（1:1 复刻桌面端与参考视频）
+  _ActiveCardDrag? _cardDrag;
+  double _dragOriginStartY = 0.0;
+  double _dragOriginEndY = 0.0;
+  double _resizeAccumDy = 0.0;
+  int _dragOriginColIdx = 0;
+  double _lastColW = 300.0;
+
+  // 液态胶囊飞行参数（起飞 / 跟踪 / 回吸）
+  Offset _launchFrom = Offset.zero;
+  Offset _livePillPos = Offset.zero;
+  Offset _lastCardAnchor = Offset.zero;
+  Offset _lastCardTopLeft = Offset.zero;
+  Offset _retractFrom = Offset.zero;
+  Offset _retractTo = Offset.zero;
+  int _retractMinutes = 0;
+  CalendarColor _retractColor = CalendarColor.mint;
+
   @override
   void initState() {
     super.initState();
@@ -53,13 +100,337 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
       1400.0,
     );
     _scrollCtrl = ScrollController(initialScrollOffset: initOffset);
+    _pillLaunchCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 250),
+    )..addListener(() {
+      if (mounted) setState(() {});
+    });
+    _pillRetractCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 270),
+    )..addListener(() {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
   void dispose() {
     _hudTimer?.cancel();
+    _pillLaunchCtrl.dispose();
+    _pillRetractCtrl.dispose();
     _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  static Offset _quadBezier(Offset p0, Offset p1, Offset p2, double t) {
+    final u = 1.0 - t;
+    return Offset(
+      u * u * p0.dx + 2 * u * t * p1.dx + t * t * p2.dx,
+      u * u * p0.dy + 2 * u * t * p1.dy + t * t * p2.dy,
+    );
+  }
+
+  void _startCardDrag(
+    CalendarEvent ev,
+    DateTime day, {
+    required bool isResizeBottom,
+    required int colIdx,
+    required double colW,
+    required double hourH,
+    required Offset cardAnchorInGrid,
+    required Offset cardTopLeftInGrid,
+  }) {
+    HapticFeedback.mediumImpact();
+    _lastColW = colW;
+    _dragOriginColIdx = colIdx;
+    _dragOriginStartY = (ev.startMin / 60.0) * hourH;
+    _dragOriginEndY = (ev.endMin / 60.0) * hourH;
+    _resizeAccumDy = 0.0;
+
+    // 若水滴正在回吸半途再次抓起，直接从当前飞行点无缝反弹出（Apple 可中断物理）
+    final startFrom = _pillRetractCtrl.isAnimating
+        ? _livePillPos
+        : cardAnchorInGrid;
+    _pillRetractCtrl.stop();
+    _launchFrom = startFrom;
+    _lastCardAnchor = cardAnchorInGrid;
+    _lastCardTopLeft = cardTopLeftInGrid;
+
+    setState(() {
+      _cardDrag = _ActiveCardDrag(
+        original: ev,
+        originDay: day,
+        isResizeBottom: isResizeBottom,
+        targetDay: day,
+        targetStartMin: ev.startMin,
+        targetEndMin: ev.endMin,
+      );
+    });
+    _pillLaunchCtrl.forward(from: 0.0);
+  }
+
+  void _updateCardDrag(Offset totalDelta, List<DateTime> days, double hourH) {
+    final drag = _cardDrag;
+    if (drag == null) return;
+
+    var changed = false;
+    if (drag.isResizeBottom) {
+      final rawEndY = _dragOriginEndY + totalDelta.dy;
+      final rawMin = (rawEndY / hourH) * 60.0;
+      final snapped = ((rawMin / 15.0).round() * 15).clamp(
+        drag.targetStartMin + 15,
+        24 * 60,
+      );
+      if (snapped != drag.targetEndMin) {
+        drag.targetEndMin = snapped;
+        changed = true;
+      }
+    } else {
+      final dur = drag.original.durationMins;
+      final rawStartY = _dragOriginStartY + totalDelta.dy;
+      final rawMin = (rawStartY / hourH) * 60.0;
+      final snapped = ((rawMin / 15.0).round() * 15).clamp(0, 24 * 60 - dur);
+      if (snapped != drag.targetStartMin) {
+        drag.targetStartMin = snapped;
+        drag.targetEndMin = (snapped + dur).clamp(15, 24 * 60);
+        changed = true;
+      }
+      if (days.length > 1 && _lastColW > 20) {
+        final colShift = (totalDelta.dx / _lastColW).round();
+        final nextCol = (_dragOriginColIdx + colShift).clamp(
+          0,
+          days.length - 1,
+        );
+        final nextDay = days[nextCol];
+        if (nextDay != drag.targetDay) {
+          drag.targetDay = nextDay;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      HapticFeedback.selectionClick();
+      setState(() {});
+    }
+  }
+
+  void _finishCardDrag({required bool commit}) {
+    final drag = _cardDrag;
+    if (drag == null) return;
+    _cardDrag = null;
+
+    // 无论移动或底边拉长，松手水滴一律飞回卡片左上角（复刻视频 `m4_fly_back` / `m5_v2_retract`）
+    _retractFrom = _livePillPos;
+    _retractTo = _lastCardTopLeft;
+    _retractMinutes = drag.anchorMin;
+    _retractColor = drag.original.color;
+    _pillLaunchCtrl.stop();
+    _pillRetractCtrl.forward(from: 0.0);
+
+    if (commit) {
+      final orig = drag.original;
+      final deltaDays = drag.targetDay.difference(drag.originDay).inDays;
+      if (deltaDays != 0 ||
+          orig.startMin != drag.targetStartMin ||
+          orig.endMin != drag.targetEndMin) {
+        HapticFeedback.lightImpact();
+        final nextStartDate = orig.recurrence.isRecurring
+            ? orig.startDate.add(Duration(days: deltaDays))
+            : drag.targetDay;
+        final nextEndDate = orig.recurrence.isRecurring
+            ? orig.endDate.add(Duration(days: deltaDays))
+            : drag.targetDay;
+        widget.controller.upsertEvent(
+          orig.copyWith(
+            startDate: nextStartDate,
+            endDate: nextEndDate,
+            startMin: drag.targetStartMin,
+            endMin: drag.targetEndMin,
+          ),
+        );
+      }
+    }
+    setState(() {});
+  }
+
+  /// 拖拽期单日实时冲突分列排版（与 Rust `layout_day_timed` 算法一致，用于拖动中无缝弹簧避让）。
+  List<AdaptiveGridBlock> _layoutLiveDayBlocks(
+    DateTime day,
+    _ActiveCardDrag drag,
+  ) {
+    final c = widget.controller;
+    final raw = <CalendarEvent>[];
+    for (final ev in c.visibleEvents) {
+      if (ev.allDay) continue;
+      if (ev.id == drag.original.id) {
+        final deltaDays = drag.targetDay.difference(drag.originDay).inDays;
+        final shiftedStart = ev.recurrence.isRecurring
+            ? ev.startDate.add(Duration(days: deltaDays))
+            : drag.targetDay;
+        final matches = ev.recurrence.isRecurring
+            ? ev.recurrence.matchesDay(shiftedStart, day)
+            : dateOnly(drag.targetDay) == dateOnly(day);
+        if (matches) {
+          raw.add(
+            ev.copyWith(
+              startDate: shiftedStart,
+              endDate: shiftedStart,
+              startMin: drag.targetStartMin,
+              endMin: drag.targetEndMin,
+            ),
+          );
+        }
+      } else if (ev.recurrence.matchesDay(ev.startDate, day)) {
+        raw.add(ev);
+      }
+    }
+    raw.sort((a, b) {
+      final cs = a.startMin.compareTo(b.startMin);
+      if (cs != 0) return cs;
+      final ce = b.endMin.compareTo(a.endMin);
+      return ce != 0 ? ce : a.title.compareTo(b.title);
+    });
+
+    final out = <AdaptiveGridBlock>[];
+    var i = 0;
+    while (i < raw.length) {
+      var clusterEnd = raw[i].endMin;
+      var j = i + 1;
+      while (j < raw.length && raw[j].startMin < clusterEnd) {
+        if (raw[j].endMin > clusterEnd) clusterEnd = raw[j].endMin;
+        j++;
+      }
+      final colEnds = <int>[];
+      final assigned = <(CalendarEvent, int)>[];
+      for (var k = i; k < j; k++) {
+        final ev = raw[k];
+        var chosen = -1;
+        for (var col = 0; col < colEnds.length; col++) {
+          if (colEnds[col] <= ev.startMin) {
+            colEnds[col] = ev.endMin;
+            chosen = col;
+            break;
+          }
+        }
+        if (chosen < 0) {
+          chosen = colEnds.length;
+          colEnds.add(ev.endMin);
+        }
+        assigned.add((ev, chosen));
+      }
+      final totalCols = colEnds.length.clamp(1, 8);
+      for (final (ev, subCol) in assigned) {
+        out.add(
+          AdaptiveGridBlock(
+            isCluster: false,
+            event: ev,
+            startMin: ev.startMin,
+            endMin: ev.endMin,
+            subCol: subCol,
+            subCols: totalCols,
+          ),
+        );
+      }
+      i = j;
+    }
+    return out;
+  }
+
+  LiquidPillFrame? _computeLiquidPillFrame(double hourH) {
+    const gutterCx = _gutterW * 0.5;
+    final totalH = hourH * 24.0;
+    final drag = _cardDrag;
+
+    if (drag != null) {
+      final u = Curves.easeOutCubic.transform(_pillLaunchCtrl.value);
+      final targetY = ((drag.anchorMin / 60.0) * hourH).clamp(
+        11.0,
+        totalH - 11.0,
+      );
+      final dest = Offset(gutterCx, targetY);
+      final dist = (_launchFrom - dest).distance;
+      final arcLift = dist > 56.0 ? -math.min(24.0, dist * 0.075) : 0.0;
+      final ctrl = Offset(
+        (_launchFrom.dx + dest.dx) * 0.5,
+        (_launchFrom.dy + dest.dy) * 0.5 + arcLift,
+      );
+      final pos = _quadBezier(_launchFrom, ctrl, dest, u);
+      _livePillPos = pos;
+
+      final inflate = ((u - 0.35) / 0.65).clamp(0.0, 1.0);
+      final w = 18.0 + (_pillFullW - 18.0) * Curves.easeOutCubic.transform(inflate);
+      final h = 12.0 + (_pillFullH - 12.0) * Curves.easeOutCubic.transform(inflate);
+      final labelAlpha = ((u - 0.55) / 0.45).clamp(0.0, 1.0);
+      final gutterPresence = ((u - 0.40) / 0.60).clamp(0.0, 1.0);
+
+      final gap = _lastCardAnchor.dx - (pos.dx + w * 0.5);
+      final dy = (_lastCardAnchor.dy - pos.dy).abs();
+      final bridgeAnchor =
+          (gap < LiquidTimePillPainter.bridgeBreakGap && dy < 30.0)
+          ? _lastCardAnchor
+          : null;
+
+      return LiquidPillFrame(
+        cx: pos.dx,
+        cy: pos.dy,
+        width: w,
+        height: h,
+        labelAlpha: labelAlpha,
+        bodyAlpha: 1.0,
+        gutterPresence: gutterPresence,
+        bridgeAnchor: bridgeAnchor,
+        minutes: drag.anchorMin,
+        color: drag.original.color,
+      );
+    }
+
+    if (_pillRetractCtrl.isAnimating) {
+      final rawT = _pillRetractCtrl.value;
+      final u = Curves.easeInOutCubic.transform(rawT);
+      final dist = (_retractTo - _retractFrom).distance;
+      final arcLift = dist > 56.0 ? -math.min(28.0, dist * 0.09) : 0.0;
+      final ctrl = Offset(
+        (_retractFrom.dx + _retractTo.dx) * 0.5,
+        (_retractFrom.dy + _retractTo.dy) * 0.5 + arcLift,
+      );
+      final pos = _quadBezier(_retractFrom, ctrl, _retractTo, u);
+      _livePillPos = pos;
+
+      final labelAlpha = (1.0 - rawT / 0.24).clamp(0.0, 1.0);
+      final shrink = (rawT / 0.85).clamp(0.0, 1.0);
+      final w = _pillFullW + (12.0 - _pillFullW) * Curves.easeOutCubic.transform(shrink);
+      final h = _pillFullH + (10.0 - _pillFullH) * Curves.easeOutCubic.transform(shrink);
+      final bodyAlpha = rawT > 0.84
+          ? (1.0 - (rawT - 0.84) / 0.16).clamp(0.0, 1.0)
+          : 1.0;
+      final gutterPresence = (1.0 - rawT / 0.45).clamp(0.0, 1.0);
+
+      final gap = _retractTo.dx - (pos.dx + w * 0.5);
+      final dy = (_retractTo.dy - pos.dy).abs();
+      final bridgeAnchor =
+          (gap < LiquidTimePillPainter.bridgeBreakGap &&
+              dy < 28.0 &&
+              rawT < 0.78)
+          ? _retractTo
+          : null;
+
+      return LiquidPillFrame(
+        cx: pos.dx,
+        cy: pos.dy,
+        width: w,
+        height: h,
+        labelAlpha: labelAlpha,
+        bodyAlpha: bodyAlpha,
+        gutterPresence: gutterPresence,
+        bridgeAnchor: bridgeAnchor,
+        minutes: _retractMinutes,
+        color: _retractColor,
+      );
+    }
+
+    return null;
   }
 
   void _flashZoomHud(String text) {
@@ -192,6 +563,46 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
             ? layout.allDayLanes * 24.0 + 10.0
             : 0.0;
 
+        // 若正在拖拽/拉伸某日程卡，按实时冲突排布并同步该卡锚点坐标给液态时间胶囊
+        final drag = _cardDrag;
+        final perDayBlocks = <List<AdaptiveGridBlock>>[];
+        for (var i = 0; i < days.length; i++) {
+          final colBlocks = drag != null
+              ? _layoutLiveDayBlocks(days[i], drag)
+              : (i < layout.columns.length ? layout.columns[i] : const <AdaptiveGridBlock>[]);
+          if (drag != null && dateOnly(days[i]) == dateOnly(drag.targetDay)) {
+            for (final b in colBlocks) {
+              if (!b.isCluster && b.event?.id == drag.original.id) {
+                final subW = colW / b.subCols.clamp(1, 8);
+                final cardLeft = _gutterW + i * colW + b.subCol * subW + 2.0;
+                final cardTop = (b.startMin / 60.0) * hourH + 1.0;
+                final cardH =
+                    (((b.endMin - b.startMin).clamp(15, 24 * 60) / 60.0) *
+                                hourH -
+                            2.0)
+                        .clamp(20.0, 2400.0);
+                final topY = cardTop + 10.5;
+                final botY = math.max(topY, cardTop + cardH - 10.5);
+                _lastCardTopLeft = Offset(cardLeft, topY);
+                _lastCardAnchor = Offset(
+                  cardLeft,
+                  drag.isResizeBottom ? botY : topY,
+                );
+                break;
+              }
+            }
+          }
+          perDayBlocks.add(colBlocks);
+        }
+
+        final pillFrame = _computeLiquidPillFrame(hourH);
+        final pillColors = pillFrame != null
+            ? pal.liquidPillColors(pillFrame.color, c.prefs.cardStyle)
+            : null;
+        final pillFade = pillFrame != null
+            ? (pillFrame.cy, pillFrame.gutterPresence)
+            : null;
+
         return Stack(
           children: [
             Column(
@@ -202,62 +613,87 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
                 if (allDayH > 0)
                   _buildAllDayStrip(days, layout, allDayH, colW, pal, txt),
                 Divider(height: 1, thickness: 0.7, color: pal.gridLine),
-                // 3. 24 小时可缩放时间网格（双向双指捏合 + 滚动自动收起底栏）
+                // 3. 24 小时可缩放时间网格（双向双指捏合 + 滚动自动收起底栏 + 液态时间胶囊跨列顶层）
                 Expanded(
                   child: GestureDetector(
                     behavior: HitTestBehavior.translucent,
-                    onScaleStart: _onScaleStart,
-                    onScaleUpdate: _onScaleUpdate,
-                    onScaleEnd: _onScaleEnd,
+                    onScaleStart: _cardDrag == null ? _onScaleStart : null,
+                    onScaleUpdate: _cardDrag == null ? _onScaleUpdate : null,
+                    onScaleEnd: _cardDrag == null ? _onScaleEnd : null,
                     child: NotificationListener<ScrollNotification>(
                       onNotification: _onScrollNotification,
                       child: SingleChildScrollView(
                         controller: _scrollCtrl,
-                        physics: const BouncingScrollPhysics(
-                          parent: AlwaysScrollableScrollPhysics(),
-                        ),
+                        physics: _cardDrag != null
+                            ? const NeverScrollableScrollPhysics()
+                            : const BouncingScrollPhysics(
+                                parent: AlwaysScrollableScrollPhysics(),
+                              ),
                         padding: const EdgeInsets.only(bottom: 120),
                         child: SizedBox(
                           height: hourH * 24.0,
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                          child: Stack(
+                            clipBehavior: Clip.none,
                             children: [
-                              _buildTimeGutter(hourH, pal),
-                              Expanded(
-                                child: Stack(
-                                  clipBehavior: Clip.none,
-                                  children: [
-                                    Row(
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  _buildTimeGutter(
+                                    hourH,
+                                    pal,
+                                    pillFade: pillFade,
+                                  ),
+                                  Expanded(
+                                    child: Stack(
+                                      clipBehavior: Clip.none,
                                       children: [
-                                        for (var i = 0; i < days.length; i++)
-                                          Expanded(
-                                            child: _buildDayColumn(
-                                              day: days[i],
-                                              colIdx: i,
-                                              colW: colW,
-                                              hourH: hourH,
-                                              blocks: i < layout.columns.length
-                                                  ? layout.columns[i]
-                                                  : const [],
-                                              picking: picking,
-                                              pal: pal,
-                                              txt: txt,
-                                            ),
+                                        Row(
+                                          children: [
+                                            for (var i = 0; i < days.length; i++)
+                                              Expanded(
+                                                child: _buildDayColumn(
+                                                  day: days[i],
+                                                  days: days,
+                                                  colIdx: i,
+                                                  colW: colW,
+                                                  hourH: hourH,
+                                                  blocks: perDayBlocks[i],
+                                                  picking: picking,
+                                                  pal: pal,
+                                                  txt: txt,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                        // 自然语言选位态：选中候选块身旁的 ✓ / ✕ 约束核对浮卡
+                                        if (picking)
+                                          _buildNlChecklistOverlay(
+                                            days,
+                                            colW,
+                                            hourH,
+                                            pal,
+                                            txt,
                                           ),
                                       ],
                                     ),
-                                    // 自然语言选位态：选中候选块身旁的 ✓ / ✕ 约束核对浮卡
-                                    if (picking)
-                                      _buildNlChecklistOverlay(
-                                        days,
-                                        colW,
-                                        hourH,
-                                        pal,
-                                        txt,
-                                      ),
-                                  ],
-                                ),
+                                  ),
+                                ],
                               ),
+                              // 顶层跨列液态时间胶囊（近距凹弧拉丝桥 ↔ 远距离体弧线飞回/弹射）
+                              if (pillFrame != null && pillColors != null)
+                                Positioned.fill(
+                                  child: IgnorePointer(
+                                    child: CustomPaint(
+                                      painter: LiquidTimePillPainter(
+                                        frame: pillFrame,
+                                        pillBg: pillColors.bg,
+                                        pillFg: pillColors.fg,
+                                        specular: pillColors.specular,
+                                        dark: pal.dark,
+                                      ),
+                                    ),
+                                  ),
+                                ),
                             ],
                           ),
                         ),
@@ -563,10 +999,21 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
     );
   }
 
-  Widget _buildTimeGutter(double hourH, Day0Palette pal) {
+  Widget _buildTimeGutter(
+    double hourH,
+    Day0Palette pal, {
+    (double, double)? pillFade,
+  }) {
     final c = widget.controller;
     final nowTop = (c.nowMins / 60.0) * hourH;
     final showEveryOther = hourH < 32.0;
+
+    double fadeForY(double y, {double maxFade = 0.94}) {
+      if (pillFade == null) return 1.0;
+      final dy = (y - pillFade.$1).abs();
+      final prox = ((dy - 8.0) / 22.0).clamp(0.0, 1.0);
+      return (1.0 - (1.0 - prox) * pillFade.$2 * maxFade).clamp(0.04, 1.0);
+    }
 
     return SizedBox(
       width: _gutterW,
@@ -579,34 +1026,40 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
               Positioned(
                 top: h * hourH - 6.5,
                 right: 6,
-                child: Text(
-                  '$h:00',
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: pal.textMuted,
-                    fontFeatures: const [FontFeature.tabularFigures()],
+                child: Opacity(
+                  opacity: fadeForY(h * hourH),
+                  child: Text(
+                    '$h:00',
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: pal.textMuted,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
                   ),
                 ),
               ),
-          // 鲜红当前时刻胶囊（复刻 `f_02` 的 `9:41` 胶囊）
+          // 鲜红当前时刻胶囊（复刻 `f_02` 的 `9:41` 胶囊，液态胶囊靠近时自动淡避）
           Positioned(
             top: (nowTop - 9.0).clamp(0.0, hourH * 24.0 - 18.0),
             left: 3,
             right: 3,
-            child: Container(
-              height: 18,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: pal.nowRed,
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                formatMinutes(c.nowMins),
-                style: const TextStyle(
-                  fontSize: 9.5,
-                  fontWeight: FontWeight.w700,
-                  color: Colors.white,
-                  fontFeatures: [FontFeature.tabularFigures()],
+            child: Opacity(
+              opacity: fadeForY(nowTop, maxFade: 0.78),
+              child: Container(
+                height: 18,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: pal.nowRed,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  formatMinutes(c.nowMins),
+                  style: const TextStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.white,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
                 ),
               ),
             ),
@@ -618,6 +1071,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
 
   Widget _buildDayColumn({
     required DateTime day,
+    required List<DateTime> days,
     required int colIdx,
     required double colW,
     required double hourH,
@@ -638,6 +1092,18 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
             orElse: () => null,
           )
         : null;
+
+    // 正在拖拽的卡片置顶绘制，确保其抬起阴影不被相邻分列卡片盖住
+    final normalBlocks = <AdaptiveGridBlock>[];
+    final liftedBlocks = <AdaptiveGridBlock>[];
+    for (final b in blocks) {
+      if (!b.isCluster && _cardDrag?.original.id == b.event?.id) {
+        liftedBlocks.add(b);
+      } else {
+        normalBlocks.add(b);
+      }
+    }
+    final orderedBlocks = [...normalBlocks, ...liftedBlocks];
 
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
@@ -676,10 +1142,12 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
                 child: Container(height: 0.65, color: pal.gridLine),
               ),
             // 真实日程块 / 双向缩放动态聚合灰卡
-            for (final blk in blocks)
+            for (final blk in orderedBlocks)
               _buildAdaptiveBlock(
                 blk: blk,
                 day: day,
+                days: days,
+                colIdx: colIdx,
                 colW: colW,
                 hourH: hourH,
                 picking: picking,
@@ -722,6 +1190,8 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
   Widget _buildAdaptiveBlock({
     required AdaptiveGridBlock blk,
     required DateTime day,
+    required List<DateTime> days,
+    required int colIdx,
     required double colW,
     required double hourH,
     required bool picking,
@@ -875,11 +1345,22 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
     final solid = c.prefs.cardStyle == CardStyle.solid;
     final cc = pal.cardStyled(ev.color, c.prefs.cardStyle);
     final isSelected = c.peekEvent?.id == ev.id;
+    final isDragging = _cardDrag?.original.id == ev.id;
+    final isResizing = isDragging && (_cardDrag?.isResizeBottom ?? false);
+    final cardLeftInGrid = _gutterW + colIdx * colW + left;
+    final cardTopY = top + 10.5;
+    final cardBotY = math.max(cardTopY, top + h - 10.5);
+    final canResize = !ultraNarrow && h >= 28.0;
+    final durLabel = formatDurationShort(ev.durationMins);
+    final specularTop = Colors.white.withValues(alpha: pal.dark ? 0.22 : 0.34);
 
-    // 样式二：纯色块（无左侧色条、高饱和纯色 + 深墨字 + 仅显标题 + 自动线框图标）
+    // 样式二：纯色块（无左侧色条、高饱和纯色 + 深墨字 + 仅显标题 + 自动线框图标 + 长按拖拽/底边拉长）
     if (solid) {
       final autoIcon = inferEventIcon(ev.title);
-      return Positioned(
+      return AnimatedPositioned(
+        key: ValueKey('ev-${ev.id}'),
+        duration: Duration(milliseconds: isDragging ? 80 : 240),
+        curve: Curves.easeOutCubic,
         top: top,
         left: left,
         width: width,
@@ -889,49 +1370,153 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
             HapticFeedback.selectionClick();
             c.openPeek(ev, day);
           },
+          onLongPressStart: (_) => _startCardDrag(
+            ev,
+            day,
+            isResizeBottom: false,
+            colIdx: colIdx,
+            colW: colW,
+            hourH: hourH,
+            cardAnchorInGrid: Offset(cardLeftInGrid, cardTopY),
+            cardTopLeftInGrid: Offset(cardLeftInGrid, cardTopY),
+          ),
+          onLongPressMoveUpdate: (d) =>
+              _updateCardDrag(d.offsetFromOrigin, days, hourH),
+          onLongPressEnd: (_) => _finishCardDrag(commit: true),
+          onLongPressCancel: () => _finishCardDrag(commit: false),
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 160),
-            padding: EdgeInsets.symmetric(
-              horizontal: ultraNarrow ? 4 : 7.5,
-              vertical: compact ? 2 : 5,
-            ),
             decoration: BoxDecoration(
-              color: cc.bg,
+              color: isDragging ? cc.bgHover : cc.bg,
               borderRadius: BorderRadius.circular(7),
-              border: isSelected
+              border: (isSelected || isDragging)
                   ? Border.all(
-                      color: cc.title.withValues(alpha: 0.78),
-                      width: 1.4,
+                      color: cc.title.withValues(
+                        alpha: isDragging ? 0.58 : 0.78,
+                      ),
+                      width: isDragging ? 1.2 : 1.4,
                     )
                   : null,
+              boxShadow: isDragging
+                  ? [
+                      BoxShadow(
+                        color: Colors.black.withValues(
+                          alpha: pal.dark ? 0.42 : 0.18,
+                        ),
+                        blurRadius: 14,
+                        offset: const Offset(0, 6),
+                      ),
+                    ]
+                  : null,
             ),
-            alignment: compact ? Alignment.centerLeft : Alignment.topLeft,
-            child: Row(
-              crossAxisAlignment: compact
-                  ? CrossAxisAlignment.center
-                  : CrossAxisAlignment.start,
+            child: Stack(
               children: [
-                if (autoIcon != null && !ultraNarrow)
-                  Padding(
-                    padding: EdgeInsets.only(right: 4.5, top: compact ? 0 : 1),
-                    child: Icon(autoIcon, size: 12.5, color: cc.title),
+                // 抬起态顶部 1px 微亮内高光
+                if (isDragging)
+                  Positioned(
+                    top: 0,
+                    left: 3,
+                    right: 3,
+                    height: 1.2,
+                    child: Container(color: specularTop),
                   ),
-                Expanded(
-                  child: Text(
-                    ev.title,
-                    maxLines: compact ? 1 : (h / 16).floor().clamp(1, 5),
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: ultraNarrow ? 10 : 12,
-                      fontWeight: FontWeight.w600,
-                      height: 1.25,
-                      color: cc.title,
-                      decoration: ev.completed
-                          ? TextDecoration.lineThrough
-                          : null,
+                Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: ultraNarrow ? 4 : 7.5,
+                    vertical: compact ? 2 : 5,
+                  ),
+                  child: Align(
+                    alignment: compact
+                        ? Alignment.centerLeft
+                        : Alignment.topLeft,
+                    child: Row(
+                      crossAxisAlignment: compact
+                          ? CrossAxisAlignment.center
+                          : CrossAxisAlignment.start,
+                      children: [
+                        if (autoIcon != null && !ultraNarrow)
+                          Padding(
+                            padding: EdgeInsets.only(
+                              right: 4.5,
+                              top: compact ? 0 : 1,
+                            ),
+                            child: Icon(autoIcon, size: 12.5, color: cc.title),
+                          ),
+                        Expanded(
+                          child: Text(
+                            ev.title,
+                            maxLines:
+                                compact ? 1 : (h / 16).floor().clamp(1, 5),
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: ultraNarrow ? 10 : 12,
+                              fontWeight: FontWeight.w600,
+                              height: 1.25,
+                              color: cc.title,
+                              decoration: ev.completed
+                                  ? TextDecoration.lineThrough
+                                  : null,
+                            ),
+                          ),
+                        ),
+                        if (isResizing)
+                          Container(
+                            margin: const EdgeInsets.only(left: 4),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: cc.title.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              durLabel,
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w700,
+                                color: cc.title,
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                 ),
+                // 底边隐形拉长手柄（滑动即拉长时长 + 触发底角液态时间胶囊）
+                if (canResize)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: 12,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onVerticalDragStart: (_) => _startCardDrag(
+                        ev,
+                        day,
+                        isResizeBottom: true,
+                        colIdx: colIdx,
+                        colW: colW,
+                        hourH: hourH,
+                        cardAnchorInGrid: Offset(cardLeftInGrid, cardBotY),
+                        cardTopLeftInGrid: Offset(cardLeftInGrid, cardTopY),
+                      ),
+                      onVerticalDragUpdate: (d) {
+                        if (_cardDrag == null) return;
+                        _resizeAccumDy += d.delta.dy;
+                        _updateCardDrag(
+                          Offset(0, _resizeAccumDy),
+                          days,
+                          hourH,
+                        );
+                      },
+                      onVerticalDragEnd: (_) => _finishCardDrag(commit: true),
+                      onVerticalDragCancel: () =>
+                          _finishCardDrag(commit: false),
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -939,8 +1524,11 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
       );
     }
 
-    // 样式一：柔和 Calico（浅粉彩底 + 左侧内嵌圆角胶囊色条 + 右上角时长小标）
-    return Positioned(
+    // 样式一：柔和 Calico（浅粉彩底 + 左侧内嵌圆角胶囊色条 + 长按拖拽换时 + 底边拉长时长）
+    return AnimatedPositioned(
+      key: ValueKey('ev-${ev.id}'),
+      duration: Duration(milliseconds: isDragging ? 80 : 240),
+      curve: Curves.easeOutCubic,
       top: top,
       left: left,
       width: width,
@@ -950,109 +1538,199 @@ class _Day0TimelineViewState extends State<Day0TimelineView> {
           HapticFeedback.selectionClick();
           c.openPeek(ev, day);
         },
+        onLongPressStart: (_) => _startCardDrag(
+          ev,
+          day,
+          isResizeBottom: false,
+          colIdx: colIdx,
+          colW: colW,
+          hourH: hourH,
+          cardAnchorInGrid: Offset(cardLeftInGrid, cardTopY),
+          cardTopLeftInGrid: Offset(cardLeftInGrid, cardTopY),
+        ),
+        onLongPressMoveUpdate: (d) =>
+            _updateCardDrag(d.offsetFromOrigin, days, hourH),
+        onLongPressEnd: (_) => _finishCardDrag(commit: true),
+        onLongPressCancel: () => _finishCardDrag(commit: false),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),
           decoration: BoxDecoration(
-            color: cc.bg,
+            color: isDragging ? cc.bgHover : cc.bg,
             borderRadius: BorderRadius.circular(7),
             border: Border.all(
-              color: isSelected ? cc.bar : cc.border.withValues(alpha: 0.55),
-              width: isSelected ? 1.3 : 0.7,
+              color: (isSelected || isDragging)
+                  ? cc.bar
+                  : cc.border.withValues(alpha: 0.55),
+              width: (isSelected || isDragging) ? 1.3 : 0.7,
             ),
+            boxShadow: isDragging
+                ? [
+                    BoxShadow(
+                      color: Colors.black.withValues(
+                        alpha: pal.dark ? 0.42 : 0.16,
+                      ),
+                      blurRadius: 14,
+                      offset: const Offset(0, 6),
+                    ),
+                  ]
+                : null,
           ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+          child: Stack(
             children: [
-              Padding(
-                padding: const EdgeInsets.only(left: 3, top: 3, bottom: 3),
-                child: Container(
-                  width: 3,
-                  decoration: BoxDecoration(
-                    color: cc.bar,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
+              if (isDragging)
+                Positioned(
+                  top: 0,
+                  left: 5,
+                  right: 3,
+                  height: 1.2,
+                  child: Container(color: specularTop),
                 ),
-              ),
-              Expanded(
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: ultraNarrow ? 3.5 : 6,
-                    vertical: compact ? 1.5 : 4,
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(left: 3, top: 3, bottom: 3),
+                    child: Container(
+                      width: 3,
+                      decoration: BoxDecoration(
+                        color: cc.bar,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                    ),
                   ),
-                  child: compact
-                      ? Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            ev.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: ultraNarrow ? 9.5 : 11,
-                              fontWeight: FontWeight.w600,
-                              color: cc.title,
-                              decoration: ev.completed
-                                  ? TextDecoration.lineThrough
-                                  : null,
-                            ),
-                          ),
-                        )
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
+                  Expanded(
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: ultraNarrow ? 3.5 : 6,
+                        vertical: compact ? 1.5 : 4,
+                      ),
+                      child: compact
+                          ? Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                isResizing
+                                    ? '${ev.title} · $durLabel'
+                                    : ev.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: ultraNarrow ? 9.5 : 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: cc.title,
+                                  decoration: ev.completed
+                                      ? TextDecoration.lineThrough
+                                      : null,
+                                ),
+                              ),
+                            )
+                          : Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Expanded(
-                                  child: Text(
-                                    ev.title,
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        ev.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: ultraNarrow ? 10 : 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: cc.title,
+                                          decoration: ev.completed
+                                              ? TextDecoration.lineThrough
+                                              : null,
+                                        ),
+                                      ),
+                                    ),
+                                    if (!ultraNarrow && width >= 96)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 5,
+                                          vertical: 1,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: pal.bgWindow.withValues(
+                                            alpha: 0.55,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            999,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          durLabel,
+                                          style: TextStyle(
+                                            fontSize: 9.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: cc.meta,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                                if (!ultraNarrow)
+                                  Text(
+                                    isResizing
+                                        ? '${ev.timeRangeLabel} · $durLabel'
+                                        : ev.timeRangeLabel,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: ultraNarrow ? 10 : 12,
-                                      fontWeight: FontWeight.w600,
-                                      color: cc.title,
-                                      decoration: ev.completed
-                                          ? TextDecoration.lineThrough
-                                          : null,
-                                    ),
-                                  ),
-                                ),
-                                if (!ultraNarrow && width >= 96)
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 5,
-                                      vertical: 1,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: pal.bgWindow.withValues(
-                                        alpha: 0.55,
-                                      ),
-                                      borderRadius: BorderRadius.circular(999),
-                                    ),
-                                    child: Text(
-                                      formatDurationShort(ev.durationMins),
-                                      style: TextStyle(
-                                        fontSize: 9.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: cc.meta,
-                                      ),
+                                      fontSize: 10,
+                                      color: cc.meta,
                                     ),
                                   ),
                               ],
                             ),
-                            if (!ultraNarrow)
-                              Text(
-                                ev.timeRangeLabel,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10,
-                                  color: cc.meta,
-                                ),
-                              ),
-                          ],
-                        ),
-                ),
+                    ),
+                  ),
+                ],
               ),
+              // 底边隐形拉伸热区（含极轻圆角短横条，向上/下拖即触发底角液态时间胶囊与实时避让）
+              if (canResize)
+                Positioned(
+                  left: 8,
+                  right: 4,
+                  bottom: 0,
+                  height: 12,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onVerticalDragStart: (_) => _startCardDrag(
+                      ev,
+                      day,
+                      isResizeBottom: true,
+                      colIdx: colIdx,
+                      colW: colW,
+                      hourH: hourH,
+                      cardAnchorInGrid: Offset(cardLeftInGrid, cardBotY),
+                      cardTopLeftInGrid: Offset(cardLeftInGrid, cardTopY),
+                    ),
+                    onVerticalDragUpdate: (d) {
+                      if (_cardDrag == null) return;
+                      _resizeAccumDy += d.delta.dy;
+                      _updateCardDrag(
+                        Offset(0, _resizeAccumDy),
+                        days,
+                        hourH,
+                      );
+                    },
+                    onVerticalDragEnd: (_) => _finishCardDrag(commit: true),
+                    onVerticalDragCancel: () =>
+                        _finishCardDrag(commit: false),
+                    child: Align(
+                      alignment: Alignment.bottomCenter,
+                      child: Container(
+                        width: 20,
+                        height: 2,
+                        margin: const EdgeInsets.only(bottom: 2.5),
+                        decoration: BoxDecoration(
+                          color: cc.bar.withValues(alpha: 0.42),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
             ],
           ),
         ),

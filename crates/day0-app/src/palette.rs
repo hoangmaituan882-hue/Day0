@@ -194,6 +194,37 @@ impl Day0Palette {
         }
     }
 
+    /// 方案 A：液态时间胶囊配色（与被拖日程卡片同色系、高对比可读，近距离液态桥与卡片色条/色块无缝融接）。
+    /// 返回 `(pill_bg, pill_fg, specular_edge)`。
+    pub fn liquid_pill_colors(
+        self,
+        color: CalendarColor,
+        dark: bool,
+        style: CardStyle,
+    ) -> (Hsla, Hsla, Hsla) {
+        let cc = self.card_styled(color, dark, style);
+        match style {
+            CardStyle::Solid => (
+                cc.bg,
+                cc.title,
+                gpui::white().alpha(if dark { 0.22 } else { 0.32 }),
+            ),
+            CardStyle::Classic => {
+                let bg = if !dark && color == CalendarColor::Slate {
+                    rgb(0x4b5563).into()
+                } else {
+                    cc.bar
+                };
+                let fg = if dark && matches!(color, CalendarColor::Amber | CalendarColor::Sky | CalendarColor::Slate) {
+                    rgb(0x111318).into()
+                } else {
+                    gpui::white()
+                };
+                (bg, fg, gpui::white().alpha(if dark { 0.20 } else { 0.28 }))
+            }
+        }
+    }
+
     pub fn card_solid(self, color: CalendarColor, dark: bool) -> CardColors {
         if dark {
             match color {

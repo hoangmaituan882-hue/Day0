@@ -84,7 +84,7 @@ void main() {
           final pal = Day0Palette.forMode(dark);
           final txt = UiText(ctrl.prefs.lang);
 
-          // Timeline 1-day + 5-day narrow view
+          // Timeline 1-day (including real long-press drag + liquid pill launch/retract) + 5-day narrow view
           ctrl.setTimelineZoom(days: 1, hourHeight: 62.0);
           await pumpView(
             Day0TimelineView(
@@ -95,6 +95,24 @@ void main() {
             ),
             dark: dark,
           );
+          if (!dark && style == CardStyle.classic) {
+            final firstEventBlock = ctrl
+                .eventsForDay(ctrl.selectedDate)
+                .where((e) => !e.allDay)
+                .firstOrNull;
+            if (firstEventBlock != null) {
+              final finder = find.byKey(ValueKey('ev-${firstEventBlock.id}'));
+              if (finder.evaluate().isNotEmpty) {
+                final center = tester.getCenter(finder.first);
+                final gesture = await tester.startGesture(center);
+                await tester.pump(const Duration(milliseconds: 600));
+                await gesture.moveBy(const Offset(0, 62));
+                await tester.pump(const Duration(milliseconds: 160));
+                await gesture.up();
+                await tester.pumpAndSettle();
+              }
+            }
+          }
           ctrl.setTimelineZoom(days: 5, hourHeight: 28.0);
           await pumpView(
             Day0TimelineView(

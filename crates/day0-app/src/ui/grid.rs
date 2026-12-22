@@ -1,7 +1,8 @@
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate};
 use gpui::{
     AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, relative,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    relative,
 };
 use gpui_component::{Icon, StyledExt, h_flex, scroll::ScrollableElement, v_flex};
 use gpui_kit_assets::IconName;
@@ -12,7 +13,8 @@ use day0_core::layout::{
 };
 use day0_core::lunar::lunar_short_label;
 use day0_core::model::{
-    CalendarColor, CardStyle, format_duration_short, format_minutes, weekday_short,
+    CalendarColor, CalendarEvent, CardStyle, Recurrence, format_duration_short, format_minutes,
+    weekday_short,
 };
 use day0_core::nlp::SlotCandidate;
 
@@ -21,12 +23,165 @@ use crate::palette::Day0Palette;
 use crate::ui::app::{Day0App, TIME_GUTTER_W};
 use crate::ui::drag::{DragKind, DragSession};
 use crate::ui::i18n::UiText;
+use crate::ui::liquid_pill::{ActivePillTarget, render_liquid_pill_overlay};
 use crate::ui::nl_composer::{NlMode, candidate_tier_colors};
 
+const VIRTUAL_DRAG_ID: &str = "__drag_virtual__";
+
+#[derive(Clone, Copy)]
+struct AnimatedPlacedBlock {
+    left_pct: f32,
+    width_pct: f32,
+    top: f32,
+    height: f32,
+    is_active_drag: bool,
+    show_resize_dur: bool,
+}
+
 impl Day0App {
-    pub(crate) fn render_calendar_grid(
+    /// 构造实时拖拽生效后的虚拟事件列表，驱动冲突分列实时弹簧避让（复刻两段视频核心手感）。
+    /// 返回 `(live_events, active_timed_drag_id, active_day, is_resize_bottom, show_resize_dur)`。
+    fn build_live_timed_events(
         &self,
+        visible_events: &[CalendarEvent],
+    ) -> (
+        Vec<CalendarEvent>,
+        Option<String>,
+        Option<NaiveDate>,
+        bool,
+        bool,
+    ) {
+        let mut live = visible_events.to_vec();
+        let Some(session) = self.drag.as_ref().filter(|d| d.active) else {
+            return (live, None, None, false, false);
+        };
+        match &session.kind {
+            DragKind::MoveEvent {
+                event,
+                display_date,
+                target_date,
+                target_start_min,
+                target_end_min,
+                ..
+            } => {
+                let delta_days = (*target_date - *display_date).num_days();
+                if let Some(ev) = live.iter_mut().find(|e| e.id == event.id) {
+                    if ev.recurrence.is_recurring() {
+                        ev.start_date += Duration::days(delta_days);
+                        ev.end_date += Duration::days(delta_days);
+                    } else {
+                        ev.start_date = *target_date;
+                        ev.end_date = *target_date;
+                    }
+                    ev.start_min = *target_start_min;
+                    ev.end_min = *target_end_min;
+                }
+                (
+                    live,
+                    Some(event.id.clone()),
+                    Some(*target_date),
+                    false,
+                    false,
+                )
+            }
+            DragKind::ResizeTop {
+                event,
+                display_date,
+                target_start_min,
+            } => {
+                if let Some(ev) = live.iter_mut().find(|e| e.id == event.id) {
+                    ev.start_min = *target_start_min;
+                }
+                (
+                    live,
+                    Some(event.id.clone()),
+                    Some(*display_date),
+                    false,
+                    true,
+                )
+            }
+            DragKind::ResizeBottom {
+                event,
+                display_date,
+                target_end_min,
+            } => {
+                if let Some(ev) = live.iter_mut().find(|e| e.id == event.id) {
+                    ev.end_min = *target_end_min;
+                }
+                (
+                    live,
+                    Some(event.id.clone()),
+                    Some(*display_date),
+                    true,
+                    true,
+                )
+            }
+            DragKind::CreateTimed {
+                date,
+                anchor_min,
+                current_min,
+            } => {
+                let txt = UiText::of(self.prefs.lang);
+                let (s, e) =
+                    compute_drag_create_range(*anchor_min, *current_min, session.step_mins());
+                live.push(CalendarEvent {
+                    id: VIRTUAL_DRAG_ID.to_string(),
+                    title: txt.new_event.to_string(),
+                    notes: String::new(),
+                    start_date: *date,
+                    end_date: *date,
+                    all_day: false,
+                    start_min: s,
+                    end_min: e,
+                    color: CalendarColor::Amber,
+                    recurrence: Recurrence::None,
+                    todo_id: None,
+                    completed: false,
+                    secondary: false,
+                });
+                (
+                    live,
+                    Some(VIRTUAL_DRAG_ID.to_string()),
+                    Some(*date),
+                    *current_min >= *anchor_min,
+                    true,
+                )
+            }
+            DragKind::ScheduleTodo {
+                todo,
+                hover_slot: Some((slot_day, start_min)),
+            } => {
+                live.push(CalendarEvent {
+                    id: VIRTUAL_DRAG_ID.to_string(),
+                    title: todo.title.clone(),
+                    notes: todo.notes.clone(),
+                    start_date: *slot_day,
+                    end_date: *slot_day,
+                    all_day: false,
+                    start_min: *start_min,
+                    end_min: (*start_min + 60).min(24 * 60),
+                    color: todo.color,
+                    recurrence: Recurrence::None,
+                    todo_id: Some(todo.id.clone()),
+                    completed: todo.completed,
+                    secondary: false,
+                });
+                (
+                    live,
+                    Some(VIRTUAL_DRAG_ID.to_string()),
+                    Some(*slot_day),
+                    false,
+                    false,
+                )
+            }
+            _ => (live, None, None, false, false),
+        }
+    }
+
+    pub(crate) fn render_calendar_grid(
+        &mut self,
         pal: Day0Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let days = self.visible_days();
@@ -44,8 +199,113 @@ impl Day0App {
             .as_ref()
             .and_then(DragSession::dragged_event_id)
             .map(str::to_string);
-        let active_ruler = self.drag.as_ref().and_then(DragSession::active_time_ruler);
         let allday_preview = self.active_allday_preview(&days);
+
+        // 实时冲突分列布局 + 弹簧步进 + 液态时间胶囊坐标求解
+        let (live_events, active_timed_id, active_timed_day, is_resize_bottom, show_resize_dur) =
+            self.build_live_timed_events(&visible_events);
+        let dt = self.card_flow.next_dt();
+        let content_w = f32::from(self.grid_content_bounds.get().size.width).max(200.0);
+        let col_w = content_w / day_count as f32;
+
+        let mut any_animating = false;
+        let mut active_pill_target: Option<ActivePillTarget> = None;
+        let mut per_day_blocks: Vec<Vec<(PlacedGridBlock, AnimatedPlacedBlock)>> =
+            Vec::with_capacity(days.len());
+
+        for (col_idx, &day) in days.iter().enumerate() {
+            let placed = layout_day_timed(&live_events, day, self.prefs.focus_mask);
+            let mut animated_col = Vec::with_capacity(placed.len());
+            for block in placed {
+                let raw_top = (block.start_min as f32 / 60.0) * hour_h + 1.0;
+                let raw_h = (((block.end_min.saturating_sub(block.start_min)).max(20) as f32
+                    / 60.0)
+                    * hour_h
+                    - 2.5)
+                    .max(22.0);
+                let target_left = block.sub_col as f32 / block.sub_cols.max(1) as f32;
+                let target_width = 1.0 / block.sub_cols.max(1) as f32;
+
+                let (anim_l, anim_w, anim_t, anim_h, is_active) = match &block.kind {
+                    GridBlockKind::Event { event } => {
+                        let is_active = active_timed_id.as_deref() == Some(event.id.as_str())
+                            && active_timed_day == Some(day);
+                        let (l, w, t, h, moving) = self.card_flow.step_card(
+                            (event.id.clone(), day),
+                            target_left,
+                            target_width,
+                            raw_top,
+                            raw_h,
+                            dt,
+                            is_active,
+                        );
+                        if moving {
+                            any_animating = true;
+                        }
+                        if is_active {
+                            let card_left_x = TIME_GUTTER_W + col_idx as f32 * col_w + l * col_w + 2.5;
+                            let card_top_y = t + 10.5;
+                            let card_bot_y = (t + h - 10.5).max(card_top_y);
+                            let anchor_min = if is_resize_bottom {
+                                event.end_min
+                            } else {
+                                event.start_min
+                            };
+                            active_pill_target = Some(ActivePillTarget {
+                                target_y: ((anchor_min as f32 / 60.0) * hour_h)
+                                    .clamp(11.0, total_grid_h - 11.0),
+                                card_anchor_x: card_left_x,
+                                card_anchor_y: if is_resize_bottom {
+                                    card_bot_y
+                                } else {
+                                    card_top_y
+                                },
+                                card_top_left_x: card_left_x,
+                                card_top_left_y: card_top_y,
+                                minutes: anchor_min,
+                                color: event.color,
+                            });
+                        }
+                        (l, w, t, h, is_active)
+                    }
+                    GridBlockKind::Cluster { .. } => {
+                        (target_left, target_width, raw_top, raw_h, false)
+                    }
+                };
+
+                animated_col.push((
+                    block,
+                    AnimatedPlacedBlock {
+                        left_pct: anim_l,
+                        width_pct: anim_w,
+                        top: anim_t,
+                        height: anim_h,
+                        is_active_drag: is_active,
+                        show_resize_dur: is_active && show_resize_dur,
+                    },
+                ));
+            }
+            per_day_blocks.push(animated_col);
+        }
+
+        let pill_frame =
+            self.liquid_pill
+                .evaluate_frame(active_pill_target, TIME_GUTTER_W * 0.5, dt);
+        if pill_frame.is_some_and(|f| f.still_animating) {
+            any_animating = true;
+        }
+        if any_animating {
+            window.request_animation_frame();
+        } else {
+            self.card_flow.clear_idle_clock();
+        }
+
+        let pill_fade = pill_frame.map(|f| (f.cy, f.gutter_presence));
+        let liquid_overlay = pill_frame.map(|frame| {
+            let (bg, fg, spec) =
+                pal.liquid_pill_colors(frame.color, self.prefs.dark_mode, self.prefs.card_style);
+            render_liquid_pill_overlay(frame, bg, fg, spec, self.prefs.dark_mode)
+        });
 
         let lang = self.prefs.lang;
         let txt = UiText::of(lang);
@@ -240,11 +500,11 @@ impl Day0App {
                                     .w_full()
                                     .h(px(total_grid_h))
                                     .flex()
-                                    // 左侧时间刻度轴 + 当前鲜红胶囊 + 拖拽期目标时刻标尺
+                                    // 左侧时间刻度轴 + 当前鲜红胶囊（液态胶囊靠近整点时平滑避让渐隐）
                                     .child(self.render_time_gutter(
                                         hour_h,
                                         now_top,
-                                        active_ruler,
+                                        pill_fade,
                                         pal,
                                     ))
                                     // 多日列容器（采集内容区精确绝对坐标用于 1:1 像素映射）
@@ -259,12 +519,11 @@ impl Day0App {
                                             .children({
                                                 let mut cols: Vec<AnyElement> =
                                                     Vec::with_capacity(days.len());
-                                                for (col_idx, &day) in days.iter().enumerate() {
-                                                    let placed = layout_day_timed(
-                                                        &visible_events,
-                                                        day,
-                                                        self.prefs.focus_mask,
-                                                    );
+                                                for (col_idx, (&day, placed)) in days
+                                                    .iter()
+                                                    .zip(per_day_blocks.into_iter())
+                                                    .enumerate()
+                                                {
                                                     let is_today = day == self.today;
                                                     let is_drag_target =
                                                         target_highlight == Some(day);
@@ -276,7 +535,6 @@ impl Day0App {
                                                         hour_h,
                                                         now_top,
                                                         placed,
-                                                        dragged_id.as_deref(),
                                                         pal,
                                                         cx,
                                                     ));
@@ -285,7 +543,9 @@ impl Day0App {
                                             })
                                             // 自然语言候选时段悬停约束清单浮卡（置于列容器顶层，永不被相邻列裁切）
                                             .when_some(hover_checklist, |el, card| el.child(card)),
-                                    ),
+                                    )
+                                    // 跨列顶层液态时间胶囊（含近距凹弧液态桥 + 远距离体弧线飞回/弹射）
+                                    .when_some(liquid_overlay, |el, ov| el.child(ov)),
                             ),
                     ),
             )
@@ -295,19 +555,36 @@ impl Day0App {
         &self,
         hour_h: f32,
         now_top: f32,
-        active_ruler: Option<(u16, u16)>,
+        pill_fade: Option<(f32, f32)>,
         pal: Day0Palette,
     ) -> impl IntoElement {
+        let now_alpha = if let Some((py, presence)) = pill_fade {
+            let dy = (now_top - py).abs();
+            let prox = ((dy - 10.0) / 22.0).clamp(0.0, 1.0);
+            1.0 - (1.0 - prox) * presence * 0.78
+        } else {
+            1.0
+        };
+
         div()
             .relative()
             .w(px(TIME_GUTTER_W))
             .h_full()
             .flex_shrink_0()
             .children((0..24).map(|h| {
+                let y = h as f32 * hour_h;
+                let alpha = if let Some((py, presence)) = pill_fade {
+                    let dy = (y - py).abs();
+                    let prox = ((dy - 8.0) / 22.0).clamp(0.0, 1.0);
+                    1.0 - (1.0 - prox) * presence * 0.94
+                } else {
+                    1.0
+                };
                 div()
                     .absolute()
-                    .top(px(h as f32 * hour_h - 7.0))
+                    .top(px(y - 7.0))
                     .right(px(8.0))
+                    .opacity(alpha)
                     .text_xs()
                     .text_color(pal.text_muted)
                     .when(h > 0, |el| el.child(format!("{h}:00")))
@@ -321,6 +598,7 @@ impl Day0App {
                     .right(px(4.0))
                     .h(px(20.0))
                     .rounded(px(999.0))
+                    .opacity(now_alpha)
                     .bg(pal.now_red)
                     .flex()
                     .items_center()
@@ -330,47 +608,6 @@ impl Day0App {
                     .text_color(gpui::white())
                     .child(format_minutes(self.now_mins)),
             )
-            // 拖拽/拉伸/新建期间，左侧时间轴实时亮起目标起止小标尺（对齐苹果日历手感）
-            .when_some(active_ruler, |el, (start_m, end_m)| {
-                let start_top = ((start_m as f32 / 60.0) * hour_h - 9.0).max(0.0);
-                let end_top = ((end_m as f32 / 60.0) * hour_h - 9.0).max(start_top + 18.0);
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(start_top))
-                        .left(px(5.0))
-                        .right(px(5.0))
-                        .h(px(18.0))
-                        .rounded(px(5.0))
-                        .bg(pal.text_primary)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(10.0))
-                        .font_semibold()
-                        .text_color(pal.bg_window)
-                        .child(format_minutes(start_m)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(end_top))
-                        .left(px(5.0))
-                        .right(px(5.0))
-                        .h(px(18.0))
-                        .rounded(px(5.0))
-                        .bg(pal.bg_pill)
-                        .border_1()
-                        .border_color(pal.border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(10.0))
-                        .font_medium()
-                        .text_color(pal.text_primary)
-                        .child(format_minutes(end_m)),
-                )
-            })
     }
 
     fn active_allday_preview(&self, days: &[NaiveDate]) -> Option<AllDaySpan> {
@@ -616,12 +853,10 @@ impl Day0App {
         is_drag_target: bool,
         hour_h: f32,
         now_top: f32,
-        placed: Vec<PlacedGridBlock>,
-        dragged_id: Option<&str>,
+        placed: Vec<(PlacedGridBlock, AnimatedPlacedBlock)>,
         pal: Day0Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let preview_overlay = self.render_column_drag_preview(day, hour_h, pal);
         let picking = self.nl_mode == NlMode::Picking;
         let col_candidates: Vec<SlotCandidate> = if picking {
             self.nl_candidates
@@ -723,24 +958,29 @@ impl Day0App {
                         .bg(pal.now_red),
                 )
             })
-            // 真实日程卡片 / 折叠汇总块
+            // 真实日程卡片 / 折叠汇总块（非拖拽卡先绘，正在抬起拖拽的卡置顶绘制以保留完整阴影纵深）
             .children({
-                let mut els: Vec<AnyElement> = Vec::with_capacity(placed.len());
-                for (b_idx, block) in placed.into_iter().enumerate() {
-                    els.push(self.render_grid_block(
+                let mut normal_els: Vec<AnyElement> = Vec::with_capacity(placed.len());
+                let mut lifted_els: Vec<AnyElement> = Vec::with_capacity(1);
+                for (b_idx, (block, anim)) in placed.into_iter().enumerate() {
+                    let is_lifted = anim.is_active_drag;
+                    let el = self.render_grid_block(
                         day,
                         block,
+                        anim,
                         col_idx * 100 + b_idx,
-                        hour_h,
-                        dragged_id,
                         pal,
                         cx,
-                    ));
+                    );
+                    if is_lifted {
+                        lifted_els.push(el);
+                    } else {
+                        normal_els.push(el);
+                    }
                 }
-                els
+                normal_els.extend(lifted_els);
+                normal_els
             })
-            // 悬浮实时预览卡（拖拽移动 / 顶底拉伸 / 拖拉新建 / Todo 落块）
-            .when_some(preview_overlay, |el, preview| el.child(preview))
             // 自然语言候选落位态：悬停联动准备/收尾块预览 + 绿/黄/红候选时段块
             .children(hovered_buffers)
             .children(
@@ -751,159 +991,24 @@ impl Day0App {
             .into_any_element()
     }
 
-    fn render_column_drag_preview(
-        &self,
-        day: NaiveDate,
-        hour_h: f32,
-        pal: Day0Palette,
-    ) -> Option<AnyElement> {
-        let session = self.drag.as_ref().filter(|d| d.active)?;
-        let (title, color, start_min, end_min): (String, CalendarColor, u16, u16) =
-            match &session.kind {
-                DragKind::MoveEvent {
-                    event,
-                    target_date,
-                    target_start_min,
-                    target_end_min,
-                    ..
-                } if *target_date == day => (
-                    event.title.clone(),
-                    event.color,
-                    *target_start_min,
-                    *target_end_min,
-                ),
-                DragKind::ResizeTop {
-                    event,
-                    display_date,
-                    target_start_min,
-                } if *display_date == day => (
-                    event.title.clone(),
-                    event.color,
-                    *target_start_min,
-                    event.end_min,
-                ),
-                DragKind::ResizeBottom {
-                    event,
-                    display_date,
-                    target_end_min,
-                } if *display_date == day => (
-                    event.title.clone(),
-                    event.color,
-                    event.start_min,
-                    *target_end_min,
-                ),
-                DragKind::CreateTimed {
-                    date,
-                    anchor_min,
-                    current_min,
-                } if *date == day => {
-                    let txt = UiText::of(self.prefs.lang);
-                    let (s, e) =
-                        compute_drag_create_range(*anchor_min, *current_min, session.step_mins());
-                    (txt.new_event.to_string(), CalendarColor::Amber, s, e)
-                }
-                DragKind::ScheduleTodo {
-                    todo,
-                    hover_slot: Some((slot_day, start_min)),
-                } if *slot_day == day => (
-                    todo.title.clone(),
-                    todo.color,
-                    *start_min,
-                    (*start_min + 60).min(24 * 60),
-                ),
-                _ => return None,
-            };
-
-        let solid = self.prefs.card_style == CardStyle::Solid;
-        let cc = pal.card_styled(color, self.prefs.dark_mode, self.prefs.card_style);
-        let top = (start_min as f32 / 60.0) * hour_h + 1.0;
-        let dur = end_min.saturating_sub(start_min).max(15);
-        let height = ((dur as f32 / 60.0) * hour_h - 2.0).max(24.0);
-        let compact = height < 38.0;
-        let time_range = format!(
-            "{} – {} · {}",
-            format_minutes(start_min),
-            format_minutes(end_min),
-            format_duration_short(dur)
-        );
-
-        Some(
-            div()
-                .absolute()
-                .top(px(top))
-                .left(px(2.0))
-                .right(px(2.0))
-                .h(px(height))
-                .rounded(px(7.0))
-                .bg(cc.bg.alpha(0.95))
-                .border_1()
-                .border_color(if solid { cc.title.alpha(0.55) } else { cc.bar })
-                .shadow_lg()
-                .overflow_hidden()
-                .flex()
-                .when(!solid, |el| {
-                    el.child(
-                        div()
-                            .h_full()
-                            .py(px(3.0))
-                            .pl(px(3.0))
-                            .flex_shrink_0()
-                            .child(div().w(px(3.5)).h_full().rounded(px(999.0)).bg(cc.bar)),
-                    )
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(7.0))
-                        .py(px(if compact { 2.0 } else { 4.0 }))
-                        .flex()
-                        .flex_col()
-                        .justify_start()
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .font_semibold()
-                                .text_color(cc.meta)
-                                .truncate()
-                                .child(time_range),
-                        )
-                        .when(!compact, |el| {
-                            el.child(
-                                div()
-                                    .mt(px(1.5))
-                                    .text_size(px(12.0))
-                                    .font_bold()
-                                    .text_color(cc.title)
-                                    .truncate()
-                                    .child(title),
-                            )
-                        }),
-                )
-                .into_any_element(),
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn render_grid_block(
         &self,
         display_date: NaiveDate,
         block: PlacedGridBlock,
+        anim: AnimatedPlacedBlock,
         uid: usize,
-        hour_h: f32,
-        dragged_id: Option<&str>,
         pal: Day0Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let top = (block.start_min as f32 / 60.0) * hour_h + 1.0;
-        let raw_h = ((block.end_min.saturating_sub(block.start_min)).max(20) as f32 / 60.0)
-            * hour_h
-            - 2.5;
-        let height = raw_h.max(22.0);
-        let left_pct = block.sub_col as f32 / block.sub_cols.max(1) as f32;
-        let width_pct = 1.0 / block.sub_cols.max(1) as f32;
+        let top = anim.top;
+        let height = anim.height;
+        let left_pct = anim.left_pct;
+        let width_pct = anim.width_pct;
         let compact = height < 36.0;
         let picking = self.nl_mode == NlMode::Picking;
+        let is_active_drag = anim.is_active_drag;
+        let show_resize_dur = anim.show_resize_dur;
 
         match block.kind {
             GridBlockKind::Event { event } => {
@@ -944,12 +1049,13 @@ impl Day0App {
 
                 let solid = self.prefs.card_style == CardStyle::Solid;
                 let cc = pal.card_styled(event.color, self.prefs.dark_mode, self.prefs.card_style);
-                let is_ghost = dragged_id == Some(event.id.as_str());
-                let is_editing = self
-                    .draft
-                    .as_ref()
-                    .and_then(|d| d.id.as_deref())
-                    == Some(event.id.as_str());
+                let is_virtual = event.id == VIRTUAL_DRAG_ID;
+                let is_editing = !is_virtual
+                    && self
+                        .draft
+                        .as_ref()
+                        .and_then(|d| d.id.as_deref())
+                        == Some(event.id.as_str());
                 let ev_for_move = event.clone();
                 let ev_for_top = event.clone();
                 let ev_for_bot = event.clone();
@@ -957,11 +1063,17 @@ impl Day0App {
                 let is_todo_block = event.todo_id.is_some();
                 let is_done = event.completed;
                 let recurring = event.recurrence.is_recurring();
-                let time_label = if compact {
+                let dur_mins = event.end_min.saturating_sub(event.start_min).max(15);
+                let dur_badge = format_duration_short(dur_mins);
+                let time_label = if show_resize_dur {
+                    format!("{} · {}", event.time_range_label(), dur_badge)
+                } else if compact {
                     format_minutes(event.start_min)
                 } else {
                     event.time_range_label()
                 };
+                let specular_top =
+                    gpui::white().alpha(if self.prefs.dark_mode { 0.22 } else { 0.34 });
 
                 // ── 样式二：纯色块（去左侧色条、高饱和饱满底色 + 深墨高对比文字、仅显标题 + 智能线条图标） ──
                 if solid {
@@ -970,11 +1082,7 @@ impl Day0App {
                     } else {
                         infer_event_icon(&event.title)
                     };
-                    let fg = if is_ghost {
-                        cc.title.alpha(0.45)
-                    } else {
-                        cc.title
-                    };
+                    let fg = cc.title;
                     return div()
                         .absolute()
                         .top(px(top))
@@ -988,31 +1096,50 @@ impl Day0App {
                                 .relative()
                                 .w_full()
                                 .h_full()
-                                .rounded(px(6.0))
-                                .bg(if is_ghost { cc.bg.alpha(0.32) } else { cc.bg })
-                                .when(is_editing || is_ghost, |el| {
-                                    el.border_1().border_color(cc.title.alpha(0.72))
+                                .rounded(px(6.5))
+                                .bg(if is_active_drag { cc.bg_hover } else { cc.bg })
+                                .when(is_editing || is_active_drag, |el| {
+                                    el.border_1().border_color(cc.title.alpha(0.58))
                                 })
-                                .when(!is_ghost, |el| el.hover(|s| s.bg(cc.bg_hover)))
-                                .cursor(CursorStyle::OpenHand)
+                                .when(is_active_drag, |el| el.shadow_lg())
+                                .when(!is_active_drag, |el| el.hover(|s| s.bg(cc.bg_hover)))
+                                .cursor(if is_active_drag {
+                                    CursorStyle::ClosedHand
+                                } else {
+                                    CursorStyle::OpenHand
+                                })
                                 .overflow_hidden()
                                 .px(px(7.5))
                                 .py(px(if compact { 2.5 } else { 5.5 }))
                                 .flex()
                                 .when(compact, |el| el.items_center())
                                 .when(!compact, |el| el.items_start())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.start_event_move_drag(
-                                            ev_for_move.clone(),
-                                            display_date,
-                                            ev,
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                .when(!is_virtual, |el| {
+                                    el.on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.start_event_move_drag(
+                                                ev_for_move.clone(),
+                                                display_date,
+                                                ev,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                })
+                                // 拖拽抬起态顶部 1px 微亮内高光（还原视频顶光雕塑感）
+                                .when(is_active_drag, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(px(2.0))
+                                            .right(px(2.0))
+                                            .h(px(1.2))
+                                            .bg(specular_top),
+                                    )
+                                })
                                 .child(
                                     h_flex()
                                         .w_full()
@@ -1020,7 +1147,7 @@ impl Day0App {
                                         .when(compact, |r| r.items_center())
                                         .when(!compact, |r| r.items_start())
                                         .gap(px(5.0))
-                                        .when(is_todo_block, |t| {
+                                        .when(is_todo_block && !is_virtual, |t| {
                                             t.child(
                                                 div()
                                                     .id(("ev-chk", uid))
@@ -1084,7 +1211,22 @@ impl Day0App {
                                                 .when(is_done, |t| t.line_through())
                                                 .child(event.title.clone()),
                                         )
-                                        .when(recurring, |r| {
+                                        // 仅在拉伸时长期间浮现极简时长角标，松手即隐
+                                        .when(show_resize_dur, |r| {
+                                            r.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(cc.title.alpha(0.14))
+                                                    .text_size(px(10.0))
+                                                    .font_bold()
+                                                    .text_color(cc.title)
+                                                    .child(dur_badge.clone()),
+                                            )
+                                        })
+                                        .when(recurring && !show_resize_dur, |r| {
                                             r.child(
                                                 div()
                                                     .flex_shrink_0()
@@ -1098,7 +1240,7 @@ impl Day0App {
                                         }),
                                 )
                                 // 静置隐藏的顶/底拉伸热区（保持纯色块利落平整，悬停即现可拖拉伸）
-                                .when(!is_ghost, |el| {
+                                .when(!is_active_drag && !is_virtual, |el| {
                                     el.child(
                                         div()
                                             .id(("ev-res-top", uid))
@@ -1169,31 +1311,50 @@ impl Day0App {
                             .relative()
                             .w_full()
                             .h_full()
-                            .rounded(px(6.0))
-                            .bg(if is_ghost { cc.bg.alpha(0.30) } else { cc.bg })
+                            .rounded(px(6.5))
+                            .bg(if is_active_drag { cc.bg_hover } else { cc.bg })
                             .border_1()
-                            .border_color(if is_editing || is_ghost {
+                            .border_color(if is_editing || is_active_drag {
                                 cc.bar
                             } else {
                                 cc.border.alpha(0.55)
                             })
-                            .when(!is_ghost, |el| el.hover(|s| s.bg(cc.bg_hover)))
-                            .cursor(CursorStyle::OpenHand)
+                            .when(is_active_drag, |el| el.shadow_lg())
+                            .when(!is_active_drag, |el| el.hover(|s| s.bg(cc.bg_hover)))
+                            .cursor(if is_active_drag {
+                                CursorStyle::ClosedHand
+                            } else {
+                                CursorStyle::OpenHand
+                            })
                             .overflow_hidden()
                             .flex()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.start_event_move_drag(
-                                        ev_for_move.clone(),
-                                        display_date,
-                                        ev,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            // 左侧内嵌圆角胶囊色条（对齐参考图与苹果日历，彻底避免 GPUI 子块撑出卡片圆角）
+                            .when(!is_virtual, |el| {
+                                el.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.start_event_move_drag(
+                                            ev_for_move.clone(),
+                                            display_date,
+                                            ev,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                            })
+                            // 拖拽抬起态顶部 1px 微亮内高光
+                            .when(is_active_drag, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left(px(4.0))
+                                        .right(px(2.0))
+                                        .h(px(1.2))
+                                        .bg(specular_top),
+                                )
+                            })
+                            // 左侧内嵌圆角胶囊色条（近距时与液态时间胶囊同色顺滑融接）
                             .child(
                                 div()
                                     .h_full()
@@ -1205,7 +1366,7 @@ impl Day0App {
                                             .w(px(3.0))
                                             .h_full()
                                             .rounded(px(999.0))
-                                            .bg(if is_ghost { cc.bar.alpha(0.45) } else { cc.bar }),
+                                            .bg(cc.bar),
                                     ),
                             )
                             .child(
@@ -1227,11 +1388,7 @@ impl Day0App {
                                                 .child(
                                                     div()
                                                         .text_size(px(11.0))
-                                                        .text_color(if is_ghost {
-                                                            cc.meta.alpha(0.5)
-                                                        } else {
-                                                            cc.meta
-                                                        })
+                                                        .text_color(cc.meta)
                                                         .flex_shrink_0()
                                                         .child(time_label.clone()),
                                                 )
@@ -1241,11 +1398,7 @@ impl Day0App {
                                                         .min_w_0()
                                                         .text_size(px(11.5))
                                                         .font_semibold()
-                                                        .text_color(if is_ghost {
-                                                            cc.title.alpha(0.5)
-                                                        } else {
-                                                            cc.title
-                                                        })
+                                                        .text_color(cc.title)
                                                         .truncate()
                                                         .when(is_done, |t| t.line_through())
                                                         .child(event.title.clone()),
@@ -1270,11 +1423,7 @@ impl Day0App {
                                                     div()
                                                         .text_size(px(10.5))
                                                         .font_medium()
-                                                        .text_color(if is_ghost {
-                                                            cc.meta.alpha(0.5)
-                                                        } else {
-                                                            cc.meta
-                                                        })
+                                                        .text_color(cc.meta)
                                                         .truncate()
                                                         .child(time_label.clone()),
                                                 )
@@ -1291,7 +1440,7 @@ impl Day0App {
                                                 .mt(px(1.5))
                                                 .items_start()
                                                 .gap_1()
-                                                .when(is_todo_block, |t| {
+                                                .when(is_todo_block && !is_virtual, |t| {
                                                     t.child(
                                                         div()
                                                             .id(("ev-chk", uid))
@@ -1338,11 +1487,7 @@ impl Day0App {
                                                         .text_size(px(12.0))
                                                         .font_semibold()
                                                         .line_height(px(15.5))
-                                                        .text_color(if is_ghost {
-                                                            cc.title.alpha(0.5)
-                                                        } else {
-                                                            cc.title
-                                                        })
+                                                        .text_color(cc.title)
                                                         .when(is_done, |s| s.line_through())
                                                         .child(event.title.clone()),
                                                 ),
@@ -1350,7 +1495,7 @@ impl Day0App {
                                     }),
                             )
                             // 顶边 5px 隐形拉伸热区（圆角内缩贴合卡片顶部，悬停不露直角）
-                            .when(!is_ghost, |el| {
+                            .when(!is_active_drag && !is_virtual, |el| {
                                 el.child(
                                     div()
                                         .id(("ev-res-top", uid))

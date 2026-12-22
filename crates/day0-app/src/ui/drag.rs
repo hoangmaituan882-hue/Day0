@@ -4,9 +4,7 @@ use std::rc::Rc;
 use chrono::NaiveDate;
 use gpui::{AnyElement, Bounds, CursorStyle, IntoElement, Pixels, Point, Styled, canvas};
 
-use day0_core::layout::{
-    SNAP_DEFAULT_MINS, SNAP_FINE_MINS, compute_drag_create_range,
-};
+use day0_core::layout::{SNAP_DEFAULT_MINS, SNAP_FINE_MINS};
 use day0_core::model::{CalendarEvent, TodoItem};
 
 /// 拖拽防误触死区（像素）：小于该位移松手视为正常单击，不触发拖拽。
@@ -172,44 +170,6 @@ impl DragSession {
                 target_end_date, ..
             } => Some(*target_end_date),
             DragKind::ScheduleTodo { hover_slot, .. } => hover_slot.map(|(d, _)| d),
-        }
-    }
-
-    /// 若当前处于定时拖拽/拉伸/新建/Todo 落块，返回左侧时间轴应高亮的目标起止分钟。
-    pub fn active_time_ruler(&self) -> Option<(u16, u16)> {
-        if !self.active {
-            return None;
-        }
-        match &self.kind {
-            DragKind::MoveEvent {
-                target_start_min,
-                target_end_min,
-                ..
-            } => Some((*target_start_min, *target_end_min)),
-            DragKind::ResizeTop {
-                event,
-                target_start_min,
-                ..
-            } => Some((*target_start_min, event.end_min)),
-            DragKind::ResizeBottom {
-                event,
-                target_end_min,
-                ..
-            } => Some((event.start_min, *target_end_min)),
-            DragKind::CreateTimed {
-                anchor_min,
-                current_min,
-                ..
-            } => Some(compute_drag_create_range(
-                *anchor_min,
-                *current_min,
-                self.step_mins(),
-            )),
-            DragKind::ScheduleTodo {
-                hover_slot: Some((_, start_min)),
-                ..
-            } => Some((*start_min, (*start_min + 60).min(24 * 60))),
-            _ => None,
         }
     }
 

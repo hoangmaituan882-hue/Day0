@@ -37,6 +37,7 @@ use crate::palette::Day0Palette;
 use crate::ui::drag::{AUTO_SCROLL_EDGE_PX, BoundsTracker, DragKind, DragSession};
 use crate::ui::editor::EventDraft;
 use crate::ui::i18n::UiText;
+use crate::ui::liquid_pill::{CardFlowAnimator, LiquidPillState};
 use crate::ui::motion::{SPRING_CONTROL, SPRING_OVER, SPRING_PANEL, SPRING_REEL};
 use crate::ui::nl_composer::{
     NlMode, rewrite_buffer_phrase, rewrite_duration_phrase, rewrite_soft_cue,
@@ -88,6 +89,8 @@ pub struct Day0App {
     pub(crate) agenda_peek_changed_at: Option<Instant>,
     pub(crate) agenda_show_ended: bool,
     pub(crate) drag: Option<DragSession>,
+    pub(crate) card_flow: CardFlowAnimator,
+    pub(crate) liquid_pill: LiquidPillState,
     pub(crate) autoscroll_running: bool,
     pub(crate) status_hint: Option<SharedString>,
     pub(crate) now_mins: u16,
@@ -284,6 +287,8 @@ impl Day0App {
             agenda_peek_changed_at: None,
             agenda_show_ended: false,
             drag: None,
+            card_flow: CardFlowAnimator::default(),
+            liquid_pill: LiquidPillState::default(),
             autoscroll_running: false,
             status_hint: None,
             now_mins,
@@ -1487,6 +1492,7 @@ impl Day0App {
 
     pub(crate) fn cancel_drag(&mut self, cx: &mut Context<Self>) {
         if self.drag.take().is_some() {
+            self.liquid_pill.trigger_retract();
             cx.notify();
         }
     }
@@ -1663,6 +1669,7 @@ impl Day0App {
         };
         if !ev.dragging() {
             self.drag = None;
+            self.liquid_pill.trigger_retract();
             cx.notify();
             return;
         }
@@ -1692,6 +1699,7 @@ impl Day0App {
             }
             return;
         }
+        self.liquid_pill.trigger_retract();
 
         let step = session.step_mins();
         match session.kind {
@@ -2543,7 +2551,9 @@ impl Render for Day0App {
                         el.child(self.render_left_sidebar(pal, left_w, cx))
                     })
                     .child(match self.prefs.view_mode {
-                        ViewMode::Grid => self.render_calendar_grid(pal, cx).into_any_element(),
+                        ViewMode::Grid => {
+                            self.render_calendar_grid(pal, window, cx).into_any_element()
+                        }
                         ViewMode::Agenda => {
                             self.render_agenda_view(pal, window, cx).into_any_element()
                         }

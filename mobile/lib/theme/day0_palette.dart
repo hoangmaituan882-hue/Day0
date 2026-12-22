@@ -299,6 +299,35 @@ class Day0Palette {
   CardColors cardStyled(CalendarColor color, CardStyle style) =>
       style == CardStyle.solid ? cardSolid(color) : card(color);
 
+  /// 方案 A：液态时间胶囊配色（与桌面端 `palette.rs::liquid_pill_colors` 1:1 同步）。
+  ({Color bg, Color fg, Color specular}) liquidPillColors(
+    CalendarColor color,
+    CardStyle style,
+  ) {
+    final cc = cardStyled(color, style);
+    if (style == CardStyle.solid) {
+      return (
+        bg: cc.bg,
+        fg: cc.title,
+        specular: Colors.white.withValues(alpha: dark ? 0.22 : 0.34),
+      );
+    }
+    final bg = (!dark && color == CalendarColor.slate)
+        ? const Color(0xFF4B5563)
+        : cc.bar;
+    final fg = (dark &&
+            (color == CalendarColor.amber ||
+                color == CalendarColor.sky ||
+                color == CalendarColor.slate))
+        ? const Color(0xFF111318)
+        : Colors.white;
+    return (
+      bg: bg,
+      fg: fg,
+      specular: Colors.white.withValues(alpha: dark ? 0.20 : 0.28),
+    );
+  }
+
   (Color fill, Color fg) candidateColors(CandidateTier tier) {
     if (dark) {
       return switch (tier) {

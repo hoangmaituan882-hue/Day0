@@ -4,6 +4,7 @@ pub mod drag;
 pub mod editor;
 pub mod grid;
 pub mod i18n;
+pub mod liquid_pill;
 pub mod motion;
 pub mod nl_composer;
 pub mod popover;
