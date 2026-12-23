@@ -25,6 +25,7 @@ icon_assets!(
         ChevronDown,
         ChevronLeft,
         ChevronRight,
+        ChevronsUpDown,
         Clock,
         Code,
         Coffee,

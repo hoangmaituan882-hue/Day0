@@ -22,23 +22,54 @@ use day0_core::model::{
 use crate::palette::Day0Palette;
 use crate::ui::app::Day0App;
 use crate::ui::i18n::UiText;
-use crate::ui::motion::{SPRING_PANEL, cascade_in};
+use crate::ui::motion::{SPRING_PANEL, cascade_in, smoothstep};
 
 impl Day0App {
     /// Calico 极简留白议程视图：
     /// - 左侧流：纯净白底行（左侧竖排时间 + 3.5px 色条 + 粗体标题）、日程间自动标注空闲时长、当日已结束折叠、即将开始红标
     /// - 右侧非侵入式速览面板：点击日程滑出大号时间 + 局部上下文迷你时间轴切片 + 分类/重复方卡，列表仍可自由滚动切换
     pub(crate) fn render_agenda_view(
-        &self,
+        &mut self,
         pal: Day0Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let reduce = cx.reduce_motion();
         let lang = self.prefs.lang;
         let txt = UiText::of(lang);
         let days = self.visible_days();
         let visible_events = self.visible_events();
         let show_lunar = self.prefs.show_lunar;
+
+        // 议程 ↔ 网格切入轻盈淡入 + 切换天数时错峰柔入（仅过渡期内驱动帧）
+        let mode_reveal_op = if reduce {
+            1.0_f32
+        } else if let Some(at) = self.view_mode_changed_at {
+            let e = at.elapsed().as_secs_f32();
+            if e < 0.22 {
+                window.request_animation_frame();
+                0.28 + 0.72 * smoothstep(0.0, 0.20, e)
+            } else {
+                self.view_mode_changed_at = None;
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let days_elapsed = if reduce {
+            None
+        } else if let Some(at) = self.days_changed_at {
+            let e = at.elapsed().as_secs_f32();
+            if e < 0.42 {
+                window.request_animation_frame();
+                Some(e)
+            } else {
+                self.days_changed_at = None;
+                None
+            }
+        } else {
+            None
+        };
 
         let peeked_event: Option<(CalendarEvent, NaiveDate)> =
             self.agenda_peek.as_ref().and_then(|(id, day)| {
@@ -59,9 +90,10 @@ impl Day0App {
         let peek_elapsed = self
             .agenda_peek_changed_at
             .map(|t| t.elapsed().as_secs_f32());
-        if !cx.reduce_motion() && peek_elapsed.is_some_and(|e| e < 0.45) {
+        if !reduce && peek_elapsed.is_some_and(|e| e < 0.45) {
             window.request_animation_frame();
         }
+        let zoom_hud_overlay = self.render_zoom_hud_overlay(pal, window, cx);
 
         // 找出今天即将开始的第一场日程（贴 Up Next 珊瑚红小标）
         let today_up_next_id: Option<String> = {
@@ -77,10 +109,13 @@ impl Day0App {
         };
 
         h_flex()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
             .bg(pal.bg_window)
+            .opacity(mode_reveal_op)
+            .on_scroll(cx.listener(Self::handle_calendar_scroll))
             .child(
                 div()
                     .id("agenda-scroll")
@@ -95,10 +130,11 @@ impl Day0App {
                             .px_6()
                             .py_5()
                             .gap_6()
+                            .on_scroll(cx.listener(Self::handle_calendar_scroll))
                             .children({
                                 let mut sections: Vec<AnyElement> = Vec::with_capacity(days.len());
                                 for (d_idx, day) in days.into_iter().enumerate() {
-                                    sections.push(self.render_agenda_day_section(
+                                    let sec = self.render_agenda_day_section(
                                         day,
                                         d_idx,
                                         &visible_events,
@@ -107,12 +143,32 @@ impl Day0App {
                                         txt,
                                         pal,
                                         cx,
-                                    ));
+                                    );
+                                    if let Some(el_t) = days_elapsed {
+                                        let (dy, op) = cascade_in(
+                                            Some(el_t),
+                                            d_idx.min(6),
+                                            0.028,
+                                            8.0,
+                                            reduce,
+                                        );
+                                        sections.push(
+                                            div()
+                                                .relative()
+                                                .top(px(dy))
+                                                .opacity(op)
+                                                .child(sec)
+                                                .into_any_element(),
+                                        );
+                                    } else {
+                                        sections.push(sec);
+                                    }
                                 }
                                 sections
                             }),
                     ),
             )
+            .when_some(zoom_hud_overlay, |el, hud| el.child(hud))
             .when(peek_w > 0.5, |el| {
                 el.child(self.render_agenda_peek_panel(
                     peeked_event.as_ref(),

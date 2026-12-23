@@ -735,9 +735,7 @@ impl Day0App {
                                     pal.text_secondary
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.prefs.view_mode = mode;
-                                    this.store.save_prefs(&this.prefs);
-                                    cx.notify();
+                                    this.set_view_mode(mode, cx);
                                 }))
                                 .child(label)
                         }),

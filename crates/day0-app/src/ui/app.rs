@@ -3,10 +3,11 @@ use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{Datelike, Duration, Local, NaiveDate, Timelike};
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, div, img, point, prelude::FluentBuilder, px, relative,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, img,
+    point, prelude::FluentBuilder, px, relative,
 };
 use gpui_base::spring;
 use gpui_component::{
@@ -39,7 +40,10 @@ use crate::ui::drag::{AUTO_SCROLL_EDGE_PX, BoundsTracker, DragKind, DragSession}
 use crate::ui::editor::EventDraft;
 use crate::ui::i18n::UiText;
 use crate::ui::liquid_pill::{CardFlowAnimator, LiquidPillState};
-use crate::ui::motion::{NumericRollBank, SPRING_CONTROL, SPRING_OVER, SPRING_PANEL, SPRING_REEL};
+use crate::ui::motion::{
+    NumericRollBank, SPRING_CONTROL, SPRING_OVER, SPRING_PANEL, SPRING_REEL, estimate_pill_width,
+    smoothstep,
+};
 use crate::ui::nl_composer::{
     NlMode, rewrite_buffer_phrase, rewrite_duration_phrase, rewrite_soft_cue,
 };
@@ -47,9 +51,20 @@ use crate::ui::settings_menu::DENSITY_PRESETS;
 use crate::ui::settings_window::{PREFS_OPEN_SPRING, SettingsTab};
 
 pub(crate) const TIME_GUTTER_W: f32 = 58.0;
-const DAY_SPAN_OPTIONS: [usize; 6] = [1, 3, 5, 7, 8, 14];
-const MIN_HOUR_HEIGHT: f32 = 42.0;
-const MAX_HOUR_HEIGHT: f32 = 92.0;
+pub(crate) const DAY_SPAN_OPTIONS: [usize; 6] = [1, 3, 5, 7, 8, 14];
+pub(crate) const DEFAULT_HOUR_HEIGHT: f32 = 62.0;
+pub(crate) const MIN_HOUR_HEIGHT: f32 = 32.0;
+pub(crate) const MAX_HOUR_HEIGHT: f32 = 112.0;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ZoomHudState {
+    pub is_density: bool,
+    pub label: String,
+    pub numeric_val: i32,
+    pub shown_at: Instant,
+    pub edge_bump_at: Option<Instant>,
+    pub edge_bump_dir: f32,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RulerDrag {
@@ -108,6 +123,19 @@ pub struct Day0App {
     pub(crate) numeric_rolls: NumericRollBank,
     /// 当前帧平滑弹簧渲染中的每小时高度（驱动网格线、红线、红胶囊与卡片 1:1 同步缩放）
     pub(crate) rendered_hour_h: f32,
+    /// Ctrl+滚轮缩放密度时的指针纵坐标锚点（相对网格视口顶边；滑块/预设时为 None 居中锚定）
+    pub(crate) zoom_anchor_y: Option<f32>,
+    /// Alt+滚轮切换天数时的平滑累积器（兼容离散滚轮与精密触控板，防连跳）
+    pub(crate) alt_wheel_accum: f32,
+    pub(crate) alt_wheel_last_at: Option<Instant>,
+    /// 防抖落盘代次（连续滚轮缩放仅在停手 260ms 后写盘一次，零 IO 抖动）
+    pub(crate) zoom_save_gen: u64,
+    /// 复用手机版右上角轻盈悬浮缩放徽标（`1.2×` 密度 / `5 天` 天数，支持逐位滚字与自动淡隐）
+    pub(crate) zoom_hud: Option<ZoomHudState>,
+    pub(crate) zoom_hud_active: bool,
+    /// 视图模式（网格 ↔ 议程）与天数切换时间戳（驱动轻盈过渡与议程新增日柔入）
+    pub(crate) view_mode_changed_at: Option<Instant>,
+    pub(crate) days_changed_at: Option<Instant>,
     /// 最近一次拉伸时长卡片缓存（用于松手/缩成矮卡时右下角时长胶囊丝滑淡出退场）
     pub(crate) last_resize_pill: Option<(String, NaiveDate, u16)>,
     pub(crate) autoscroll_running: bool,
@@ -190,8 +218,17 @@ impl Day0App {
             if let SliderEvent::Change(val) = event {
                 let next_h = val.start().clamp(MIN_HOUR_HEIGHT, MAX_HOUR_HEIGHT);
                 if (this.prefs.hour_height - next_h).abs() > 0.1 {
+                    this.zoom_anchor_y = None;
                     this.prefs.hour_height = next_h;
-                    this.store.save_prefs(&this.prefs);
+                    this.schedule_prefs_save(cx);
+                    let ratio = (next_h / DEFAULT_HOUR_HEIGHT).clamp(0.4, 2.0);
+                    this.flash_zoom_hud(
+                        true,
+                        format!("{ratio:.1}×"),
+                        (ratio * 10.0).round() as i32,
+                        0.0,
+                        cx,
+                    );
                     cx.notify();
                 }
             }
@@ -330,6 +367,14 @@ impl Day0App {
             liquid_pill: LiquidPillState::default(),
             numeric_rolls: NumericRollBank::default(),
             rendered_hour_h: init_hour_h,
+            zoom_anchor_y: None,
+            alt_wheel_accum: 0.0,
+            alt_wheel_last_at: None,
+            zoom_save_gen: 0,
+            zoom_hud: None,
+            zoom_hud_active: false,
+            view_mode_changed_at: None,
+            days_changed_at: None,
             last_resize_pill: None,
             autoscroll_running: false,
             status_hint: None,
@@ -536,10 +581,19 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) {
         let next_h = DENSITY_PRESETS[idx.min(DENSITY_PRESETS.len() - 1)];
+        self.zoom_anchor_y = None;
         self.prefs.hour_height = next_h;
         self.store.save_prefs(&self.prefs);
         self.zoom_slider
             .update(cx, |s, cx| s.set_value(next_h, window, cx));
+        let ratio = (next_h / DEFAULT_HOUR_HEIGHT).clamp(0.4, 2.0);
+        self.flash_zoom_hud(
+            true,
+            format!("{ratio:.1}×"),
+            (ratio * 10.0).round() as i32,
+            0.0,
+            cx,
+        );
         cx.notify();
     }
 
@@ -586,14 +640,382 @@ impl Day0App {
         self.flash_hint(msg, cx);
     }
 
-    pub(crate) fn set_days_count(&mut self, count: usize, cx: &mut Context<Self>) {
-        self.prefs.days_count = count.clamp(1, 14);
-        self.span_menu_open = false;
+    pub(crate) fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.prefs.view_mode == mode {
+            return;
+        }
+        self.prefs.view_mode = mode;
+        if mode == ViewMode::Agenda {
+            self.nl_mode = NlMode::Idle;
+        }
+        self.view_mode_changed_at = Some(Instant::now());
         self.store.save_prefs(&self.prefs);
-        if self.nl_mode != NlMode::Idle {
-            self.refresh_nl_solver(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_days_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        self.set_days_count_with_hud(count, false, cx);
+    }
+
+    pub(crate) fn set_days_count_with_hud(
+        &mut self,
+        count: usize,
+        show_hud: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = count.clamp(1, 14);
+        let changed = self.prefs.days_count != clamped;
+        self.prefs.days_count = clamped;
+        self.span_menu_open = false;
+        if changed {
+            self.days_changed_at = Some(Instant::now());
+            self.schedule_prefs_save(cx);
+            if self.nl_mode != NlMode::Idle {
+                self.refresh_nl_solver(cx);
+            }
+        }
+        if show_hud {
+            let label = UiText::span_trigger_label(self.prefs.lang, clamped);
+            self.flash_zoom_hud(false, label, clamped as i32, 0.0, cx);
         }
         cx.notify();
+    }
+
+    /// 防抖保存偏好（连续滚轮缩放不阻塞主线程磁盘 IO，停手 260ms 后一次性落盘）。
+    pub(crate) fn schedule_prefs_save(&mut self, cx: &mut Context<Self>) {
+        self.zoom_save_gen = self.zoom_save_gen.wrapping_add(1);
+        let expected_gen = self.zoom_save_gen;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(StdDuration::from_millis(260))
+                .await;
+            let _ = weak.update(cx, |this, _| {
+                if this.zoom_save_gen == expected_gen {
+                    this.store.save_prefs(&this.prefs);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 复用手机版右上角轻盈悬浮缩放徽标（`1.2×` 显示密度 / `5 天` 天数视图，带边界橡皮筋轻弹与自动淡隐）。
+    pub(crate) fn flash_zoom_hud(
+        &mut self,
+        is_density: bool,
+        label: String,
+        numeric_val: i32,
+        edge_dir: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        if self
+            .zoom_hud
+            .as_ref()
+            .is_some_and(|h| h.is_density != is_density)
+        {
+            self.numeric_rolls.reset("zoom-hud-val");
+        }
+        let (edge_bump_at, edge_bump_dir) = if edge_dir.abs() > 0.01 {
+            (Some(now), edge_dir)
+        } else {
+            (None, 0.0)
+        };
+        self.zoom_hud = Some(ZoomHudState {
+            is_density,
+            label,
+            numeric_val,
+            shown_at: now,
+            edge_bump_at,
+            edge_bump_dir,
+        });
+        self.zoom_hud_active = true;
+        let hide_ms = if is_density { 820 } else { 920 };
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(StdDuration::from_millis(hide_ms))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this
+                    .zoom_hud
+                    .as_ref()
+                    .is_some_and(|h| h.shown_at == now)
+                {
+                    this.zoom_hud_active = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 按住 Alt + 滚轮（或快捷档位）沿 `DAY_SPAN_OPTIONS` 平滑切换可见天数：
+    /// `delta_dir > 0`（上滚/放大）聚焦更少天数，`delta_dir < 0`（下滚/缩小）展开更多天数。
+    pub(crate) fn step_days_span(&mut self, delta_dir: i32, cx: &mut Context<Self>) {
+        let cur = self.prefs.days_count.clamp(1, 14);
+        let next = if delta_dir > 0 {
+            DAY_SPAN_OPTIONS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&d| d < cur)
+                .unwrap_or(DAY_SPAN_OPTIONS[0])
+        } else {
+            DAY_SPAN_OPTIONS
+                .iter()
+                .copied()
+                .find(|&d| d > cur)
+                .unwrap_or(DAY_SPAN_OPTIONS[DAY_SPAN_OPTIONS.len() - 1])
+        };
+        if next == cur {
+            let label = UiText::span_trigger_label(self.prefs.lang, cur);
+            self.flash_zoom_hud(false, label, cur as i32, delta_dir as f32, cx);
+            cx.notify();
+            return;
+        }
+        self.set_days_count_with_hud(next, true, cx);
+    }
+
+    /// 按住 Ctrl + 滚轮（或触控板双指捏合）以鼠标指针所在时刻为锚点，指数平滑缩放每日显示密度（32–112 px/h）。
+    pub(crate) fn zoom_density_by_wheel(
+        &mut self,
+        steps: f32,
+        pointer_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prefs.view_mode != ViewMode::Grid || steps.abs() < 0.001 {
+            return;
+        }
+        let vp = self.grid_viewport_bounds.get();
+        let vp_h = f32::from(vp.size.height);
+        if vp_h > 40.0
+            && pointer_pos.y >= vp.origin.y
+            && pointer_pos.y <= vp.origin.y + vp.size.height
+        {
+            self.zoom_anchor_y = Some(f32::from(pointer_pos.y - vp.origin.y).clamp(0.0, vp_h));
+        } else {
+            self.zoom_anchor_y = None;
+        }
+
+        let cur = self.prefs.hour_height;
+        let factor = 1.12_f32.powf(steps.clamp(-4.0, 4.0));
+        let mut raw_next = cur * factor;
+
+        // 复用手机版 1.0× (62 px/h) 轻磁吸卡位：掠过标准密度时自动轻吸贴齐
+        let crossed_default = (cur - DEFAULT_HOUR_HEIGHT) * (raw_next - DEFAULT_HOUR_HEIGHT) < 0.0;
+        if (crossed_default || (raw_next - DEFAULT_HOUR_HEIGHT).abs() <= 2.2)
+            && (cur - DEFAULT_HOUR_HEIGHT).abs() > 0.5
+        {
+            raw_next = DEFAULT_HOUR_HEIGHT;
+        }
+
+        let clamped = raw_next.clamp(MIN_HOUR_HEIGHT, MAX_HOUR_HEIGHT);
+        let edge_dir = if raw_next < MIN_HOUR_HEIGHT - 0.1 && (cur - MIN_HOUR_HEIGHT).abs() < 0.2 {
+            -1.0
+        } else if raw_next > MAX_HOUR_HEIGHT + 0.1 && (cur - MAX_HOUR_HEIGHT).abs() < 0.2 {
+            1.0
+        } else {
+            0.0
+        };
+
+        if (clamped - cur).abs() > 0.05 {
+            self.prefs.hour_height = clamped;
+            self.zoom_slider
+                .update(cx, |s, cx| s.set_value(clamped, window, cx));
+            self.schedule_prefs_save(cx);
+        }
+        let ratio = (clamped / DEFAULT_HOUR_HEIGHT).clamp(0.4, 2.0);
+        self.flash_zoom_hud(
+            true,
+            format!("{ratio:.1}×"),
+            (ratio * 10.0).round() as i32,
+            edge_dir,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 统一拦截日历画布上的修饰键滚轮：
+    /// - `Ctrl + 滚轮`：以指针所在时刻为锚点平滑缩放显示密度（阻断默认纵向滚动）；
+    /// - `Alt + 滚轮`：沿天数档位（1/3/5/7/8/14 天）丝滑拉伸/收缩视图列宽（阻断默认纵向滚动）。
+    pub(crate) fn handle_calendar_scroll(
+        &mut self,
+        ev: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.onboarding_open
+            || self.prefs_window_open
+            || self.draft.is_some()
+            || self.nl_mode == NlMode::Composing
+            || self.drag.is_some()
+        {
+            return;
+        }
+
+        let ctrl = ev.modifiers.control || ev.modifiers.platform;
+        let alt = ev.modifiers.alt;
+        if !ctrl && !alt {
+            return;
+        }
+
+        // 优先拦截并阻止内层滚动容器同步上下滚动
+        cx.stop_propagation();
+
+        let (steps, is_discrete_lines) = match ev.delta {
+            ScrollDelta::Lines(p) => {
+                let raw = if p.y.abs() >= p.x.abs() { p.y } else { p.x };
+                (raw / 3.0, true)
+            }
+            ScrollDelta::Pixels(p) => {
+                let raw = if p.y.abs() >= p.x.abs() {
+                    f32::from(p.y)
+                } else {
+                    f32::from(p.x)
+                };
+                (raw / 48.0, false)
+            }
+        };
+        if steps.abs() < 0.002 {
+            return;
+        }
+
+        if ctrl && !alt {
+            self.zoom_density_by_wheel(steps, ev.position, window, cx);
+        } else if alt && !ctrl {
+            let now = Instant::now();
+            if self
+                .alt_wheel_last_at
+                .is_some_and(|prev| now.duration_since(prev).as_secs_f32() > 0.28)
+            {
+                self.alt_wheel_accum = 0.0;
+            }
+            self.alt_wheel_last_at = Some(now);
+
+            if is_discrete_lines && steps.abs() >= 0.65 {
+                // 标准机械滚轮 1 格即刻响应 1 档，零残余累加防连跳
+                self.alt_wheel_accum = 0.0;
+                self.step_days_span(if steps > 0.0 { 1 } else { -1 }, cx);
+            } else {
+                // 精密触控板 / 无极滚轮平滑累加跨阈步进
+                self.alt_wheel_accum += steps;
+                const THRESH: f32 = 0.78;
+                if self.alt_wheel_accum.abs() >= THRESH {
+                    let dir = if self.alt_wheel_accum > 0.0 { 1 } else { -1 };
+                    self.alt_wheel_accum -= (dir as f32) * THRESH;
+                    self.step_days_span(dir, cx);
+                }
+            }
+        }
+    }
+
+    /// 精密触控板双指捏合手势：直接复刻手机版双指缩放显示密度体验。
+    pub(crate) fn handle_calendar_pinch(
+        &mut self,
+        ev: &PinchEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.onboarding_open
+            || self.prefs_window_open
+            || self.draft.is_some()
+            || self.nl_mode == NlMode::Composing
+            || self.drag.is_some()
+            || ev.delta.abs() < 0.0005
+        {
+            return;
+        }
+        cx.stop_propagation();
+        self.zoom_density_by_wheel(ev.delta * 6.5, ev.position, window, cx);
+    }
+
+    /// 渲染复用自手机版的右上角轻盈悬浮缩放胶囊（`1.2×` 密度 / `5 天` 视图，带逐位滚字与弹簧自适宽）。
+    pub(crate) fn render_zoom_hud_overlay(
+        &mut self,
+        pal: Day0Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let reduce = cx.reduce_motion();
+        let target_vis = if self.zoom_hud_active { 1.0_f32 } else { 0.0_f32 };
+        let hud_vis = if reduce {
+            target_vis
+        } else {
+            spring("day0-zoom-hud-vis", target_vis, SPRING_OVER, window, cx).clamp(0.0, 1.0)
+        };
+        if !self.zoom_hud_active && hud_vis < 0.02 {
+            self.zoom_hud = None;
+            return None;
+        }
+        let hud = self.zoom_hud.clone()?;
+
+        let target_w = (estimate_pill_width(&hud.label, 11.5, 10.0) + 18.0).max(58.0);
+        let pill_w = if reduce {
+            target_w
+        } else {
+            spring("day0-zoom-hud-w", target_w, SPRING_CONTROL, window, cx).max(52.0)
+        };
+
+        let mut bump_x = 0.0_f32;
+        let mut bump_y = 0.0_f32;
+        if !reduce {
+            if let Some(at) = hud.edge_bump_at {
+                let u = (at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+                if u < 1.0 {
+                    window.request_animation_frame();
+                    let kick = (u * std::f32::consts::PI).sin() * (1.0 - u) * 3.5 * hud.edge_bump_dir;
+                    if hud.is_density {
+                        bump_y = -kick;
+                    } else {
+                        bump_x = kick;
+                    }
+                }
+            }
+        }
+
+        let drop_y = (1.0 - hud_vis) * -6.0;
+        let icon_name = if hud.is_density {
+            IconName::ChevronsUpDown
+        } else {
+            IconName::Columns3
+        };
+        let rolled_val = self.numeric_rolls.render(
+            "zoom-hud-val",
+            &hud.label,
+            hud.numeric_val,
+            11.5,
+            16.0,
+            FontWeight::SEMIBOLD,
+            pal.bg_window,
+            reduce,
+            window,
+        );
+
+        Some(
+            div()
+                .absolute()
+                .top(px(10.0 + drop_y + bump_y))
+                .right(px((14.0 - bump_x).max(6.0)))
+                .w(px(pill_w))
+                .h(px(26.0))
+                .px_2p5()
+                .rounded(px(999.0))
+                .bg(pal.text_primary.alpha(0.92))
+                .shadow_md()
+                .opacity(smoothstep(0.0, 0.78, hud_vis))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .child(
+                    Icon::new(icon_name)
+                        .size(px(12.5))
+                        .text_color(pal.bg_window.alpha(0.84)),
+                )
+                .child(rolled_val)
+                .into_any_element(),
+        )
     }
 
     fn shift_window(&mut self, delta: i64, cx: &mut Context<Self>) {
@@ -1969,11 +2391,11 @@ impl Day0App {
                 self.store.save_prefs(&self.prefs);
                 cx.notify();
             }
-            "1" => self.set_days_count(1, cx),
-            "3" => self.set_days_count(3, cx),
-            "5" => self.set_days_count(5, cx),
-            "7" => self.set_days_count(7, cx),
-            "8" => self.set_days_count(8, cx),
+            "1" => self.set_days_count_with_hud(1, true, cx),
+            "3" => self.set_days_count_with_hud(3, true, cx),
+            "5" => self.set_days_count_with_hud(5, true, cx),
+            "7" => self.set_days_count_with_hud(7, true, cx),
+            "8" => self.set_days_count_with_hud(8, true, cx),
             _ => {}
         }
     }
@@ -2274,9 +2696,7 @@ impl Day0App {
                             .justify_center()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.prefs.view_mode = ViewMode::Grid;
-                                this.store.save_prefs(&this.prefs);
-                                cx.notify();
+                                this.set_view_mode(ViewMode::Grid, cx);
                             }))
                             .child(
                                 Icon::new(IconName::Columns3)
@@ -2299,10 +2719,7 @@ impl Day0App {
                             .justify_center()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.prefs.view_mode = ViewMode::Agenda;
-                                this.nl_mode = NlMode::Idle;
-                                this.store.save_prefs(&this.prefs);
-                                cx.notify();
+                                this.set_view_mode(ViewMode::Agenda, cx);
                             }))
                             .child(
                                 Icon::new(IconName::List)
@@ -2388,22 +2805,52 @@ impl Day0App {
                                     ),
                             ),
                     )
-                    .child(
+                    .child({
+                        let reduce = cx.reduce_motion();
+                        let span_label = UiText::span_trigger_label(lang, self.prefs.days_count);
+                        let target_trig_w = (estimate_pill_width(&span_label, 12.0, 10.0) + 17.0).max(58.0);
+                        let trig_w = if reduce {
+                            target_trig_w
+                        } else {
+                            spring(
+                                "day0-span-trigger-w",
+                                target_trig_w,
+                                SPRING_CONTROL,
+                                window,
+                                cx,
+                            )
+                            .max(54.0)
+                        };
+                        let rolled_span = self.numeric_rolls.render(
+                            "toolbar-days-span",
+                            &span_label,
+                            self.prefs.days_count as i32,
+                            12.0,
+                            16.0,
+                            FontWeight::MEDIUM,
+                            pal.text_primary,
+                            reduce,
+                            window,
+                        );
                         div()
                             .id("days-span-trigger")
+                            .w(px(trig_w))
                             .h(px(28.0))
                             .px_2p5()
                             .rounded(px(999.0))
                             .bg(pal.bg_pill)
                             .border_1()
-                            .border_color(pal.border)
+                            .border_color(if self.span_menu_open {
+                                pal.today_badge_bg.alpha(0.55)
+                            } else {
+                                pal.border
+                            })
+                            .overflow_hidden()
                             .flex()
                             .items_center()
+                            .justify_center()
                             .gap_1()
                             .cursor_pointer()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(pal.text_primary)
                             .hover(|s| s.bg(pal.bg_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.span_menu_open = !this.span_menu_open;
@@ -2415,13 +2862,17 @@ impl Day0App {
                                 }
                                 cx.notify();
                             }))
-                            .child(UiText::span_trigger_label(lang, self.prefs.days_count))
+                            .child(rolled_span)
                             .child(
                                 Icon::new(IconName::ChevronDown)
                                     .xsmall()
-                                    .text_color(pal.text_muted),
-                            ),
-                    )
+                                    .text_color(if self.span_menu_open {
+                                        pal.today_badge_bg
+                                    } else {
+                                        pal.text_muted
+                                    }),
+                            )
+                    })
                     .child(
                         h_flex()
                             .h(px(28.0))
@@ -2460,26 +2911,27 @@ impl Day0App {
         let slide_y = if reduce {
             0.0
         } else {
-            (1.0 - open_t.clamp(0.0, 1.0)) * -6.0
+            (1.0 - open_t.clamp(0.0, 1.0)) * -8.0
         };
         let opacity = if reduce {
-            1.0
+            if self.span_menu_open { 1.0 } else { 0.0 }
         } else {
-            open_t.clamp(0.15, 1.0)
+            smoothstep(0.0, 0.85, open_t.clamp(0.0, 1.0))
         };
 
         div()
             .id("span-menu-backdrop")
             .absolute()
             .inset_0()
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.span_menu_open = false;
-                    cx.notify();
-                }),
-            )
+            .when(self.span_menu_open, |el| {
+                el.occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.span_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+            })
             .child(
                 div()
                     .id("span-menu-card")
@@ -2494,8 +2946,10 @@ impl Day0App {
                     .border_color(pal.border)
                     .shadow_lg()
                     .opacity(opacity)
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(self.span_menu_open, |el| {
+                        el.occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    })
                     .child(
                         div()
                             .relative()
@@ -2534,7 +2988,7 @@ impl Day0App {
                                             }
                                         }))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_days_count(n, cx);
+                                            this.set_days_count_with_hud(n, true, cx);
                                         }))
                                         .child(label)
                                         .when(active, |el| {
@@ -2688,7 +3142,7 @@ impl Render for Day0App {
                         ),
                 )
             })
-            .when(self.span_menu_open, |el| {
+            .when(self.span_menu_open || span_open_t > 0.03, |el| {
                 el.child(self.render_span_menu(span_open_t, pal, window, cx))
             })
             .when(self.settings_open, |el| {
