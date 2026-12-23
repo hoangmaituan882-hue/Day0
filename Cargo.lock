@@ -944,6 +944,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "day0-core",
+ "embed-resource",
  "gpui",
  "gpui-base",
  "gpui-component",

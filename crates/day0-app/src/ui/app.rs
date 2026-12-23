@@ -6,7 +6,7 @@ use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
     Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, div, point, prelude::FluentBuilder, px, relative,
+    Window, div, img, point, prelude::FluentBuilder, px, relative,
 };
 use gpui_base::spring;
 use gpui_component::{
@@ -33,6 +33,7 @@ use day0_core::nlp::{
 };
 use day0_core::storage::{Day0Store, db_file_path};
 
+use crate::assets::APP_ICON_ASSET;
 use crate::palette::Day0Palette;
 use crate::ui::drag::{AUTO_SCROLL_EDGE_PX, BoundsTracker, DragKind, DragSession};
 use crate::ui::editor::EventDraft;
@@ -76,6 +77,12 @@ pub struct Day0App {
     pub(crate) prefs_tab_at: Option<Instant>,
     pub(crate) prefs_offset: Point<Pixels>,
     pub(crate) prefs_drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// 首次启动开场动画与新手引导（支持设置页随时重播）
+    pub(crate) onboarding_open: bool,
+    pub(crate) onboarding_step: u8,
+    pub(crate) onboarding_started_at: Option<Instant>,
+    pub(crate) onboarding_step_at: Option<Instant>,
+    pub(crate) onboarding_closing_at: Option<Instant>,
     pub(crate) lang_reel_open: bool,
     pub(crate) lang_reel_hover: usize,
     pub(crate) shortcuts_expanded: bool,
@@ -273,6 +280,8 @@ impl Day0App {
         let init_nl_spec = parse_nl_schedule("", today, prefs.lang);
 
         let init_hour_h = prefs.hour_height;
+        let show_onboarding = !prefs.has_completed_onboarding;
+        let onboard_now = show_onboarding.then(Instant::now);
         Self {
             store,
             events,
@@ -292,6 +301,11 @@ impl Day0App {
             prefs_tab_at: None,
             prefs_offset: point(px(0.0), px(0.0)),
             prefs_drag: None,
+            onboarding_open: show_onboarding,
+            onboarding_step: 0,
+            onboarding_started_at: onboard_now,
+            onboarding_step_at: onboard_now,
+            onboarding_closing_at: None,
             lang_reel_open: false,
             lang_reel_hover: 0,
             shortcuts_expanded: false,
@@ -568,7 +582,7 @@ impl Day0App {
         self.flash_hint(msg, cx);
     }
 
-    fn set_days_count(&mut self, count: usize, cx: &mut Context<Self>) {
+    pub(crate) fn set_days_count(&mut self, count: usize, cx: &mut Context<Self>) {
         self.prefs.days_count = count.clamp(1, 14);
         self.span_menu_open = false;
         self.store.save_prefs(&self.prefs);
@@ -1839,6 +1853,25 @@ impl Day0App {
     // ───────────────────────── 键盘快捷键 ─────────────────────────
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding_open {
+            match ev.keystroke.key.as_str() {
+                "escape" => self.finish_onboarding(cx),
+                "enter" | "right" => {
+                    if self.onboarding_step < 2 {
+                        self.set_onboarding_step(self.onboarding_step + 1, cx);
+                    } else {
+                        self.finish_onboarding(cx);
+                    }
+                }
+                "left" => {
+                    if self.onboarding_step > 0 {
+                        self.set_onboarding_step(self.onboarding_step - 1, cx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if ev.keystroke.key == "escape" {
             if self.drag.is_some() {
                 self.cancel_drag(cx);
@@ -2023,12 +2056,23 @@ impl Day0App {
                                     }),
                             )
                             .child(
-                                div()
+                                h_flex()
                                     .ml_1()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(pal.text_muted)
-                                    .child("Day0"),
+                                    .items_center()
+                                    .gap(px(5.5))
+                                    .child(
+                                        img(APP_ICON_ASSET)
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(pal.text_muted)
+                                            .child("Day0"),
+                                    ),
                             ),
                     )
                     .child(
@@ -2570,6 +2614,7 @@ impl Render for Day0App {
         let draft_clone = self.draft.clone();
         let active_cursor = self.drag.as_ref().and_then(DragSession::active_cursor);
         let todo_ghost = self.render_floating_todo_ghost(pal);
+        let onboarding_overlay = self.render_onboarding_overlay(pal, window, cx);
 
         div()
             .relative()
@@ -2658,6 +2703,7 @@ impl Render for Day0App {
             .when(self.nl_mode == NlMode::Composing, |el| {
                 el.child(self.render_nl_composer_modal(nl_open_t, pal, window, cx))
             })
+            .when_some(onboarding_overlay, |el, ob| el.child(ob))
             .when_some(self.status_hint.clone(), |el, msg| {
                 el.child(
                     div()

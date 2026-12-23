@@ -1,6 +1,6 @@
 use gpui::{
     AnyElement, Context, CursorStyle, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, div,
+    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, div, img,
     prelude::FluentBuilder, px, relative, rgb,
 };
 use gpui_base::spring;
@@ -10,6 +10,7 @@ use gpui_kit_assets::IconName;
 use day0_core::model::{AppLang, CalendarColor, CardStyle, ViewMode};
 use day0_core::storage::db_file_path;
 
+use crate::assets::APP_ICON_ASSET;
 use crate::palette::Day0Palette;
 use crate::ui::app::Day0App;
 use crate::ui::i18n::UiText;
@@ -594,6 +595,38 @@ impl Day0App {
                             )
                     })),
             ))
+            .child(self.pref_row(
+                txt.pref_onboarding,
+                2,
+                elapsed,
+                reduce,
+                pal,
+                h_flex().child(
+                    div()
+                        .id("prefs-replay-onboarding")
+                        .h(px(28.0))
+                        .px_3()
+                        .rounded(px(8.0))
+                        .bg(pill_bg)
+                        .hover(|s| s.bg(pal.bg_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .font_medium()
+                        .text_color(pal.text_primary)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.replay_onboarding(cx);
+                        }))
+                        .child(
+                            Icon::new(IconName::Play)
+                                .size(px(12.0))
+                                .text_color(pal.today_badge_bg),
+                        )
+                        .child(txt.pref_replay_onboarding),
+                ),
+            ))
             .into_any_element()
     }
 
@@ -1171,11 +1204,18 @@ impl Day0App {
                 elapsed,
                 reduce,
                 pal,
-                div()
-                    .pt(px(4.0))
-                    .text_xs()
-                    .text_color(pal.text_secondary)
-                    .child("Day0 0.1.0"),
+                h_flex()
+                    .pt(px(2.0))
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(img(APP_ICON_ASSET).w(px(20.0)).h(px(20.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(pal.text_secondary)
+                            .child("Day0 0.1.0"),
+                    ),
             ))
             .into_any_element()
     }

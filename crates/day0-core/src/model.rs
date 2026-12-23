@@ -262,6 +262,8 @@ pub struct AppPrefs {
     pub lang: AppLang,
     #[serde(default)]
     pub card_style: CardStyle,
+    #[serde(default)]
+    pub has_completed_onboarding: bool,
 }
 
 impl Default for AppPrefs {
@@ -277,6 +279,7 @@ impl Default for AppPrefs {
             show_lunar: false,
             lang: AppLang::Zh,
             card_style: CardStyle::Classic,
+            has_completed_onboarding: false,
         }
     }
 }

@@ -5,9 +5,15 @@ use gpui_kit_assets::{Assets, IconName, icon_assets};
 
 // 按需静态嵌入 Day0 实际用到的 Lucide 图标（替代全量 1600+ SVG 的 AllAssets），
 // 显著加快链接速度并缩小最终单二进制体积与常驻只读内存。
+/// 内嵌高分辨率 macOS 风格 Day0 应用图标（256×256 透明超椭圆 PNG，供开场动画、标题栏与设置页零延迟渲染）。
+pub const APP_ICON_ASSET: &str = "brand/day0-icon.png";
+const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/day0-icon.png");
+
 icon_assets!(
     Day0Icons,
     [
+        ArrowLeft,
+        ArrowRight,
         ArrowUp,
         BookOpen,
         Briefcase,
@@ -45,12 +51,15 @@ icon_assets!(
         MoveHorizontal,
         Music,
         PanelLeft,
+        Palette,
         PartyPopper,
         Pencil,
         Plane,
+        Play,
         Plus,
         Redo2,
         Repeat2,
+        RotateCcw,
         Scissors,
         Settings,
         ShoppingBag,
@@ -191,6 +200,9 @@ pub struct Day0Assets;
 
 impl AssetSource for Day0Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == APP_ICON_ASSET {
+            return Ok(Some(Cow::Borrowed(APP_ICON_BYTES)));
+        }
         if let Some(data) = Day0Icons.load(path)? {
             return Ok(Some(data));
         }

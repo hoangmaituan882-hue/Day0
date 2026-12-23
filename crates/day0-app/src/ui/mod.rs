@@ -7,6 +7,7 @@ pub mod i18n;
 pub mod liquid_pill;
 pub mod motion;
 pub mod nl_composer;
+pub mod onboarding;
 pub mod popover;
 pub mod settings_menu;
 pub mod settings_window;
