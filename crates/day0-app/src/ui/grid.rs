@@ -40,6 +40,106 @@ struct AnimatedPlacedBlock {
     height: f32,
     is_active_drag: bool,
     show_resize_dur: bool,
+    dur_pill_fits: bool,
+}
+
+/// 精确校验卡片右下角极简时长胶囊是否存在零遮挡留白空间：
+/// - 必须同时满足横宽余量（窄列卡胶囊不占满底宽）及所有折行标题文字下方留白（绝不盖住文字）。
+fn resize_dur_pill_fits(
+    event: &CalendarEvent,
+    card_w: f32,
+    card_h: f32,
+    pill_w: f32,
+    solid_style: bool,
+    vertical_gap: f32,
+) -> bool {
+    if card_w < pill_w + 18.0 {
+        return false;
+    }
+
+    let is_todo_block = event.todo_id.is_some();
+    let is_virtual = event.id == VIRTUAL_DRAG_ID;
+    let recurring = event.recurrence.is_recurring();
+
+    let text_avail_w = if solid_style {
+        let auto_icon = if is_todo_block {
+            event.icon.as_deref().and_then(event_icon_by_key)
+        } else {
+            resolve_event_icon(event.icon.as_deref(), &event.title)
+        };
+        let chk_w = if is_todo_block && !is_virtual { 18.0 } else { 0.0 };
+        let icon_w = if auto_icon.is_some() { 17.5 } else { 0.0 };
+        let rec_w = if recurring { 15.5 } else { 0.0 };
+        (card_w - 15.0 - chk_w - icon_w - rec_w).max(12.0)
+    } else {
+        let custom_icon = event.icon.as_deref().and_then(event_icon_by_key);
+        let chk_w = if is_todo_block && !is_virtual { 17.0 } else { 0.0 };
+        let icon_w = if custom_icon.is_some() { 16.0 } else { 0.0 };
+        (card_w - 18.0 - chk_w - icon_w).max(12.0)
+    };
+
+    let char_w = |ch: char| -> f32 {
+        if ch == ' ' {
+            3.8
+        } else if ch.is_ascii() {
+            7.2
+        } else {
+            12.4
+        }
+    };
+    let mut lines = 1usize;
+    let mut line_w = 0.0_f32;
+    let mut chars = event.title.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\n' {
+            lines += 1;
+            line_w = 0.0;
+            continue;
+        }
+        if ch == ' ' {
+            line_w += char_w(' ');
+            continue;
+        }
+        // 连续 ASCII 单词按整体换行（与 DirectWrite 英文折行一致），CJK 逐字折行
+        if ch.is_ascii() {
+            let mut word_w = char_w(ch);
+            while let Some(&nc) = chars.peek() {
+                if nc.is_ascii() && nc != ' ' && nc != '\n' {
+                    word_w += char_w(nc);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if line_w > 0.0 && line_w + word_w > text_avail_w {
+                lines += 1;
+                line_w = 0.0;
+            }
+            if word_w > text_avail_w {
+                let extra = ((word_w / text_avail_w).ceil() as usize).saturating_sub(1);
+                lines += extra;
+                line_w = word_w - (extra as f32) * text_avail_w;
+            } else {
+                line_w += word_w;
+            }
+        } else {
+            let cw = char_w(ch);
+            if line_w > 0.0 && line_w + cw > text_avail_w {
+                lines += 1;
+                line_w = cw;
+            } else {
+                line_w += cw;
+            }
+        }
+    }
+
+    let content_bottom = if solid_style {
+        5.5 + (lines as f32) * 15.5
+    } else {
+        20.0 + (lines as f32) * 15.5
+    };
+    // 右下角胶囊高 17px + 底距 4.5px = 21.5px，叠加与末行文字之间的安全留白 vertical_gap
+    card_h >= content_bottom + 21.5 + vertical_gap
 }
 
 #[derive(Clone, Copy)]
@@ -335,7 +435,7 @@ impl Day0App {
                 let target_left = block.sub_col as f32 / block.sub_cols.max(1) as f32;
                 let target_width = 1.0 / block.sub_cols.max(1) as f32;
 
-                let (anim_l, anim_w, anim_t, anim_h, is_active) = match &block.kind {
+                let (anim_l, anim_w, anim_t, anim_h, is_active, dur_pill_fits) = match &block.kind {
                     GridBlockKind::Event { event } => {
                         let is_active = active_timed_id.as_deref() == Some(event.id.as_str())
                             && active_timed_day == Some(day);
@@ -355,10 +455,16 @@ impl Day0App {
                         let card_pad_x = if solid_style { 2.0 } else { 2.5 };
                         let card_left_x =
                             TIME_GUTTER_W + col_idx as f32 * col_w + l * col_w + card_pad_x;
+                        let card_w = (w * col_w - card_pad_x * 2.0).max(0.0);
+                        let dur = event.end_min.saturating_sub(event.start_min).max(15);
+                        let est_pill_w =
+                            estimate_pill_width(&format_duration_short(dur), 10.0, 6.0);
+                        let fits_active =
+                            resize_dur_pill_fits(event, card_w, h, est_pill_w, solid_style, 6.0);
+                        let fits_render =
+                            resize_dur_pill_fits(event, card_w, h, est_pill_w, solid_style, 2.0);
                         if is_active {
-                            let min_dur_h = if solid_style { 48.0 } else { 52.0 };
-                            if show_resize_dur && h >= min_dur_h {
-                                let dur = event.end_min.saturating_sub(event.start_min).max(15);
+                            if show_resize_dur && fits_active {
                                 active_resize_pill = Some((event.id.clone(), day, dur));
                             }
                             let anchor_min = if is_resize_bottom {
@@ -396,10 +502,10 @@ impl Day0App {
                                 is_bottom: retract_was_bottom,
                             });
                         }
-                        (l, w, t, h, is_active)
+                        (l, w, t, h, is_active, fits_render)
                     }
                     GridBlockKind::Cluster { .. } => {
-                        (target_left, target_width, raw_top, raw_h, false)
+                        (target_left, target_width, raw_top, raw_h, false, false)
                     }
                 };
 
@@ -412,6 +518,7 @@ impl Day0App {
                         height: anim_h,
                         is_active_drag: is_active,
                         show_resize_dur: is_active && show_resize_dur,
+                        dur_pill_fits,
                     },
                 ));
             }
@@ -1280,7 +1387,7 @@ impl Day0App {
                 let pill_dur_text = format_duration_short(pill_dur_mins);
                 let show_animated_dur_pill = resize_pill_anim.vis > 0.02
                     && (show_resize_dur || is_resize_pill_owner)
-                    && height >= if solid { 44.0 } else { 48.0 };
+                    && anim.dur_pill_fits;
                 let dur_pill_float_y = (1.0 - resize_pill_anim.vis) * 4.0;
                 // 柔和卡片顶行始终保持纯粹起止时刻，不被时长后缀撑爆截断；时长统一浮现于右下角
                 let time_label = if compact {

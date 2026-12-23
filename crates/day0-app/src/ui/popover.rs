@@ -522,7 +522,7 @@ impl Day0App {
                                     ),
                             ),
                     )
-                    // ─── 2. 左侧可点击彩色图标钮 + 大字标题直输 + 零抽搐内联图标选择器 ───
+                    // ─── 2. 内联图标徽标 + 标题直输（贴合行内表情/图标输入感）+ 零抽搐图标选择器 ───
                     .child(
                         v_flex()
                             .relative()
@@ -531,37 +531,55 @@ impl Day0App {
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap_2p5()
+                                    .gap(px(6.0))
                                     .pb_2()
                                     .border_b_1()
                                     .border_color(pal.grid_line)
-                                    .child(
+                                    .child({
+                                        let has_icon = resolved_icon.is_some();
+                                        let chip_bg = if has_icon {
+                                            cc_sel.bg
+                                        } else if solid_style {
+                                            cc_sel.bg.alpha(if dark { 0.28 } else { 0.34 })
+                                        } else {
+                                            cc_sel.bg.alpha(if dark { 0.55 } else { 0.72 })
+                                        };
+                                        let chip_hover_bg = if has_icon {
+                                            cc_sel.bg
+                                        } else if solid_style {
+                                            cc_sel.bg.alpha(if dark { 0.52 } else { 0.62 })
+                                        } else {
+                                            cc_sel.bg_hover
+                                        };
                                         div()
                                             .id("ed-icon-trigger")
-                                            .w(px(30.0))
-                                            .h(px(30.0))
-                                            .rounded(px(9.0))
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(6.5))
                                             .flex_shrink_0()
-                                            .bg(cc_sel.bg)
+                                            .bg(chip_bg)
                                             .border_1()
                                             .border_color(if icon_picker_open {
-                                                pal.today_badge_bg.alpha(0.68)
-                                            } else if solid_style {
-                                                gpui::transparent_black()
+                                                pal.today_badge_bg.alpha(0.75)
+                                            } else if !has_icon && !solid_style {
+                                                cc_sel.border.alpha(0.55)
                                             } else {
-                                                cc_sel.border.alpha(0.75)
+                                                gpui::transparent_black()
                                             })
-                                            .hover(|s| {
+                                            .hover(move |s| {
                                                 if icon_picker_open {
                                                     s
                                                 } else {
-                                                    s.shadow_xs()
+                                                    s.bg(chip_hover_bg)
                                                 }
                                             })
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.popover_icon_picker =
                                                     !this.popover_icon_picker;
@@ -577,26 +595,31 @@ impl Day0App {
                                             }))
                                             .child(match resolved_icon {
                                                 Some(ic) => Icon::new(ic)
-                                                    .size(px(15.0))
+                                                    .size(px(13.5))
                                                     .text_color(if solid_style {
                                                         cc_sel.title
                                                     } else {
                                                         cc_sel.bar
                                                     }),
                                                 None => Icon::new(IconName::Sparkles)
-                                                    .size(px(13.5))
-                                                    .text_color(if solid_style {
-                                                        cc_sel.title.alpha(0.45)
+                                                    .size(px(12.5))
+                                                    .text_color(if draft.icon.as_deref() == Some("") {
+                                                        pal.text_muted.alpha(0.7)
+                                                    } else if solid_style {
+                                                        cc_sel.title.alpha(0.68)
                                                     } else {
-                                                        cc_sel.bar.alpha(0.55)
+                                                        cc_sel.bar.alpha(0.75)
                                                     }),
-                                            }),
-                                    )
+                                            })
+                                    })
                                     .child(
                                         div().flex_1().min_w_0().child(
                                             Input::new(&self.draft_title_input)
                                                 .appearance(false)
-                                                .large(),
+                                                .large()
+                                                .px_0()
+                                                .py_0()
+                                                .h(px(30.0)),
                                         ),
                                     ),
                             )
