@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::{Datelike, Duration, NaiveDate};
 use gpui::{
     AnyElement, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -18,7 +20,7 @@ use day0_core::model::{
     format_minutes, weekday_short,
 };
 use day0_core::nlp::SlotCandidate;
-use day0_core::screen_time::ScreenTimeBlock;
+use day0_core::screen_time::{ScreenTimeBlock, ScreenTimeDayData};
 
 use crate::assets::{event_icon_by_key, resolve_event_icon};
 use crate::palette::Day0Palette;
@@ -337,6 +339,7 @@ impl Day0App {
 
     pub(crate) fn render_calendar_grid(
         &mut self,
+        avail_w: f32,
         pal: Day0Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -444,7 +447,7 @@ impl Day0App {
             spring("day0-allday-h", target_all_day_h, SPRING_CONTROL, window, cx).max(32.0)
         };
         let dt = self.card_flow.next_dt();
-        let content_w = f32::from(self.grid_content_bounds.get().size.width).max(200.0);
+        let content_w = (avail_w - TIME_GUTTER_W).max(200.0);
         let col_w = content_w / anim_days;
 
         // 网格「对照」模式：按每列真实渲染宽度 `col_w` 平滑分轨（宽列 52% 规划 / 48% 屏幕时间；窄列 `< 120px` 自动收束为右缘律动色带）
@@ -453,11 +456,13 @@ impl Day0App {
             self.prefs.grid_compare_screen_time && self.screen_time.is_connected() && !picking;
         if compare_on {
             if let (Some(&first_d), Some(&last_d)) = (days.first(), days.last()) {
+                let override_dir = self.prefs.clipflow_data_dir.clone();
                 self.screen_time.ensure_days_range(
                     first_d,
                     last_d,
                     self.prefs.screen_time_bucket_mins,
                     self.prefs.lang,
+                    override_dir.as_deref(),
                 );
             }
         }
@@ -735,15 +740,13 @@ impl Day0App {
             )
             .clamp(32.0, 58.0)
         };
-        let per_day_st: Vec<(i64, Vec<ScreenTimeBlock>)> = if show_right_track {
+        let show_now = days.contains(&self.today);
+        let per_day_st: Vec<Option<Arc<ScreenTimeDayData>>> = if show_right_track {
             days.iter()
-                .map(|&d| match self.screen_time.day_data(d) {
-                    Some(dd) => (dd.total_active_ms, dd.blocks.clone()),
-                    None => (0, Vec::new()),
-                })
+                .map(|&d| self.screen_time.day_data(d).cloned())
                 .collect()
         } else {
-            vec![(0, Vec::new()); days.len()]
+            vec![None; days.len()]
         };
         let hover_checklist = if picking {
             self.render_nl_hover_checklist(&days, anim_days, hour_h, pal)
@@ -844,7 +847,11 @@ impl Day0App {
                                         cx.notify();
                                     }));
                                 let st_total_str = if show_right_track {
-                                    let ms = per_day_st.get(idx).map(|(m, _)| *m).unwrap_or(0);
+                                    let ms = per_day_st
+                                        .get(idx)
+                                        .and_then(|o| o.as_ref())
+                                        .map(|d| d.total_active_ms)
+                                        .unwrap_or(0);
                                     if ms > 0 {
                                         Some(format_duration_ms(ms))
                                     } else {
@@ -959,8 +966,8 @@ impl Day0App {
                         div()
                             .id("calendar-grid-scroll")
                             .size_full()
+                            .overflow_y_scroll()
                             .track_scroll(&self.grid_scroll)
-                            .overflow_y_scrollbar()
                             .child(
                                 div()
                                     .relative()
@@ -974,6 +981,7 @@ impl Day0App {
                                         hour_h,
                                         now_top,
                                         pill_fade,
+                                        show_now,
                                         pal,
                                     ))
                                     // 多日列容器（随 `anim_days` 弹簧平滑水平舒展/收缩，采集精确绝对坐标）
@@ -988,7 +996,7 @@ impl Day0App {
                                             .children({
                                                 let mut cols: Vec<AnyElement> =
                                                     Vec::with_capacity(days.len());
-                                                for (col_idx, ((&day, placed), (_, st_blocks))) in days
+                                                for (col_idx, ((&day, placed), st_day)) in days
                                                     .iter()
                                                     .zip(per_day_blocks.into_iter())
                                                     .zip(per_day_st.into_iter())
@@ -1021,7 +1029,7 @@ impl Day0App {
                                                         right_track_alpha,
                                                         show_right_track,
                                                         ribbon_mode,
-                                                        st_blocks,
+                                                        st_day,
                                                         pal,
                                                         window,
                                                         cx,
@@ -1036,6 +1044,7 @@ impl Day0App {
                                     .when_some(liquid_overlay, |el, ov| el.child(ov)),
                             ),
                     )
+                    .vertical_scrollbar(&self.grid_scroll)
                     // 复用手机版右上角轻盈悬浮缩放胶囊（`1.2×` 密度 / `5 天` 天数，不遮挡待办抽屉）
                     .when_some(zoom_hud_overlay, |el, hud| el.child(hud)),
             )
@@ -1046,6 +1055,7 @@ impl Day0App {
         hour_h: f32,
         now_top: f32,
         pill_fade: Option<(f32, f32)>,
+        show_now: bool,
         pal: Day0Palette,
     ) -> impl IntoElement {
         let now_alpha = if let Some((py, presence)) = pill_fade {
@@ -1063,8 +1073,12 @@ impl Day0App {
             .flex_shrink_0()
             .children((0..24).map(|h| {
                 let y = h as f32 * hour_h;
-                // 靠近当前时刻红色胶囊（如 0:49 紧邻 1:00）自动柔和淡避，避免红胶囊压住整点数字
-                let now_prox = (((y - now_top).abs() - 8.0) / 11.0).clamp(0.0, 1.0);
+                // 仅当今日在可见列中时对当前时刻红胶囊邻近整点做柔避，查看历史日保持整点清晰
+                let now_prox = if show_now {
+                    (((y - now_top).abs() - 8.0) / 11.0).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 let pill_alpha = if let Some((py, presence)) = pill_fade {
                     let dy = (y - py).abs();
                     let prox = ((dy - 8.0) / 22.0).clamp(0.0, 1.0);
@@ -1082,25 +1096,27 @@ impl Day0App {
                     .text_color(pal.text_muted)
                     .when(h > 0, |el| el.child(format!("{h}:00")))
             }))
-            // 鲜红色当前时刻胶囊（如 `15:43`）
-            .child(
-                div()
-                    .absolute()
-                    .top(px((now_top - 10.0).max(0.0)))
-                    .left(px(4.0))
-                    .right(px(4.0))
-                    .h(px(20.0))
-                    .rounded(px(999.0))
-                    .opacity(now_alpha)
-                    .bg(pal.now_red)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .font_bold()
-                    .text_color(gpui::white())
-                    .child(format_minutes(self.now_mins)),
-            )
+            // 鲜红色当前时刻胶囊（如 `15:43`），仅当今日可见时显示
+            .when(show_now, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px((now_top - 10.0).max(0.0)))
+                        .left(px(4.0))
+                        .right(px(4.0))
+                        .h(px(20.0))
+                        .rounded(px(999.0))
+                        .opacity(now_alpha)
+                        .bg(pal.now_red)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_bold()
+                        .text_color(gpui::white())
+                        .child(format_minutes(self.now_mins)),
+                )
+            })
     }
 
     fn active_allday_preview(&self, days: &[NaiveDate]) -> Option<AllDaySpan> {
@@ -1356,7 +1372,7 @@ impl Day0App {
         right_track_alpha: f32,
         show_right_track: bool,
         ribbon_mode: bool,
-        st_blocks: Vec<ScreenTimeBlock>,
+        st_day: Option<Arc<ScreenTimeDayData>>,
         pal: Day0Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1437,8 +1453,31 @@ impl Day0App {
                     .border_b_1()
                     .border_color(pal.grid_line)
             }))
-            // 对照模式右轨：屏幕时间真实轨迹（按列宽自适应完整/紧凑/律动色带，点击弹 Hindsight 详卡）
+            // 对照模式右轨：屏幕时间真实轨迹（零深拷贝 Arc 切片，未来日柔和淡化，点击空处可选日并关闭浮卡）
             .when(show_right_track, |el| {
+                let is_future = day > self.today;
+                let blocks_slice: &[ScreenTimeBlock] = st_day
+                    .as_deref()
+                    .map(|d| d.blocks.as_slice())
+                    .unwrap_or(&[]);
+                let st_cards: Vec<AnyElement> = blocks_slice
+                    .iter()
+                    .enumerate()
+                    .map(|(b_idx, blk)| {
+                        let next_s = blocks_slice.get(b_idx + 1).map(|n| n.start_min);
+                        self.render_st_block_card(
+                            blk,
+                            next_s,
+                            b_idx,
+                            col_idx,
+                            hour_h,
+                            right_track_w,
+                            ribbon_mode,
+                            pal,
+                            cx,
+                        )
+                    })
+                    .collect();
                 el.child(
                     div()
                         .id(("st-compare-track", col_idx))
@@ -1447,24 +1486,25 @@ impl Day0App {
                         .bottom_0()
                         .left(relative(planned_frac))
                         .w(relative(right_frac))
-                        .opacity(right_track_alpha)
+                        .opacity(if is_future {
+                            right_track_alpha * 0.45
+                        } else {
+                            right_track_alpha
+                        })
                         .border_l_1()
                         .border_color(pal.grid_line.alpha(0.90))
                         .bg(pal.bg_sidebar.alpha(if self.prefs.dark_mode { 0.24 } else { 0.34 }))
                         .overflow_hidden()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .children(st_blocks.iter().enumerate().map(|(b_idx, blk)| {
-                            self.render_st_block_card(
-                                blk,
-                                b_idx,
-                                col_idx,
-                                hour_h,
-                                right_track_w,
-                                ribbon_mode,
-                                pal,
-                                cx,
-                            )
-                        })),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.selected_date = day;
+                                this.close_screen_time_inspector(cx);
+                                cx.notify();
+                            }),
+                        )
+                        .children(st_cards),
                 )
             })
             // 今日鲜红色当前时间横线（含左端小红点）

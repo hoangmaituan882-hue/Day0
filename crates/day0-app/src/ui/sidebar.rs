@@ -13,7 +13,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use day0_core::lunar::lunar_short_label;
-use day0_core::model::CalendarColor;
+use day0_core::model::{CalendarColor, ScreenTimeRange, ViewMode};
 
 use crate::palette::Day0Palette;
 use crate::ui::app::Day0App;
@@ -149,6 +149,10 @@ impl Day0App {
                                     let is_today = day == self.today;
                                     let is_sel = day == self.selected_date;
                                     let dots = day_dots.get(&day).cloned().unwrap_or_default();
+                                    let has_st_record = (self.prefs.view_mode
+                                        == ViewMode::ScreenTime
+                                        || self.prefs.grid_compare_screen_time)
+                                        && self.screen_time.is_active_day(day);
                                     let lunar = if show_lunar {
                                         Some(lunar_short_label(day, lang))
                                     } else {
@@ -181,6 +185,31 @@ impl Day0App {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.anchor_date = day;
                                             this.selected_date = day;
+                                            this.screen_time.inspected = None;
+                                            this.screen_time.bucket_menu_open = false;
+                                            if day.month() != this.mini_month.month()
+                                                || day.year() != this.mini_month.year()
+                                            {
+                                                this.mini_month = NaiveDate::from_ymd_opt(
+                                                    day.year(),
+                                                    day.month(),
+                                                    1,
+                                                )
+                                                .unwrap_or(day);
+                                            }
+                                            if this.prefs.view_mode == ViewMode::ScreenTime {
+                                                if matches!(
+                                                    this.prefs.screen_time_range,
+                                                    ScreenTimeRange::Month | ScreenTimeRange::Year
+                                                ) {
+                                                    this.set_screen_time_range(
+                                                        ScreenTimeRange::Day,
+                                                        cx,
+                                                    );
+                                                    return;
+                                                }
+                                                this.st_pending_scroll = true;
+                                            }
                                             cx.notify();
                                         }))
                                         .child(
@@ -208,25 +237,70 @@ impl Day0App {
                                                     .child(l),
                                             )
                                         })
-                                        .when(!dots.is_empty() && !show_lunar, |el| {
+                                        .when((!dots.is_empty() || has_st_record) && !show_lunar, |el| {
                                             el.child(
                                                 h_flex()
                                                     .mt(px(1.0))
                                                     .gap(px(2.0))
                                                     .items_center()
                                                     .justify_center()
-                                                    .children(dots.into_iter().map(|col| {
-                                                        let dot_c = if is_today {
-                                                            pal.today_badge_fg.alpha(0.88)
-                                                        } else {
-                                                            pal.card(col, self.prefs.dark_mode).bar
-                                                        };
-                                                        div()
-                                                            .w(px(3.5))
-                                                            .h(px(3.5))
-                                                            .rounded(px(999.0))
-                                                            .bg(dot_c)
-                                                    })),
+                                                    .when(
+                                                        self.prefs.view_mode == ViewMode::ScreenTime
+                                                            && has_st_record,
+                                                        |row| {
+                                                            let st_dot = if is_today {
+                                                                pal.today_badge_fg.alpha(0.92)
+                                                            } else {
+                                                                pal.today_badge_bg
+                                                            };
+                                                            row.child(
+                                                                div()
+                                                                    .w(px(3.5))
+                                                                    .h(px(3.5))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(st_dot),
+                                                            )
+                                                        },
+                                                    )
+                                                    .when(
+                                                        self.prefs.view_mode
+                                                            != ViewMode::ScreenTime,
+                                                        |row| {
+                                                            row.children(dots.into_iter().map(
+                                                                |col| {
+                                                                    let dot_c = if is_today {
+                                                                        pal.today_badge_fg
+                                                                            .alpha(0.88)
+                                                                    } else {
+                                                                        pal.card(
+                                                                            col,
+                                                                            self.prefs.dark_mode,
+                                                                        )
+                                                                        .bar
+                                                                    };
+                                                                    div()
+                                                                        .w(px(3.5))
+                                                                        .h(px(3.5))
+                                                                        .rounded(px(999.0))
+                                                                        .bg(dot_c)
+                                                                },
+                                                            ))
+                                                            .when(has_st_record, |r| {
+                                                                let st_dot = if is_today {
+                                                                    pal.today_badge_fg.alpha(0.75)
+                                                                } else {
+                                                                    gpui::rgb(0x3B82F6).into()
+                                                                };
+                                                                r.child(
+                                                                    div()
+                                                                        .w(px(3.0))
+                                                                        .h(px(3.0))
+                                                                        .rounded(px(999.0))
+                                                                        .bg(st_dot),
+                                                                )
+                                                            })
+                                                        },
+                                                    ),
                                             )
                                         })
                                 }))

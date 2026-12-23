@@ -8,6 +8,6 @@
   "memoryFootprint": "~65–85 MB",
   "description": "纯 Rust GPU 原生极简日历与待办工作台，支持 0ms 离线自然语言排程与双向弹簧缩放，并可只读直连 ClipFlow 屏幕时间在日历中对照复盘。",
   "downloadUrl": "https://github.com/hoangmaituan882-hue/Day0/releases/download/v0.1.0/day0-windows-x86_64.zip",
-  "sizeBytes": 10345660,
-  "sha256": "e3a7967afda290dc7cb1519a990350ae1864713999ffb00769aff08d76ccb3b2"
+  "sizeBytes": 10504613,
+  "sha256": "26d985c42e5a5d7feb9926ebb1c9be70759e2a82977b4eee2d07da825a9a6db1"
 }

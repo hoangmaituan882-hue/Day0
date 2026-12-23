@@ -26,6 +26,9 @@
 ### 2.2 GPUI 0.3 与 Flutter 渲染红线（严格禁止）
 - **禁止依赖 GPUI `overflow_hidden()` 做圆角裁切**：GPUI 0.3 的 `overflow_hidden()` 按**矩形**裁切，不会沿父容器 `rounded(R)` 裁切满宽有底色的子元素（会导致顶部/底部出现 90° 硬直角）。
   - **正确做法**：任何贴边有 `bg(...)` 的子容器必须显式补齐匹配圆角（如外框 `rounded(16)` + `border_1()`，顶栏子容器配 `.rounded_t(px(15.0))`）；顶部 1px 高光条必须左右内缩 `5–6px` 并 `rounded(999)`。
+- **禁止在同一个元素上链式混用 `.track_scroll(&handle).overflow_y_scrollbar()`**：`gpui-component` 的 `overflow_y_scrollbar()` 内部会新建私有 `ScrollHandle` 并覆写 `.id(...)`，导致外部 `handle` 永远锁死在 `(0, 0)`（程序化滚动、指针锚定密度缩放与自动滚至活跃时段全部失效）。
+  - **正确做法**：内层容器写 `.id(...).size_full().overflow_y_scroll().track_scroll(&handle)`，外层 `relative()` 父容器追加 `.vertical_scrollbar(&handle)`；不同视图（如日历网格与屏幕时间轴）必须拆分独立 `ScrollHandle`。
+- **禁止给 PNG 图标靠外层 `div().rounded().overflow_hidden()` 切圆角**：同样受矩形裁切限制，必须把 `.rounded(px(...)).object_fit(ObjectFit::Contain)` 直接写在 `img(...)` 上。
 - **禁止在动态高度抽屉内放 `.flex_1()` 子行或父级 `.gap_*()`**：
   - 在 `h(px(156.0 * t))` 内放 `.flex_1()` 会让每帧行高被挤压重排，导致展开/收缩期间**文字剧烈抽搐**；
   - 卸载阈值过大（如 `t > 0.02`）叠加父级 `gap_2()` 会导致收缩末尾突然吞掉 `11px`，引起**整个面板跳动抽搐**。
@@ -87,10 +90,12 @@
 - **Windows 快速编译防锁文件**：链接 `day0.exe` 前需先结束正在运行的 `day0.exe` 进程；设置 `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` 指向 Rust 内置 `rust-lld.exe`，增量编译约 `2–5s`。
 - **避免 `cargo check --workspace` 跨目标缓存冲突**：桌面校验使用 `cargo build --bin day0` + `cargo test -p day0-core -p day0-ffi`；移动端校验使用 `flutter analyze` + `flutter test`。
 - **无障碍动效开关**：所有自定义弹簧、滚字、级联入场与微回弹必须检查 `cx.reduce_motion()`，开启减弱动效时直接呈现终态。
-- **ClipFlow 屏幕时间跨进程只读 WAL 约束**：
-  - 严禁 Day0 对 ClipFlow 的 `chenocr.db` 发起任何写操作或独立 HTTP 轮询；必须以 `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` + `PRAGMA query_only = ON` 直读 WAL 并发快照，每 >=15s 通过微秒级 `PRAGMA data_version` 校验变化；
-  - 候选库探测需比对 `max(mtime(chenocr.db), mtime(chenocr.db-wal))`，确保在并存旧安装目录与绿色运行目录时自动锁定最新活跃库；
-  - 网格「对照」分轨严禁写死天数阈值，必须以真实渲染列宽 `col_w = content_w / anim_days` 动态裁决（`>= 120px` 平滑分出 `52%/48%` 计划与真实轨；`< 120px` 自动收束为 `14px` 右缘律动色带）；
+- **ClipFlow 屏幕时间跨进程只读 WAL 与简洁版并行泳道约束**：
+  - 严禁 Day0 对 ClipFlow 的 `chenocr.db` 发起任何写操作或独立 HTTP 轮询；首选 `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` + `PRAGMA query_only = ON` + `busy_timeout = 5000` 直读 WAL 并发快照，仅在 Windows 遇到未检查点 `-wal` 报 `SQLITE_READONLY_RECOVERY` 时安全回退为 `SQLITE_OPEN_READ_WRITE` 并立刻 `PRAGMA query_only = ON`（仅允许建立 `-shm` 索引，严禁任何写操作）；
+  - 多候选探测按优先级遍历（覆盖目录 / 环境变量 / `%LOCALAPPDATA%\ClipFlow\runtime.json` / `data-location.json` / 便携与安装目录）并逐个校验 `sr_sessions` 表存在性与 `(has_sr_sessions, MAX(end_ms), max(mtime(db), mtime(wal)))`，杜绝首个旧无表库阻断历史记录读取；
+  - 缓存必须按单日增量 `HashMap<NaiveDate, Arc<ScreenTimeDayData>>` 管理，`PRAGMA data_version` 变化时仅失效 `today` 与 `today - 1d`（保留全部历史日热缓存），年视图 12 月热力卡与迷你月历活跃日集合均按 `(range, data_version, lang)` 缓存，并带 2s 错误退避防空转；
+  - 屏幕时间「日视图」对齐 ClipFlow 简洁版并行泳道时间轴（支持 `折叠离开 / 全天`、`列数 4/6/8`、`合并 关/2m/5m/15m`、自动补推 `domain IS NULL` 浏览器站点、过滤截断 `git_repo` 如 `Antigrav...` 与窗口标题清洗），折叠模式下按 `2.6×` 纵向展开活跃时段并在切日时自动滚动定位，彻底避免打开历史日期落入 00:00 空白页；
+  - 网格「对照」分轨严禁写死天数阈值，必须以 `avail_w = viewport_w - left_w - right_w` 实时计算的 `col_w = content_w / anim_days` 动态裁决（`>= 120px` 平滑分出 `52%/48%` 计划与真实轨；`< 120px` 自动收束为 `14px` 右缘律动色带）；
   - Day0 以插件形态托管在 `<ClipFlow>/plugins/day0/` 时，无 `portable` 标记默认沿用 `%APPDATA%\Day0\day0.db`，与独立启动共享同一份日程库且插件升级/卸载零丢数据；进程入口带 Win32 命名互斥锁防止双开。
 
 ---
@@ -106,7 +111,7 @@
 | `lunar_short_label` | [lunar.rs](crates/day0-core/src/lunar.rs) | 1900–2100 本地离线农历查表 |
 | `HistoryStack` / `UndoAction` | [history.rs](crates/day0-core/src/history.rs) | 100 步可分支清理撤销/重做栈 |
 | `Day0Store` | [storage.rs](crates/day0-core/src/storage.rs) | SQLite WAL 存储、便携/安装双路径探测与幂等 Schema 升级 |
-| `ClipFlowScreenTimeReader` + `CategoryClassifier` | [screen_time.rs](crates/day0-core/src/screen_time.rs) | 严格只读 SQLite WAL 直连 ClipFlow 屏幕时间库、复用 `categories.json` / `app-icons` 与 `5/15/30/60m` 固定分桶聚合 |
+| `ClipFlowScreenTimeReader` + `CategoryClassifier` | [screen_time.rs](crates/day0-core/src/screen_time.rs) | 多候选严格只读 SQLite WAL 直连、简洁版并行泳道与精确时刻聚合、历史浏览器站点补推/标题清洗、`5/15/30/60m` Hindsight 分桶与高速 SQL 预聚合汇总 |
 
 ### 4.2 桌面端动效与物理原语（`crates/day0-app/src/ui/`）
 | 可复用组件 / 常量 | 位置 | 适用场景与用法 |
@@ -122,7 +127,7 @@
 | `BoundsTracker` | [drag.rs](crates/day0-app/src/ui/drag.rs) | 基于 `gpui::canvas` `prepaint` 的零成本绝对坐标采集器，用于任意拖拽/锚点浮层定位 |
 | `APP_ICON_ASSET` + Win32 `day0.ico` | [assets.rs](crates/day0-app/src/assets.rs) / [build.rs](crates/day0-app/build.rs) | macOS Liquid Glass 超椭圆图标（内置透明 PNG 供 UI 渲染 + EXE/任务栏资源 ID 1） |
 | `render_onboarding_overlay` / `replay_onboarding` | [onboarding.rs](crates/day0-app/src/ui/onboarding.rs) | 首次启动落日极光幕布 + `EvenOdd` 超椭圆传送门、斜视 3D 移轴柔焦实时联动背景（随主题/卡片/天数/议程丝滑变形）与三步新手引导（支持设置页重播） |
-| `ScreenTimeRuntime` + `render_st_block_card` + `render_screen_time_view` | [screen_time.rs](crates/day0-app/src/ui/screen_time.rs) | 顶栏「屏幕时间」日/周/月/年四视图（日/周 100% 复用 Day0 时间轴组件）、网格「对照」右轨自适应卡片、磨砂详情浮卡与一键「转为日程」 |
+| `ScreenTimeRuntime` + `render_st_day_lanes` + `render_st_block_card` | [screen_time.rs](crates/day0-app/src/ui/screen_time.rs) | 按日增量 `Arc` 缓存、简洁版并行泳道日视图（折叠离开/列数/合并/自动定位）、Hindsight 周/月/年三视图、网格「对照」右轨、磨砂详情浮卡与一键「转为日程」 |
 
 ### 4.3 桌面端标准 UI 范式（直接复制结构即可）
 1. **固定内高零抽搐抽屉（已复用于时间盘 & 图标盘）**：

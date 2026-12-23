@@ -685,9 +685,7 @@ impl Day0App {
                                 pal.text_primary
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.prefs.days_count = n;
-                                this.store.save_prefs(&this.prefs);
-                                cx.notify();
+                                this.set_days_count(n, cx);
                             }))
                             .child(UiText::span_trigger_label(lang, n))
                     })),
@@ -1209,6 +1207,9 @@ impl Day0App {
             .child({
                 let connected = self.screen_time.is_connected();
                 let st_dir = self.screen_time.data_dir_display();
+                let st_err = (!connected)
+                    .then(|| self.screen_time.last_error().map(ToString::to_string))
+                    .flatten();
                 self.pref_row(
                     txt.st_clipflow_source,
                     2,
@@ -1245,7 +1246,7 @@ impl Day0App {
                                         }),
                                 ),
                         )
-                        .when_some(st_dir, |el, dir| {
+                        .when_some(st_dir.clone(), |el, dir| {
                             el.child(
                                 div()
                                     .px_2p5()
@@ -1258,32 +1259,71 @@ impl Day0App {
                                     .child(dir),
                             )
                         })
-                        .child(
-                            h_flex().child(
+                        .when_some(st_err, |el, err| {
+                            el.child(
                                 div()
-                                    .id("prefs-st-redetect")
-                                    .h(px(26.0))
-                                    .px_3()
-                                    .rounded(px(7.0))
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
                                     .bg(pill_bg)
-                                    .hover(|s| s.bg(pal.bg_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(pal.text_primary)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.screen_time.reconnect(
-                                            this.prefs.clipflow_data_dir.as_deref(),
-                                            this.prefs.lang,
-                                        );
-                                        cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::Activity).size(px(12.5)))
-                                    .child(txt.st_redetect),
-                            ),
+                                    .text_size(px(10.5))
+                                    .text_color(pal.text_muted)
+                                    .truncate()
+                                    .child(err),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("prefs-st-redetect")
+                                        .h(px(26.0))
+                                        .px_3()
+                                        .rounded(px(7.0))
+                                        .bg(pill_bg)
+                                        .hover(|s| s.bg(pal.bg_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(pal.text_primary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.screen_time.reconnect(
+                                                this.prefs.clipflow_data_dir.as_deref(),
+                                                this.prefs.lang,
+                                            );
+                                            this.st_pending_scroll = true;
+                                            cx.notify();
+                                        }))
+                                        .child(Icon::new(IconName::Activity).size(px(12.5)))
+                                        .child(txt.st_redetect),
+                                )
+                                .when(connected, |row| {
+                                    row.child(
+                                        div()
+                                            .id("prefs-st-open-folder")
+                                            .h(px(26.0))
+                                            .px_3()
+                                            .rounded(px(7.0))
+                                            .bg(pill_bg)
+                                            .hover(|s| s.bg(pal.bg_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(pal.text_primary)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_clipflow_data_folder(cx);
+                                            }))
+                                            .child(Icon::new(IconName::FolderOpen).size(px(12.5)))
+                                            .child(txt.pref_open_folder),
+                                    )
+                                }),
                         ),
                 )
             })

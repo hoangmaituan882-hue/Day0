@@ -147,6 +147,8 @@ pub struct Day0App {
 
     pub(crate) focus_handle: FocusHandle,
     pub(crate) grid_scroll: ScrollHandle,
+    pub(crate) st_scroll: ScrollHandle,
+    pub(crate) st_pending_scroll: bool,
     pub(crate) allday_bounds: BoundsTracker,
     pub(crate) grid_viewport_bounds: BoundsTracker,
     pub(crate) grid_content_bounds: BoundsTracker,
@@ -293,8 +295,9 @@ impl Day0App {
 
         let grid_scroll = ScrollHandle::new();
         grid_scroll.set_offset(point(px(0.0), px(-(prefs.hour_height * 6.1))));
+        let st_scroll = ScrollHandle::new();
 
-        // 每 30 秒后台刷新一次当前红线时刻
+        // 每 30 秒后台刷新一次当前红线时刻，并在 ClipFlow 后续启动或迁移目录时自动重连
         cx.spawn(async move |weak, cx| {
             loop {
                 cx.background_executor()
@@ -305,6 +308,20 @@ impl Day0App {
                         let now = Local::now();
                         this.today = now.date_naive();
                         this.now_mins = (now.hour() * 60 + now.minute()) as u16;
+                        if !this.screen_time.is_connected() {
+                            if this.screen_time.try_auto_reconnect(
+                                this.prefs.clipflow_data_dir.as_deref(),
+                                this.prefs.lang,
+                            ) {
+                                this.st_pending_scroll = true;
+                            }
+                        } else {
+                            this.screen_time.maybe_poll_version(
+                                this.prefs.clipflow_data_dir.as_deref(),
+                                this.prefs.lang,
+                                false,
+                            );
+                        }
                         cx.notify();
                     })
                     .is_ok();
@@ -387,6 +404,8 @@ impl Day0App {
             today,
             focus_handle,
             grid_scroll,
+            st_scroll,
+            st_pending_scroll: true,
             allday_bounds: BoundsTracker::default(),
             grid_viewport_bounds: BoundsTracker::default(),
             grid_content_bounds: BoundsTracker::default(),
@@ -453,6 +472,8 @@ impl Day0App {
         self.lang_reel_open = false;
         self.shortcuts_expanded = false;
         self.span_menu_open = false;
+        self.screen_time.inspected = None;
+        self.screen_time.bucket_menu_open = false;
         self.draft = None;
         self.nl_mode = NlMode::Idle;
         self.prefs_window_open = true;
@@ -517,6 +538,8 @@ impl Day0App {
             self.close_settings_menu(window, cx);
         } else {
             self.span_menu_open = false;
+            self.screen_time.inspected = None;
+            self.screen_time.bucket_menu_open = false;
             self.draft = None;
             self.settings_open = true;
             self.lang_reel_open = false;
@@ -609,6 +632,8 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) {
         self.lang_reel_open = false;
+        self.screen_time.inspected = None;
+        self.screen_time.bucket_menu_open = false;
         if let Some(i) = AppLang::ALL.iter().position(|&l| l == next) {
             self.lang_reel_hover = i;
         }
@@ -676,8 +701,13 @@ impl Day0App {
                 self.screen_time
                     .reconnect(self.prefs.clipflow_data_dir.as_deref(), self.prefs.lang);
             } else {
-                self.screen_time.force_refresh();
+                self.screen_time.maybe_poll_version(
+                    self.prefs.clipflow_data_dir.as_deref(),
+                    self.prefs.lang,
+                    true,
+                );
             }
+            self.st_pending_scroll = true;
         }
         self.view_mode_changed_at = Some(Instant::now());
         self.store.save_prefs(&self.prefs);
@@ -1083,10 +1113,14 @@ impl Day0App {
 
     fn shift_window(&mut self, delta: i64, cx: &mut Context<Self>) {
         self.screen_time.inspected = None;
+        self.screen_time.bucket_menu_open = false;
         if self.prefs.view_mode == ViewMode::ScreenTime {
+            if delta > 0 && !self.screen_time_can_go_next() {
+                return;
+            }
             match self.prefs.screen_time_range {
                 ScreenTimeRange::Day => {
-                    self.anchor_date += Duration::days(delta);
+                    self.anchor_date = (self.anchor_date + Duration::days(delta)).min(self.today);
                 }
                 ScreenTimeRange::Week => {
                     self.anchor_date += Duration::days(delta * 7);
@@ -1098,6 +1132,7 @@ impl Day0App {
                     self.anchor_date = shift_months(self.anchor_date, (delta * 12) as i32);
                 }
             }
+            self.st_pending_scroll = true;
         } else {
             let step = if self.prefs.days_count <= 3 {
                 self.prefs.days_count as i64
@@ -1118,8 +1153,18 @@ impl Day0App {
 
     fn jump_today(&mut self, cx: &mut Context<Self>) {
         self.screen_time.inspected = None;
+        self.screen_time.bucket_menu_open = false;
         if self.prefs.view_mode == ViewMode::ScreenTime || self.prefs.grid_compare_screen_time {
-            self.screen_time.force_refresh();
+            if !self.screen_time.is_connected() {
+                self.screen_time
+                    .reconnect(self.prefs.clipflow_data_dir.as_deref(), self.prefs.lang);
+            } else {
+                self.screen_time.force_refresh(
+                    self.prefs.clipflow_data_dir.as_deref(),
+                    self.prefs.lang,
+                );
+            }
+            self.st_pending_scroll = true;
         }
         let today = Local::now().date_naive();
         self.today = today;
@@ -1138,6 +1183,8 @@ impl Day0App {
         self.settings_open = false;
         self.lang_reel_open = false;
         self.span_menu_open = false;
+        self.screen_time.inspected = None;
+        self.screen_time.bucket_menu_open = false;
         self.prefs_window_open = false;
         self.draft = None;
         self.nl_mode = NlMode::Composing;
@@ -1575,6 +1622,8 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) {
         self.span_menu_open = false;
+        self.screen_time.inspected = None;
+        self.screen_time.bucket_menu_open = false;
         self.nl_mode = NlMode::Idle;
         self.ruler_drag = None;
         self.ruler_expanded = false;
@@ -1607,6 +1656,8 @@ impl Day0App {
             return;
         };
         self.span_menu_open = false;
+        self.screen_time.inspected = None;
+        self.screen_time.bucket_menu_open = false;
         self.ruler_drag = None;
         self.ruler_expanded = false;
         self.popover_time_picker = 0;
@@ -2470,6 +2521,9 @@ impl Day0App {
         match ev.keystroke.key.as_str() {
             "t" => self.jump_today(cx),
             "n" => {
+                if self.prefs.view_mode == ViewMode::ScreenTime {
+                    self.set_view_mode(ViewMode::Grid, cx);
+                }
                 let start = ((self.now_mins / 60) + 1).clamp(8, 22) * 60;
                 self.open_new_event(self.selected_date, start, start + 60, None, window, cx);
             }
@@ -2760,6 +2814,7 @@ impl Day0App {
             cx,
         );
 
+        let can_go_next = !is_st || self.screen_time_can_go_next();
         let nav_pill = h_flex()
             .h(px(28.0))
             .px(px(2.0))
@@ -2816,11 +2871,14 @@ impl Day0App {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(pal.bg_pill_active))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.shift_window(1, cx);
-                    }))
+                    .when(!can_go_next, |el| el.opacity(0.32))
+                    .when(can_go_next, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(pal.bg_pill_active))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.shift_window(1, cx);
+                            }))
+                    })
                     .child(
                         Icon::new(IconName::ChevronRight)
                             .xsmall()
@@ -2832,18 +2890,24 @@ impl Day0App {
             .w_full()
             .h(px(58.0))
             .px_4()
+            .gap_3()
             .items_center()
             .justify_between()
             .bg(pal.bg_window)
             .child(
                 v_flex()
+                    .flex_1()
+                    .min_w_0()
                     .gap(px(1.0))
                     .child(
                         h_flex()
+                            .min_w_0()
                             .items_center()
                             .gap_2()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_base()
                                     .font_bold()
                                     .text_color(pal.text_primary)
@@ -2852,6 +2916,7 @@ impl Day0App {
                             .when(show_today_badge, |el| {
                                 el.child(
                                     div()
+                                        .flex_shrink_0()
                                         .px_2()
                                         .py(px(1.5))
                                         .rounded(px(999.0))
@@ -2865,15 +2930,18 @@ impl Day0App {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(pal.text_secondary)
                             .child(sub_text),
                     ),
             )
-            // 顶栏中央三态分段胶囊：[ 网格 | 议程 | 屏幕时间 ]
+            // 顶栏中央三态分段胶囊：[ 网格 | 议程 | 屏幕时间 ]（左右均等 flex_1 保证永不偏移）
             .child(
                 div()
                     .relative()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .w(px(164.0))
@@ -2964,24 +3032,25 @@ impl Day0App {
                             ),
                     ),
             )
-            // 顶栏右侧模式专属控件组
+            // 顶栏右侧模式专属控件组（与左侧同占 flex_1，保证中央三态胶囊绝对居中不跳动）
             .child(if is_st {
-                let bucket_enabled = matches!(
-                    self.prefs.screen_time_range,
-                    ScreenTimeRange::Day | ScreenTimeRange::Week
-                );
+                let show_bucket = self.prefs.screen_time_range == ScreenTimeRange::Week;
                 let bucket_label = if self.prefs.screen_time_bucket_mins >= 60 {
                     "1 h".to_string()
                 } else {
                     format!("{} min", self.prefs.screen_time_bucket_mins)
                 };
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
                     .items_center()
                     .gap_2()
-                    // Hindsight 风格 日 | 周 | 月 | 年 四态切换胶囊
+                    // 日 | 周 | 月 | 年 四态切换胶囊
                     .child(
                         div()
                             .relative()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .w(px(164.0))
@@ -3036,51 +3105,54 @@ impl Day0App {
                                 }),
                             ),
                     )
-                    // 分桶粒度触发胶囊（月/年视图下柔和置灰，对齐 Hindsight）
-                    .child(
-                        div()
-                            .id("st-bucket-trigger")
-                            .h(px(28.0))
-                            .px_2p5()
-                            .rounded(px(999.0))
-                            .bg(pal.bg_pill)
-                            .border_1()
-                            .border_color(if self.screen_time.bucket_menu_open {
-                                pal.today_badge_bg.alpha(0.55)
-                            } else {
-                                pal.border
-                            })
-                            .opacity(if bucket_enabled { 1.0 } else { 0.45 })
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .when(bucket_enabled, |el| {
-                                el.cursor_pointer()
-                                    .hover(|s| s.bg(pal.bg_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.screen_time.bucket_menu_open =
-                                            !this.screen_time.bucket_menu_open;
-                                        cx.notify();
-                                    }))
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(pal.text_primary)
-                                    .child(bucket_label),
-                            )
-                            .child(
-                                Icon::new(IconName::ChevronsUpDown)
-                                    .size(px(11.5))
-                                    .text_color(pal.text_muted),
-                            ),
-                    )
+                    // 分桶粒度触发胶囊（仅周视图展示，日视图由顶部「合并」控制条管理）
+                    .when(show_bucket, |row| {
+                        row.child(
+                            div()
+                                .id("st-bucket-trigger")
+                                .flex_shrink_0()
+                                .h(px(28.0))
+                                .px_2p5()
+                                .rounded(px(999.0))
+                                .bg(pal.bg_pill)
+                                .border_1()
+                                .border_color(if self.screen_time.bucket_menu_open {
+                                    pal.today_badge_bg.alpha(0.55)
+                                } else {
+                                    pal.border
+                                })
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.bg_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.screen_time.bucket_menu_open =
+                                        !this.screen_time.bucket_menu_open;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(pal.text_primary)
+                                        .child(bucket_label),
+                                )
+                                .child(
+                                    Icon::new(IconName::ChevronsUpDown)
+                                        .size(px(11.5))
+                                        .text_color(pal.text_muted),
+                                ),
+                        )
+                    })
                     .child(nav_pill)
             } else {
                 let compare_on =
                     self.prefs.grid_compare_screen_time && self.screen_time.is_connected();
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
                     .items_center()
                     .gap_2()
                     // 网格模式专属「对照」分轨开关（左规划 / 右屏幕时间轨迹）
@@ -3412,6 +3484,17 @@ impl Render for Day0App {
             window,
             cx,
         );
+        let st_popover_open_t = spring(
+            "day0-st-popover-open",
+            if self.screen_time.inspected.is_some() {
+                1.0_f32
+            } else {
+                0.0_f32
+            },
+            SPRING_REEL,
+            window,
+            cx,
+        );
         let nl_open_t = spring(
             "day0-nl-composer-open",
             if self.nl_mode == NlMode::Composing {
@@ -3424,10 +3507,11 @@ impl Render for Day0App {
             cx,
         );
 
+        let avail_w = (f32::from(window.viewport_size().width) - left_w - right_w).max(320.0);
         let draft_clone = self.draft.clone();
         let active_cursor = self.drag.as_ref().and_then(DragSession::active_cursor);
         let todo_ghost = self.render_floating_todo_ghost(pal);
-        let st_popover = self.render_screen_time_popover(pal, window, cx);
+        let st_popover = self.render_screen_time_popover(st_popover_open_t, pal, window, cx);
         let onboarding_overlay = self.render_onboarding_overlay(pal, window, cx);
 
         div()
@@ -3464,15 +3548,15 @@ impl Render for Day0App {
                         el.child(self.render_left_sidebar(pal, left_w, cx))
                     })
                     .child(match self.prefs.view_mode {
-                        ViewMode::Grid => {
-                            self.render_calendar_grid(pal, window, cx).into_any_element()
-                        }
+                        ViewMode::Grid => self
+                            .render_calendar_grid(avail_w, pal, window, cx)
+                            .into_any_element(),
                         ViewMode::Agenda => {
                             self.render_agenda_view(pal, window, cx).into_any_element()
                         }
-                        ViewMode::ScreenTime => {
-                            self.render_screen_time_view(pal, window, cx).into_any_element()
-                        }
+                        ViewMode::ScreenTime => self
+                            .render_screen_time_view(avail_w, pal, window, cx)
+                            .into_any_element(),
                     })
                     .when(right_w > 0.5, |el| {
                         el.child(self.render_todo_drawer(pal, right_w, cx))

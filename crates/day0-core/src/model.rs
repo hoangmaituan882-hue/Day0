@@ -255,6 +255,18 @@ fn default_st_bucket_mins() -> u16 {
     15
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_st_day_cols() -> u8 {
+    6
+}
+
+fn default_st_day_merge_mins() -> u16 {
+    5
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TodoFilter {
@@ -304,6 +316,15 @@ pub struct AppPrefs {
     /// 可选手动覆盖的 ClipFlow 数据目录（为空时自动探测环境变量 / runtime.json / 默认目录）
     #[serde(default)]
     pub clipflow_data_dir: Option<String>,
+    /// 屏幕时间日视图：是否折叠 >=25m 离开空白（对齐 ClipFlow 简洁版时间轴）
+    #[serde(default = "default_true")]
+    pub st_day_fold_away: bool,
+    /// 屏幕时间日视图：并行主题列数上限（4 / 6 / 8，默认 6）
+    #[serde(default = "default_st_day_cols")]
+    pub st_day_max_cols: u8,
+    /// 屏幕时间日视图：同列块合并间隔（0 / 2 / 5 / 15 分钟，默认 5m）
+    #[serde(default = "default_st_day_merge_mins")]
+    pub st_day_merge_mins: u16,
 }
 
 impl Default for AppPrefs {
@@ -324,6 +345,9 @@ impl Default for AppPrefs {
             screen_time_range: ScreenTimeRange::Week,
             screen_time_bucket_mins: 15,
             clipflow_data_dir: None,
+            st_day_fold_away: true,
+            st_day_max_cols: 6,
+            st_day_merge_mins: 5,
         }
     }
 }
