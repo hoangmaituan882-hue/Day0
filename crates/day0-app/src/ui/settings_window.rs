@@ -16,9 +16,10 @@ use crate::ui::app::Day0App;
 use crate::ui::i18n::UiText;
 use crate::ui::motion::{SPRING_CONTROL, SPRING_REEL, cascade_in};
 
-const WIN_W: f32 = 524.0;
+const WIN_W: f32 = 556.0;
 const LABEL_COL_W: f32 = 128.0;
 const DAY_OPTIONS: [usize; 6] = [1, 3, 5, 7, 8, 14];
+const GITHUB_REPO_URL: &str = "https://github.com/hoangmaituan882-hue/Day0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -28,15 +29,17 @@ pub enum SettingsTab {
     Privacy,
     Appearance,
     Data,
+    About,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Calendar,
         Self::Privacy,
         Self::Appearance,
         Self::Data,
+        Self::About,
     ];
 
     pub fn index(self) -> usize {
@@ -46,6 +49,7 @@ impl SettingsTab {
             Self::Privacy => 2,
             Self::Appearance => 3,
             Self::Data => 4,
+            Self::About => 5,
         }
     }
 
@@ -56,6 +60,7 @@ impl SettingsTab {
             Self::Privacy => IconName::Hand,
             Self::Appearance => IconName::Contrast,
             Self::Data => IconName::Database,
+            Self::About => IconName::Info,
         }
     }
 
@@ -66,6 +71,7 @@ impl SettingsTab {
             Self::Privacy => txt.tab_privacy,
             Self::Appearance => txt.tab_appearance,
             Self::Data => txt.tab_data,
+            Self::About => txt.tab_about,
         }
     }
 }
@@ -206,6 +212,7 @@ impl Day0App {
                 cx,
             ),
             SettingsTab::Data => self.render_tab_data(pill_bg, tab_elapsed, txt, pal, cx),
+            SettingsTab::About => self.render_tab_about(pill_bg, accent, tab_elapsed, txt, pal, cx),
         };
 
         div()
@@ -348,16 +355,18 @@ impl Day0App {
                                         .h(px(56.0))
                                         .flex()
                                         .items_center()
-                                        // 滑动浮起白底卡片
-                                        .child(
+                                        // 滑动浮起白底卡片（按 6 个标签精确居中分配槽位）
+                                        .child({
+                                            let n = SettingsTab::ALL.len() as f32;
+                                            let slot = 1.0 / n;
                                             div()
                                                 .absolute()
                                                 .top(px(1.0))
                                                 .bottom(px(1.0))
                                                 .left(relative(
-                                                    tab_slide.clamp(0.0, 4.0) * 0.20 + 0.01,
+                                                    tab_slide.clamp(0.0, n - 1.0) * slot + 0.008,
                                                 ))
-                                                .w(relative(0.18))
+                                                .w(relative(slot - 0.016))
                                                 .rounded(px(10.0))
                                                 .bg(active_tile_bg)
                                                 .border_1()
@@ -366,8 +375,8 @@ impl Day0App {
                                                 } else {
                                                     gpui::black().alpha(0.06)
                                                 })
-                                                .shadow_xs(),
-                                        )
+                                                .shadow_xs()
+                                        })
                                         .children(SettingsTab::ALL.into_iter().map(|tab| {
                                             let selected = tab == active_tab;
                                             let fg = if selected {
@@ -1196,25 +1205,258 @@ impl Day0App {
                     .text_color(pal.text_primary)
                     .child(stats),
             ))
-            .child(self.pref_row(
-                txt.pref_version,
-                2,
-                elapsed,
-                reduce,
-                pal,
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_tab_about(
+        &self,
+        pill_bg: Hsla,
+        accent: Hsla,
+        elapsed: Option<f32>,
+        txt: UiText,
+        pal: Day0Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let dark = self.prefs.dark_mode;
+        let reduce = cx.reduce_motion();
+        let (h_y, h_o) = cascade_in(elapsed, 0, 0.032, 8.0, reduce);
+        let (g_y, g_o) = cascade_in(elapsed, 1, 0.040, 10.0, reduce);
+        let (f_y, f_o) = cascade_in(elapsed, 2, 0.044, 8.0, reduce);
+
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let card_border = if dark {
+            gpui::white().alpha(0.08)
+        } else {
+            pal.border.alpha(0.85)
+        };
+
+        let feat_tile = |icon: IconName,
+                         color: CalendarColor,
+                         title: &'static str,
+                         desc: &'static str| {
+            let cc = pal.card_styled(color, dark, CardStyle::Classic);
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .p_2p5()
+                .rounded(px(11.0))
+                .bg(pill_bg)
+                .border_1()
+                .border_color(card_border)
+                .items_start()
+                .gap_2p5()
+                .child(
+                    div()
+                        .mt(px(1.0))
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(7.5))
+                        .bg(cc.bg)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(icon).size(px(13.5)).text_color(cc.bar)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(pal.text_primary)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .line_height(px(15.0))
+                                .text_color(pal.text_secondary)
+                                .child(desc),
+                        ),
+                )
+        };
+
+        v_flex()
+            .w_full()
+            .gap_3p5()
+            // 1. 顶部品牌标识 + 版本徽章 + 简介
+            .child(
                 h_flex()
-                    .pt(px(2.0))
+                    .relative()
+                    .top(px(h_y))
+                    .opacity(h_o)
                     .items_center()
-                    .gap(px(7.0))
-                    .child(img(APP_ICON_ASSET).w(px(20.0)).h(px(20.0)).flex_shrink_0())
+                    .gap_4()
                     .child(
                         div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(pal.text_secondary)
-                            .child("Day0 0.1.0"),
+                            .w(px(62.0))
+                            .h(px(62.0))
+                            .rounded(px(15.0))
+                            .shadow_md()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(img(APP_ICON_ASSET).w(px(62.0)).h(px(62.0))),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(19.0))
+                                            .font_bold()
+                                            .text_color(pal.text_primary)
+                                            .child("Day0"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(1.5))
+                                            .rounded(px(999.0))
+                                            .bg(pill_bg)
+                                            .border_1()
+                                            .border_color(card_border)
+                                            .text_size(px(10.5))
+                                            .font_semibold()
+                                            .text_color(pal.text_secondary)
+                                            .child(version),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .ml_1()
+                                            .items_center()
+                                            .gap(px(4.5))
+                                            .children(CalendarColor::ALL.into_iter().map(|c| {
+                                                let cc = pal.card_styled(c, dark, CardStyle::Solid);
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(cc.bg)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(18.0))
+                                    .text_color(pal.text_secondary)
+                                    .child(txt.about_intro),
+                            ),
                     ),
-            ))
+            )
+            // 2. 2×2 核心特性速览卡片
+            .child(
+                v_flex()
+                    .relative()
+                    .top(px(g_y))
+                    .opacity(g_o)
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(feat_tile(
+                                IconName::Sparkles,
+                                CalendarColor::Amber,
+                                txt.about_feat_nlp_title,
+                                txt.about_feat_nlp_desc,
+                            ))
+                            .child(feat_tile(
+                                IconName::Columns3,
+                                CalendarColor::Mint,
+                                txt.about_feat_zoom_title,
+                                txt.about_feat_zoom_desc,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(feat_tile(
+                                IconName::Hand,
+                                CalendarColor::Sky,
+                                txt.about_feat_drag_title,
+                                txt.about_feat_drag_desc,
+                            ))
+                            .child(feat_tile(
+                                IconName::Database,
+                                CalendarColor::Lavender,
+                                txt.about_feat_local_title,
+                                txt.about_feat_local_desc,
+                            )),
+                    ),
+            )
+            // 3. 技术栈徽章 + GitHub 仓库入口
+            .child(
+                h_flex()
+                    .relative()
+                    .top(px(f_y))
+                    .opacity(f_o)
+                    .w_full()
+                    .pt_2p5()
+                    .border_t_1()
+                    .border_color(pal.grid_line)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .children(["Rust · GPUI 0.3", "SQLite WAL", "GPL-3.0"].into_iter().map(
+                                |tag| {
+                                    div()
+                                        .px_2()
+                                        .py(px(2.5))
+                                        .rounded(px(6.0))
+                                        .bg(pill_bg)
+                                        .text_size(px(10.5))
+                                        .font_medium()
+                                        .text_color(pal.text_muted)
+                                        .child(tag)
+                                },
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .id("prefs-about-github")
+                            .h(px(27.0))
+                            .px_3()
+                            .rounded(px(8.0))
+                            .bg(accent.alpha(if dark { 0.18 } else { 0.11 }))
+                            .border_1()
+                            .border_color(accent.alpha(0.38))
+                            .hover(|s| s.bg(accent.alpha(if dark { 0.26 } else { 0.17 })))
+                            .items_center()
+                            .gap_1p5()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(accent)
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.open_external_url(GITHUB_REPO_URL);
+                            }))
+                            .child(txt.about_github)
+                            .child(
+                                Icon::new(IconName::ExternalLink)
+                                    .size(px(11.5))
+                                    .text_color(accent),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 }
