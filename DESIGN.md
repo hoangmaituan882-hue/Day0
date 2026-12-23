@@ -87,6 +87,11 @@
 - **Windows 快速编译防锁文件**：链接 `day0.exe` 前需先结束正在运行的 `day0.exe` 进程；设置 `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` 指向 Rust 内置 `rust-lld.exe`，增量编译约 `2–5s`。
 - **避免 `cargo check --workspace` 跨目标缓存冲突**：桌面校验使用 `cargo build --bin day0` + `cargo test -p day0-core -p day0-ffi`；移动端校验使用 `flutter analyze` + `flutter test`。
 - **无障碍动效开关**：所有自定义弹簧、滚字、级联入场与微回弹必须检查 `cx.reduce_motion()`，开启减弱动效时直接呈现终态。
+- **ClipFlow 屏幕时间跨进程只读 WAL 约束**：
+  - 严禁 Day0 对 ClipFlow 的 `chenocr.db` 发起任何写操作或独立 HTTP 轮询；必须以 `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` + `PRAGMA query_only = ON` 直读 WAL 并发快照，每 >=15s 通过微秒级 `PRAGMA data_version` 校验变化；
+  - 候选库探测需比对 `max(mtime(chenocr.db), mtime(chenocr.db-wal))`，确保在并存旧安装目录与绿色运行目录时自动锁定最新活跃库；
+  - 网格「对照」分轨严禁写死天数阈值，必须以真实渲染列宽 `col_w = content_w / anim_days` 动态裁决（`>= 120px` 平滑分出 `52%/48%` 计划与真实轨；`< 120px` 自动收束为 `14px` 右缘律动色带）；
+  - Day0 以插件形态托管在 `<ClipFlow>/plugins/day0/` 时，无 `portable` 标记默认沿用 `%APPDATA%\Day0\day0.db`，与独立启动共享同一份日程库且插件升级/卸载零丢数据；进程入口带 Win32 命名互斥锁防止双开。
 
 ---
 
@@ -101,6 +106,7 @@
 | `lunar_short_label` | [lunar.rs](crates/day0-core/src/lunar.rs) | 1900–2100 本地离线农历查表 |
 | `HistoryStack` / `UndoAction` | [history.rs](crates/day0-core/src/history.rs) | 100 步可分支清理撤销/重做栈 |
 | `Day0Store` | [storage.rs](crates/day0-core/src/storage.rs) | SQLite WAL 存储、便携/安装双路径探测与幂等 Schema 升级 |
+| `ClipFlowScreenTimeReader` + `CategoryClassifier` | [screen_time.rs](crates/day0-core/src/screen_time.rs) | 严格只读 SQLite WAL 直连 ClipFlow 屏幕时间库、复用 `categories.json` / `app-icons` 与 `5/15/30/60m` 固定分桶聚合 |
 
 ### 4.2 桌面端动效与物理原语（`crates/day0-app/src/ui/`）
 | 可复用组件 / 常量 | 位置 | 适用场景与用法 |
@@ -116,6 +122,7 @@
 | `BoundsTracker` | [drag.rs](crates/day0-app/src/ui/drag.rs) | 基于 `gpui::canvas` `prepaint` 的零成本绝对坐标采集器，用于任意拖拽/锚点浮层定位 |
 | `APP_ICON_ASSET` + Win32 `day0.ico` | [assets.rs](crates/day0-app/src/assets.rs) / [build.rs](crates/day0-app/build.rs) | macOS Liquid Glass 超椭圆图标（内置透明 PNG 供 UI 渲染 + EXE/任务栏资源 ID 1） |
 | `render_onboarding_overlay` / `replay_onboarding` | [onboarding.rs](crates/day0-app/src/ui/onboarding.rs) | 首次启动落日极光幕布 + `EvenOdd` 超椭圆传送门、斜视 3D 移轴柔焦实时联动背景（随主题/卡片/天数/议程丝滑变形）与三步新手引导（支持设置页重播） |
+| `ScreenTimeRuntime` + `render_st_block_card` + `render_screen_time_view` | [screen_time.rs](crates/day0-app/src/ui/screen_time.rs) | 顶栏「屏幕时间」日/周/月/年四视图（日/周 100% 复用 Day0 时间轴组件）、网格「对照」右轨自适应卡片、磨砂详情浮卡与一键「转为日程」 |
 
 ### 4.3 桌面端标准 UI 范式（直接复制结构即可）
 1. **固定内高零抽搐抽屉（已复用于时间盘 & 图标盘）**：

@@ -114,10 +114,10 @@ impl Day0App {
         );
         let view_slide = spring(
             "day0-prefs-view-slide",
-            if self.prefs.view_mode == ViewMode::Agenda {
-                1.0_f32
-            } else {
-                0.0_f32
+            match self.prefs.view_mode {
+                ViewMode::Grid => 0.0_f32,
+                ViewMode::Agenda => 1.0_f32,
+                ViewMode::ScreenTime => 2.0_f32,
             },
             SPRING_CONTROL,
             window,
@@ -700,7 +700,7 @@ impl Day0App {
                 pal,
                 div()
                     .relative()
-                    .w(px(156.0))
+                    .w(px(234.0))
                     .h(px(28.0))
                     .p(px(2.5))
                     .rounded(px(9.0))
@@ -712,8 +712,8 @@ impl Day0App {
                             .absolute()
                             .top(px(2.5))
                             .bottom(px(2.5))
-                            .left(px(2.5 + view_slide.clamp(0.0, 1.0) * 75.5))
-                            .w(px(75.5))
+                            .left(px(2.5 + view_slide.clamp(0.0, 2.0) * 76.33))
+                            .w(px(76.33))
                             .rounded(px(7.0))
                             .bg(thumb_bg)
                             .shadow_xs(),
@@ -722,6 +722,7 @@ impl Day0App {
                         [
                             (ViewMode::Grid, txt.pref_view_grid),
                             (ViewMode::Agenda, txt.pref_view_agenda),
+                            (ViewMode::ScreenTime, txt.pref_view_screen_time),
                         ]
                         .into_iter()
                         .enumerate()
@@ -1205,6 +1206,87 @@ impl Day0App {
                     .text_color(pal.text_primary)
                     .child(stats),
             ))
+            .child({
+                let connected = self.screen_time.is_connected();
+                let st_dir = self.screen_time.data_dir_display();
+                self.pref_row(
+                    txt.st_clipflow_source,
+                    2,
+                    elapsed,
+                    reduce,
+                    pal,
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .pt(px(4.0))
+                                .child(
+                                    div()
+                                        .w(px(7.5))
+                                        .h(px(7.5))
+                                        .rounded(px(999.0))
+                                        .bg(if connected {
+                                            rgb(0x22C55E)
+                                        } else {
+                                            rgb(0x9CA3AF)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(pal.text_primary)
+                                        .child(if connected {
+                                            txt.st_connected
+                                        } else {
+                                            txt.st_disconnected
+                                        }),
+                                ),
+                        )
+                        .when_some(st_dir, |el, dir| {
+                            el.child(
+                                div()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(pill_bg)
+                                    .text_size(px(11.0))
+                                    .text_color(pal.text_secondary)
+                                    .truncate()
+                                    .child(dir),
+                            )
+                        })
+                        .child(
+                            h_flex().child(
+                                div()
+                                    .id("prefs-st-redetect")
+                                    .h(px(26.0))
+                                    .px_3()
+                                    .rounded(px(7.0))
+                                    .bg(pill_bg)
+                                    .hover(|s| s.bg(pal.bg_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(pal.text_primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.screen_time.reconnect(
+                                            this.prefs.clipflow_data_dir.as_deref(),
+                                            this.prefs.lang,
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(Icon::new(IconName::Activity).size(px(12.5)))
+                                    .child(txt.st_redetect),
+                            ),
+                        ),
+                )
+            })
             .into_any_element()
     }
 

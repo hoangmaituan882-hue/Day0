@@ -14,10 +14,11 @@ use day0_core::layout::{
 };
 use day0_core::lunar::lunar_short_label;
 use day0_core::model::{
-    CalendarColor, CalendarEvent, CardStyle, Recurrence, format_duration_short, format_minutes,
-    weekday_short,
+    CalendarColor, CalendarEvent, CardStyle, Recurrence, format_duration_ms, format_duration_short,
+    format_minutes, weekday_short,
 };
 use day0_core::nlp::SlotCandidate;
+use day0_core::screen_time::ScreenTimeBlock;
 
 use crate::assets::{event_icon_by_key, resolve_event_icon};
 use crate::palette::Day0Palette;
@@ -446,6 +447,45 @@ impl Day0App {
         let content_w = f32::from(self.grid_content_bounds.get().size.width).max(200.0);
         let col_w = content_w / anim_days;
 
+        // 网格「对照」模式：按每列真实渲染宽度 `col_w` 平滑分轨（宽列 52% 规划 / 48% 屏幕时间；窄列 `< 120px` 自动收束为右缘律动色带）
+        let picking = self.nl_mode == NlMode::Picking;
+        let compare_on =
+            self.prefs.grid_compare_screen_time && self.screen_time.is_connected() && !picking;
+        if compare_on {
+            if let (Some(&first_d), Some(&last_d)) = (days.first(), days.last()) {
+                self.screen_time.ensure_days_range(
+                    first_d,
+                    last_d,
+                    self.prefs.screen_time_bucket_mins,
+                    self.prefs.lang,
+                );
+            }
+        }
+        let target_right_frac = if !compare_on {
+            0.0_f32
+        } else if col_w >= 120.0 {
+            0.48_f32
+        } else {
+            (14.0 / col_w.max(36.0)).clamp(0.11, 0.24)
+        };
+        let right_frac = if reduce {
+            target_right_frac
+        } else {
+            spring(
+                "day0-grid-compare-right-frac",
+                target_right_frac,
+                SPRING_CONTROL,
+                window,
+                cx,
+            )
+            .clamp(0.0, 0.52)
+        };
+        let planned_frac = (1.0 - right_frac).clamp(0.48, 1.0);
+        let show_right_track = right_frac > 0.025 && self.screen_time.is_connected();
+        let right_track_w = col_w * right_frac;
+        let ribbon_mode = col_w < 120.0 || right_track_w < 46.0;
+        let right_track_alpha = smoothstep(0.02, 0.14, right_frac);
+
         let mut any_animating = false;
         let mut active_pill_target: Option<ActivePillTarget> = None;
         let mut retract_live_edge: Option<CardEdgeGeom> = None;
@@ -503,9 +543,11 @@ impl Day0App {
                             any_animating = true;
                         }
                         let card_pad_x = if solid_style { 2.0 } else { 2.5 };
+                        let eff_l = l * planned_frac;
+                        let eff_w = w * planned_frac;
                         let card_left_x =
-                            TIME_GUTTER_W + col_idx as f32 * col_w + l * col_w + card_pad_x;
-                        let card_w = (w * col_w - card_pad_x * 2.0).max(0.0);
+                            TIME_GUTTER_W + col_idx as f32 * col_w + eff_l * col_w + card_pad_x;
+                        let card_w = (eff_w * col_w - card_pad_x * 2.0).max(0.0);
                         let dur = event.end_min.saturating_sub(event.start_min).max(15);
                         let est_pill_w =
                             estimate_pill_width(&format_duration_short(dur), 10.0, 6.0);
@@ -552,11 +594,16 @@ impl Day0App {
                                 is_bottom: retract_was_bottom,
                             });
                         }
-                        (l, w, t, h, is_active, fits_render)
+                        (eff_l, eff_w, t, h, is_active, fits_render)
                     }
-                    GridBlockKind::Cluster { .. } => {
-                        (target_left, target_width, raw_top, raw_h, false, false)
-                    }
+                    GridBlockKind::Cluster { .. } => (
+                        target_left * planned_frac,
+                        target_width * planned_frac,
+                        raw_top,
+                        raw_h,
+                        false,
+                        false,
+                    ),
                 };
 
                 animated_col.push((
@@ -667,8 +714,10 @@ impl Day0App {
         let show_lunar = self.prefs.show_lunar;
         // 复用手机版窄列自适应列头：14 天或窄窗自动切为紧凑双行（周几在上 + 圆角日期在下），零裁切
         let compact_header = col_w < 68.0;
-        let target_header_h = if show_lunar {
-            46.0
+        let target_header_h = if show_lunar && show_right_track {
+            54.0
+        } else if show_lunar || show_right_track {
+            47.0
         } else if compact_header {
             42.0
         } else {
@@ -684,9 +733,18 @@ impl Day0App {
                 window,
                 cx,
             )
-            .clamp(32.0, 52.0)
+            .clamp(32.0, 58.0)
         };
-        let picking = self.nl_mode == NlMode::Picking;
+        let per_day_st: Vec<(i64, Vec<ScreenTimeBlock>)> = if show_right_track {
+            days.iter()
+                .map(|&d| match self.screen_time.day_data(d) {
+                    Some(dd) => (dd.total_active_ms, dd.blocks.clone()),
+                    None => (0, Vec::new()),
+                })
+                .collect()
+        } else {
+            vec![(0, Vec::new()); days.len()]
+        };
         let hover_checklist = if picking {
             self.render_nl_hover_checklist(&days, anim_days, hour_h, pal)
         } else {
@@ -785,6 +843,22 @@ impl Day0App {
                                         this.selected_date = day;
                                         cx.notify();
                                     }));
+                                let st_total_str = if show_right_track {
+                                    let ms = per_day_st.get(idx).map(|(m, _)| *m).unwrap_or(0);
+                                    if ms > 0 {
+                                        Some(format_duration_ms(ms))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                let sub_meta = match (lunar_str, st_total_str) {
+                                    (Some(l), Some(st)) => Some(format!("{l} · {st}")),
+                                    (Some(l), None) => Some(l),
+                                    (None, Some(st)) => Some(st),
+                                    (None, None) => None,
+                                };
                                 if compact_header {
                                     cell.child(weekday_lbl).child(date_badge)
                                 } else {
@@ -796,7 +870,7 @@ impl Day0App {
                                             .child(date_badge)
                                             .child(weekday_lbl),
                                     )
-                                    .when_some(lunar_str, |el, l| {
+                                    .when_some(sub_meta, |el, l| {
                                         el.child(
                                             div()
                                                 .text_size(px(10.0))
@@ -914,9 +988,10 @@ impl Day0App {
                                             .children({
                                                 let mut cols: Vec<AnyElement> =
                                                     Vec::with_capacity(days.len());
-                                                for (col_idx, (&day, placed)) in days
+                                                for (col_idx, ((&day, placed), (_, st_blocks))) in days
                                                     .iter()
                                                     .zip(per_day_blocks.into_iter())
+                                                    .zip(per_day_st.into_iter())
                                                     .enumerate()
                                                 {
                                                     let is_today = day == self.today;
@@ -940,6 +1015,13 @@ impl Day0App {
                                                         now_top,
                                                         placed,
                                                         resize_pill_anim,
+                                                        planned_frac,
+                                                        right_frac,
+                                                        right_track_w,
+                                                        right_track_alpha,
+                                                        show_right_track,
+                                                        ribbon_mode,
+                                                        st_blocks,
                                                         pal,
                                                         window,
                                                         cx,
@@ -959,7 +1041,7 @@ impl Day0App {
             )
     }
 
-    fn render_time_gutter(
+    pub(crate) fn render_time_gutter(
         &self,
         hour_h: f32,
         now_top: f32,
@@ -1268,6 +1350,13 @@ impl Day0App {
         now_top: f32,
         placed: Vec<(PlacedGridBlock, AnimatedPlacedBlock)>,
         resize_pill_anim: ResizeDurPillAnim,
+        planned_frac: f32,
+        right_frac: f32,
+        right_track_w: f32,
+        right_track_alpha: f32,
+        show_right_track: bool,
+        ribbon_mode: bool,
+        st_blocks: Vec<ScreenTimeBlock>,
         pal: Day0Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1348,6 +1437,36 @@ impl Day0App {
                     .border_b_1()
                     .border_color(pal.grid_line)
             }))
+            // 对照模式右轨：屏幕时间真实轨迹（按列宽自适应完整/紧凑/律动色带，点击弹 Hindsight 详卡）
+            .when(show_right_track, |el| {
+                el.child(
+                    div()
+                        .id(("st-compare-track", col_idx))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(planned_frac))
+                        .w(relative(right_frac))
+                        .opacity(right_track_alpha)
+                        .border_l_1()
+                        .border_color(pal.grid_line.alpha(0.90))
+                        .bg(pal.bg_sidebar.alpha(if self.prefs.dark_mode { 0.24 } else { 0.34 }))
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(st_blocks.iter().enumerate().map(|(b_idx, blk)| {
+                            self.render_st_block_card(
+                                blk,
+                                b_idx,
+                                col_idx,
+                                hour_h,
+                                right_track_w,
+                                ribbon_mode,
+                                pal,
+                                cx,
+                            )
+                        })),
+                )
+            })
             // 今日鲜红色当前时间横线（含左端小红点）
             .when(is_today, |el| {
                 el.child(

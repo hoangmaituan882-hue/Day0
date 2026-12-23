@@ -353,10 +353,12 @@ fn db_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("DAY0_DATA_DIR").filter(|s| !s.is_empty()) {
         return PathBuf::from(dir).join("day0.db");
     }
-    // 绿色/插件托管目录优先：可执行文件同级存在 manifest.json 或可写 data/ 时优先放旁边
+    // 绿色便携优先：仅当程序同级已存在便携标记或现存 day0.db 时使用同级目录，
+    // 插件托管目录（含 manifest.json 但无便携标记）统一落至 %APPDATA%\Day0\day0.db，
+    // 确保独立运行与 ClipFlow 插件升级/卸载间日程数据 100% 互通且零丢失。
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            if dir.join("manifest.json").is_file() || dir.join("day0.db").is_file() {
+            if dir.join("portable").is_file() || dir.join("day0.db").is_file() {
                 return dir.join("day0.db");
             }
         }

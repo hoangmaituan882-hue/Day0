@@ -9,6 +9,7 @@ pub mod motion;
 pub mod nl_composer;
 pub mod onboarding;
 pub mod popover;
+pub mod screen_time;
 pub mod settings_menu;
 pub mod settings_window;
 pub mod sidebar;

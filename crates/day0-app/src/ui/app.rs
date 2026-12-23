@@ -26,8 +26,8 @@ use day0_core::layout::{
     compute_resize_top, layout_day_timed, x_to_day_index, y_to_exact_minutes, y_to_minutes,
 };
 use day0_core::model::{
-    AppLang, AppPrefs, CalendarColor, CalendarEvent, CardStyle, Recurrence, TodoFilter, TodoItem,
-    ViewMode, format_minutes, weekday_long,
+    AppLang, AppPrefs, CalendarColor, CalendarEvent, CardStyle, Recurrence, ScreenTimeRange,
+    TodoFilter, TodoItem, ViewMode, format_minutes, weekday_long,
 };
 use day0_core::nlp::{
     CandidateTier, NlTokenKind, ParsedSchedule, SlotCandidate, parse_nl_schedule, solve_candidates,
@@ -47,6 +47,7 @@ use crate::ui::motion::{
 use crate::ui::nl_composer::{
     NlMode, rewrite_buffer_phrase, rewrite_duration_phrase, rewrite_soft_cue,
 };
+use crate::ui::screen_time::ScreenTimeRuntime;
 use crate::ui::settings_menu::DENSITY_PRESETS;
 use crate::ui::settings_window::{PREFS_OPEN_SPRING, SettingsTab};
 
@@ -140,6 +141,7 @@ pub struct Day0App {
     pub(crate) last_resize_pill: Option<(String, NaiveDate, u16)>,
     pub(crate) autoscroll_running: bool,
     pub(crate) status_hint: Option<SharedString>,
+    pub(crate) screen_time: ScreenTimeRuntime,
     pub(crate) now_mins: u16,
     pub(crate) today: NaiveDate,
 
@@ -322,6 +324,8 @@ impl Day0App {
         let onboard_now = show_onboarding.then(Instant::now);
         let onboarding_preview_anim =
             crate::ui::onboarding::OnboardingPreviewAnim::from_prefs(&prefs);
+        let screen_time =
+            ScreenTimeRuntime::discover_and_open(prefs.clipflow_data_dir.as_deref(), prefs.lang);
         Self {
             store,
             events,
@@ -378,6 +382,7 @@ impl Day0App {
             last_resize_pill: None,
             autoscroll_running: false,
             status_hint: None,
+            screen_time,
             now_mins,
             today,
             focus_handle,
@@ -660,8 +665,19 @@ impl Day0App {
             return;
         }
         self.prefs.view_mode = mode;
-        if mode == ViewMode::Agenda {
+        if mode != ViewMode::Grid {
             self.nl_mode = NlMode::Idle;
+        }
+        self.span_menu_open = false;
+        self.screen_time.bucket_menu_open = false;
+        self.screen_time.inspected = None;
+        if mode == ViewMode::ScreenTime {
+            if !self.screen_time.is_connected() {
+                self.screen_time
+                    .reconnect(self.prefs.clipflow_data_dir.as_deref(), self.prefs.lang);
+            } else {
+                self.screen_time.force_refresh();
+            }
         }
         self.view_mode_changed_at = Some(Instant::now());
         self.store.save_prefs(&self.prefs);
@@ -763,9 +779,35 @@ impl Day0App {
         .detach();
     }
 
-    /// 按住 Alt + 滚轮（或快捷档位）沿 `DAY_SPAN_OPTIONS` 平滑切换可见天数：
-    /// `delta_dir > 0`（上滚/放大）聚焦更少天数，`delta_dir < 0`（下滚/缩小）展开更多天数。
+    /// 按住 Alt + 滚轮：网格/议程沿天数档位切换，屏幕时间沿 日↔周↔月↔年 丝滑切换。
     pub(crate) fn step_days_span(&mut self, delta_dir: i32, cx: &mut Context<Self>) {
+        if self.prefs.view_mode == ViewMode::ScreenTime {
+            let txt = UiText::of(self.prefs.lang);
+            let order = [
+                (ScreenTimeRange::Day, txt.st_day, 1),
+                (ScreenTimeRange::Week, txt.st_week, 7),
+                (ScreenTimeRange::Month, txt.st_month, 30),
+                (ScreenTimeRange::Year, txt.st_year, 365),
+            ];
+            let cur_idx = order
+                .iter()
+                .position(|(r, _, _)| *r == self.prefs.screen_time_range)
+                .unwrap_or(1);
+            let next_idx = if delta_dir > 0 {
+                cur_idx.saturating_sub(1)
+            } else {
+                (cur_idx + 1).min(order.len() - 1)
+            };
+            let (next_range, lbl, num) = order[next_idx];
+            if next_idx == cur_idx {
+                self.flash_zoom_hud(false, lbl.to_string(), num, delta_dir as f32, cx);
+                cx.notify();
+                return;
+            }
+            self.set_screen_time_range(next_range, cx);
+            self.flash_zoom_hud(false, lbl.to_string(), num, 0.0, cx);
+            return;
+        }
         let cur = self.prefs.days_count.clamp(1, 14);
         let next = if delta_dir > 0 {
             DAY_SPAN_OPTIONS
@@ -798,7 +840,13 @@ impl Day0App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.prefs.view_mode != ViewMode::Grid || steps.abs() < 0.001 {
+        let allow_density = self.prefs.view_mode == ViewMode::Grid
+            || (self.prefs.view_mode == ViewMode::ScreenTime
+                && matches!(
+                    self.prefs.screen_time_range,
+                    ScreenTimeRange::Day | ScreenTimeRange::Week
+                ));
+        if !allow_density || steps.abs() < 0.001 {
             return;
         }
         let vp = self.grid_viewport_bounds.get();
@@ -1034,12 +1082,30 @@ impl Day0App {
     }
 
     fn shift_window(&mut self, delta: i64, cx: &mut Context<Self>) {
-        let step = if self.prefs.days_count <= 3 {
-            self.prefs.days_count as i64
+        self.screen_time.inspected = None;
+        if self.prefs.view_mode == ViewMode::ScreenTime {
+            match self.prefs.screen_time_range {
+                ScreenTimeRange::Day => {
+                    self.anchor_date += Duration::days(delta);
+                }
+                ScreenTimeRange::Week => {
+                    self.anchor_date += Duration::days(delta * 7);
+                }
+                ScreenTimeRange::Month => {
+                    self.anchor_date = shift_months(self.anchor_date, delta as i32);
+                }
+                ScreenTimeRange::Year => {
+                    self.anchor_date = shift_months(self.anchor_date, (delta * 12) as i32);
+                }
+            }
         } else {
-            7
-        };
-        self.anchor_date += Duration::days(delta * step);
+            let step = if self.prefs.days_count <= 3 {
+                self.prefs.days_count as i64
+            } else {
+                7
+            };
+            self.anchor_date += Duration::days(delta * step);
+        }
         self.selected_date = self.anchor_date;
         self.mini_month =
             NaiveDate::from_ymd_opt(self.anchor_date.year(), self.anchor_date.month(), 1)
@@ -1051,6 +1117,10 @@ impl Day0App {
     }
 
     fn jump_today(&mut self, cx: &mut Context<Self>) {
+        self.screen_time.inspected = None;
+        if self.prefs.view_mode == ViewMode::ScreenTime || self.prefs.grid_compare_screen_time {
+            self.screen_time.force_refresh();
+        }
         let today = Local::now().date_naive();
         self.today = today;
         self.anchor_date = today;
@@ -2340,6 +2410,15 @@ impl Day0App {
                 self.close_draft(window, cx);
                 return;
             }
+            if self.screen_time.inspected.is_some() {
+                self.close_screen_time_inspector(cx);
+                return;
+            }
+            if self.screen_time.bucket_menu_open {
+                self.screen_time.bucket_menu_open = false;
+                cx.notify();
+                return;
+            }
             if self.span_menu_open {
                 self.span_menu_open = false;
                 cx.notify();
@@ -2406,11 +2485,35 @@ impl Day0App {
                 self.store.save_prefs(&self.prefs);
                 cx.notify();
             }
-            "1" => self.set_days_count_with_hud(1, true, cx),
-            "3" => self.set_days_count_with_hud(3, true, cx),
-            "5" => self.set_days_count_with_hud(5, true, cx),
-            "7" => self.set_days_count_with_hud(7, true, cx),
-            "8" => self.set_days_count_with_hud(8, true, cx),
+            "1" => {
+                if self.prefs.view_mode == ViewMode::ScreenTime {
+                    self.set_screen_time_range(ScreenTimeRange::Day, cx);
+                } else {
+                    self.set_days_count_with_hud(1, true, cx);
+                }
+            }
+            "2" if self.prefs.view_mode == ViewMode::ScreenTime => {
+                self.set_screen_time_range(ScreenTimeRange::Week, cx);
+            }
+            "3" => {
+                if self.prefs.view_mode == ViewMode::ScreenTime {
+                    self.set_screen_time_range(ScreenTimeRange::Month, cx);
+                } else {
+                    self.set_days_count_with_hud(3, true, cx);
+                }
+            }
+            "4" if self.prefs.view_mode == ViewMode::ScreenTime => {
+                self.set_screen_time_range(ScreenTimeRange::Year, cx);
+            }
+            "5" if self.prefs.view_mode != ViewMode::ScreenTime => {
+                self.set_days_count_with_hud(5, true, cx);
+            }
+            "7" if self.prefs.view_mode != ViewMode::ScreenTime => {
+                self.set_days_count_with_hud(7, true, cx);
+            }
+            "8" if self.prefs.view_mode != ViewMode::ScreenTime => {
+                self.set_days_count_with_hud(8, true, cx);
+            }
             _ => {}
         }
     }
@@ -2613,14 +2716,28 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let header_date = self.selected_date;
-        let is_today = header_date == self.today;
         let lang = self.prefs.lang;
         let txt = UiText::of(lang);
-
-        let mode_target = if self.prefs.view_mode == ViewMode::Grid {
-            0.0_f32
+        let is_st = self.prefs.view_mode == ViewMode::ScreenTime;
+        let (title_text, sub_text, show_today_badge) = if is_st {
+            self.screen_time_header_meta()
         } else {
-            1.0_f32
+            (
+                format!(
+                    "{}年{}月{}日",
+                    header_date.year(),
+                    header_date.month(),
+                    header_date.day()
+                ),
+                weekday_long(header_date, lang).to_string(),
+                header_date == self.today,
+            )
+        };
+
+        let mode_target = match self.prefs.view_mode {
+            ViewMode::Grid => 0.0_f32,
+            ViewMode::Agenda => 1.0_f32,
+            ViewMode::ScreenTime => 2.0_f32,
         };
         let mode_slide = spring(
             "day0-view-mode-pill",
@@ -2629,6 +2746,87 @@ impl Day0App {
             window,
             cx,
         );
+        let st_range_target = match self.prefs.screen_time_range {
+            ScreenTimeRange::Day => 0.0_f32,
+            ScreenTimeRange::Week => 1.0_f32,
+            ScreenTimeRange::Month => 2.0_f32,
+            ScreenTimeRange::Year => 3.0_f32,
+        };
+        let st_range_slide = spring(
+            "day0-st-range-pill",
+            st_range_target,
+            SPRING_CONTROL,
+            window,
+            cx,
+        );
+
+        let nav_pill = h_flex()
+            .h(px(28.0))
+            .px(px(2.0))
+            .items_center()
+            .rounded(px(999.0))
+            .bg(pal.bg_pill)
+            .border_1()
+            .border_color(pal.border)
+            .child(
+                div()
+                    .id("nav-prev")
+                    .w(px(26.0))
+                    .h(px(22.0))
+                    .rounded(px(999.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.bg_pill_active))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.shift_window(-1, cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::ChevronLeft)
+                            .xsmall()
+                            .text_color(pal.text_secondary),
+                    ),
+            )
+            .child(
+                div()
+                    .id("nav-today")
+                    .px_2p5()
+                    .h(px(22.0))
+                    .rounded(px(999.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(pal.text_primary)
+                    .hover(|s| s.bg(pal.bg_pill_active))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.jump_today(cx);
+                    }))
+                    .child(txt.today),
+            )
+            .child(
+                div()
+                    .id("nav-next")
+                    .w(px(26.0))
+                    .h(px(22.0))
+                    .rounded(px(999.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.bg_pill_active))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.shift_window(1, cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .xsmall()
+                            .text_color(pal.text_secondary),
+                    ),
+            );
 
         h_flex()
             .w_full()
@@ -2649,14 +2847,9 @@ impl Day0App {
                                     .text_base()
                                     .font_bold()
                                     .text_color(pal.text_primary)
-                                    .child(format!(
-                                        "{}年{}月{}日",
-                                        header_date.year(),
-                                        header_date.month(),
-                                        header_date.day()
-                                    )),
+                                    .child(title_text),
                             )
-                            .when(is_today, |el| {
+                            .when(show_today_badge, |el| {
                                 el.child(
                                     div()
                                         .px_2()
@@ -2674,15 +2867,16 @@ impl Day0App {
                         div()
                             .text_xs()
                             .text_color(pal.text_secondary)
-                            .child(weekday_long(header_date, lang)),
+                            .child(sub_text),
                     ),
             )
+            // 顶栏中央三态分段胶囊：[ 网格 | 议程 | 屏幕时间 ]
             .child(
                 div()
                     .relative()
                     .flex()
                     .items_center()
-                    .w(px(112.0))
+                    .w(px(164.0))
                     .h(px(28.0))
                     .p(px(2.0))
                     .rounded(px(999.0))
@@ -2693,8 +2887,8 @@ impl Day0App {
                         div()
                             .absolute()
                             .top(px(2.0))
-                            .left(px(2.0 + mode_slide * 53.0))
-                            .w(px(53.0))
+                            .left(px(2.0 + mode_slide.clamp(0.0, 2.0) * 52.67))
+                            .w(px(52.67))
                             .h(px(22.0))
                             .rounded(px(999.0))
                             .bg(pal.bg_pill_active)
@@ -2745,85 +2939,219 @@ impl Day0App {
                                         pal.text_muted
                                     }),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id("mode-screen-time")
+                            .relative()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_view_mode(ViewMode::ScreenTime, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::Activity)
+                                    .xsmall()
+                                    .text_color(if self.prefs.view_mode == ViewMode::ScreenTime {
+                                        pal.today_badge_bg
+                                    } else {
+                                        pal.text_muted
+                                    }),
+                            ),
                     ),
             )
-            .child(
+            // 顶栏右侧模式专属控件组
+            .child(if is_st {
+                let bucket_enabled = matches!(
+                    self.prefs.screen_time_range,
+                    ScreenTimeRange::Day | ScreenTimeRange::Week
+                );
+                let bucket_label = if self.prefs.screen_time_bucket_mins >= 60 {
+                    "1 h".to_string()
+                } else {
+                    format!("{} min", self.prefs.screen_time_bucket_mins)
+                };
                 h_flex()
                     .items_center()
                     .gap_2()
+                    // Hindsight 风格 日 | 周 | 月 | 年 四态切换胶囊
                     .child(
-                        h_flex()
-                            .h(px(28.0))
-                            .px(px(2.0))
+                        div()
+                            .relative()
+                            .flex()
                             .items_center()
+                            .w(px(164.0))
+                            .h(px(28.0))
+                            .p(px(2.0))
                             .rounded(px(999.0))
                             .bg(pal.bg_pill)
                             .border_1()
                             .border_color(pal.border)
                             .child(
                                 div()
-                                    .id("nav-prev")
-                                    .w(px(26.0))
+                                    .absolute()
+                                    .top(px(2.0))
+                                    .left(px(2.0 + st_range_slide.clamp(0.0, 3.0) * 39.5))
+                                    .w(px(39.5))
                                     .h(px(22.0))
                                     .rounded(px(999.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(pal.bg_pill_active))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.shift_window(-1, cx);
-                                    }))
-                                    .child(
-                                        Icon::new(IconName::ChevronLeft)
-                                            .xsmall()
-                                            .text_color(pal.text_secondary),
-                                    ),
+                                    .bg(pal.bg_pill_active)
+                                    .shadow_xs(),
                             )
+                            .children(
+                                [
+                                    (ScreenTimeRange::Day, txt.st_day),
+                                    (ScreenTimeRange::Week, txt.st_week),
+                                    (ScreenTimeRange::Month, txt.st_month),
+                                    (ScreenTimeRange::Year, txt.st_year),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, (range, label))| {
+                                    let active = self.prefs.screen_time_range == range;
+                                    div()
+                                        .id(("st-range", idx))
+                                        .relative()
+                                        .flex_1()
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(if active {
+                                            pal.text_primary
+                                        } else {
+                                            pal.text_muted
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_screen_time_range(range, cx);
+                                        }))
+                                        .child(label)
+                                }),
+                            ),
+                    )
+                    // 分桶粒度触发胶囊（月/年视图下柔和置灰，对齐 Hindsight）
+                    .child(
+                        div()
+                            .id("st-bucket-trigger")
+                            .h(px(28.0))
+                            .px_2p5()
+                            .rounded(px(999.0))
+                            .bg(pal.bg_pill)
+                            .border_1()
+                            .border_color(if self.screen_time.bucket_menu_open {
+                                pal.today_badge_bg.alpha(0.55)
+                            } else {
+                                pal.border
+                            })
+                            .opacity(if bucket_enabled { 1.0 } else { 0.45 })
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(bucket_enabled, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(pal.bg_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.screen_time.bucket_menu_open =
+                                            !this.screen_time.bucket_menu_open;
+                                        cx.notify();
+                                    }))
+                            })
                             .child(
                                 div()
-                                    .id("nav-today")
-                                    .px_2p5()
-                                    .h(px(22.0))
-                                    .rounded(px(999.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
                                     .text_xs()
                                     .font_medium()
                                     .text_color(pal.text_primary)
-                                    .hover(|s| s.bg(pal.bg_pill_active))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.jump_today(cx);
-                                    }))
-                                    .child(txt.today),
+                                    .child(bucket_label),
                             )
                             .child(
-                                div()
-                                    .id("nav-next")
-                                    .w(px(26.0))
-                                    .h(px(22.0))
-                                    .rounded(px(999.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(pal.bg_pill_active))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.shift_window(1, cx);
-                                    }))
-                                    .child(
-                                        Icon::new(IconName::ChevronRight)
-                                            .xsmall()
-                                            .text_color(pal.text_secondary),
-                                    ),
+                                Icon::new(IconName::ChevronsUpDown)
+                                    .size(px(11.5))
+                                    .text_color(pal.text_muted),
                             ),
                     )
+                    .child(nav_pill)
+            } else {
+                let compare_on =
+                    self.prefs.grid_compare_screen_time && self.screen_time.is_connected();
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    // 网格模式专属「对照」分轨开关（左规划 / 右屏幕时间轨迹）
+                    .when(self.prefs.view_mode == ViewMode::Grid, |el| {
+                        el.child(
+                            div()
+                                .id("grid-compare-st-toggle")
+                                .h(px(28.0))
+                                .px_2p5()
+                                .rounded(px(999.0))
+                                .bg(if compare_on {
+                                    pal.today_badge_bg.alpha(if self.prefs.dark_mode {
+                                        0.20
+                                    } else {
+                                        0.12
+                                    })
+                                } else {
+                                    pal.bg_pill
+                                })
+                                .border_1()
+                                .border_color(if compare_on {
+                                    pal.today_badge_bg.alpha(0.45)
+                                } else {
+                                    pal.border
+                                })
+                                .hover(|s| {
+                                    s.bg(if compare_on {
+                                        pal.today_badge_bg.alpha(if self.prefs.dark_mode {
+                                            0.26
+                                        } else {
+                                            0.18
+                                        })
+                                    } else {
+                                        pal.bg_hover
+                                    })
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_grid_compare_screen_time(cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::Columns2)
+                                        .size(px(12.5))
+                                        .text_color(if compare_on {
+                                            pal.today_badge_bg
+                                        } else {
+                                            pal.text_secondary
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(if compare_on {
+                                            pal.today_badge_bg
+                                        } else {
+                                            pal.text_primary
+                                        })
+                                        .child(txt.st_compare),
+                                ),
+                        )
+                    })
+                    .child(nav_pill)
                     .child({
                         let reduce = cx.reduce_motion();
                         let span_label = UiText::span_trigger_label(lang, self.prefs.days_count);
-                        let target_trig_w = (estimate_pill_width(&span_label, 12.0, 10.0) + 17.0).max(58.0);
+                        let target_trig_w =
+                            (estimate_pill_width(&span_label, 12.0, 10.0) + 17.0).max(58.0);
                         let trig_w = if reduce {
                             target_trig_w
                         } else {
@@ -2904,8 +3232,8 @@ impl Day0App {
                                     .text_color(pal.text_muted),
                             )
                             .child(div().w(px(72.0)).child(Slider::new(&self.zoom_slider))),
-                    ),
-            )
+                    )
+            })
     }
 
     fn render_span_menu(
@@ -3028,6 +3356,7 @@ impl Focusable for Day0App {
 
 impl Render for Day0App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_active_screen_time_loaded();
         let pal = Day0Palette::for_mode(self.prefs.dark_mode);
 
         let left_w = spring(
@@ -3065,6 +3394,17 @@ impl Render for Day0App {
             window,
             cx,
         );
+        let st_bucket_open_t = spring(
+            "day0-st-bucket-open",
+            if self.screen_time.bucket_menu_open {
+                1.0_f32
+            } else {
+                0.0_f32
+            },
+            SPRING_CONTROL,
+            window,
+            cx,
+        );
         let prefs_open_t = spring(
             "day0-prefs-window-open",
             if self.prefs_window_open { 1.0_f32 } else { 0.0_f32 },
@@ -3087,6 +3427,7 @@ impl Render for Day0App {
         let draft_clone = self.draft.clone();
         let active_cursor = self.drag.as_ref().and_then(DragSession::active_cursor);
         let todo_ghost = self.render_floating_todo_ghost(pal);
+        let st_popover = self.render_screen_time_popover(pal, window, cx);
         let onboarding_overlay = self.render_onboarding_overlay(pal, window, cx);
 
         div()
@@ -3129,6 +3470,9 @@ impl Render for Day0App {
                         ViewMode::Agenda => {
                             self.render_agenda_view(pal, window, cx).into_any_element()
                         }
+                        ViewMode::ScreenTime => {
+                            self.render_screen_time_view(pal, window, cx).into_any_element()
+                        }
                     })
                     .when(right_w > 0.5, |el| {
                         el.child(self.render_todo_drawer(pal, right_w, cx))
@@ -3160,6 +3504,11 @@ impl Render for Day0App {
             .when(self.span_menu_open || span_open_t > 0.03, |el| {
                 el.child(self.render_span_menu(span_open_t, pal, window, cx))
             })
+            .when(
+                self.screen_time.bucket_menu_open || st_bucket_open_t > 0.03,
+                |el| el.child(self.render_st_bucket_menu(st_bucket_open_t, pal, cx)),
+            )
+            .when_some(st_popover, |el, pop| el.child(pop))
             .when(self.settings_open, |el| {
                 el.child(self.render_settings_menu(settings_open_t, pal, window, cx))
             })
@@ -3203,4 +3552,19 @@ impl Render for Day0App {
                 )
             })
     }
+}
+
+/// 按自然月偏移日期并自动将月末对齐至目标月最大天数（供屏幕时间月/年视图翻页复用）。
+fn shift_months(date: NaiveDate, delta_months: i32) -> NaiveDate {
+    let total = date.year() * 12 + (date.month() as i32 - 1) + delta_months;
+    let y = total.div_euclid(12);
+    let m = (total.rem_euclid(12) + 1) as u32;
+    let mut d = date.day();
+    while d > 1 {
+        if let Some(res) = NaiveDate::from_ymd_opt(y, m, d) {
+            return res;
+        }
+        d -= 1;
+    }
+    NaiveDate::from_ymd_opt(y, m, 1).unwrap_or(date)
 }

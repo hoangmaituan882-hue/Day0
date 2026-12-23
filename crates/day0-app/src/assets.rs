@@ -12,6 +12,7 @@ const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/day0-icon.png");
 icon_assets!(
     Day0Icons,
     [
+        Activity,
         ArrowLeft,
         ArrowRight,
         ArrowUp,
@@ -29,6 +30,7 @@ icon_assets!(
         Clock,
         Code,
         Coffee,
+        Columns2,
         Columns3,
         Contrast,
         Cross,
@@ -41,6 +43,7 @@ icon_assets!(
         FolderOpen,
         Footprints,
         Gift,
+        Globe,
         GripVertical,
         Hand,
         HouseHeart,

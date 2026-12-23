@@ -225,6 +225,34 @@ pub struct TodoItem {
 pub enum ViewMode {
     Grid,
     Agenda,
+    ScreenTime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenTimeRange {
+    Day,
+    #[default]
+    Week,
+    Month,
+    Year,
+}
+
+impl ScreenTimeRange {
+    pub const ALL: [Self; 4] = [Self::Day, Self::Week, Self::Month, Self::Year];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Day => 0,
+            Self::Week => 1,
+            Self::Month => 2,
+            Self::Year => 3,
+        }
+    }
+}
+
+fn default_st_bucket_mins() -> u16 {
+    15
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +292,18 @@ pub struct AppPrefs {
     pub card_style: CardStyle,
     #[serde(default)]
     pub has_completed_onboarding: bool,
+    /// 网格视图下开启「对照」双轨（左规划日程 / 右 ClipFlow 屏幕时间轨迹）
+    #[serde(default)]
+    pub grid_compare_screen_time: bool,
+    /// 屏幕时间视图子范围（日 / 周 / 月 / 年）
+    #[serde(default)]
+    pub screen_time_range: ScreenTimeRange,
+    /// 屏幕时间分桶聚合粒度（5 / 15 / 30 / 60 分钟，默认 15m 对齐 Hindsight）
+    #[serde(default = "default_st_bucket_mins")]
+    pub screen_time_bucket_mins: u16,
+    /// 可选手动覆盖的 ClipFlow 数据目录（为空时自动探测环境变量 / runtime.json / 默认目录）
+    #[serde(default)]
+    pub clipflow_data_dir: Option<String>,
 }
 
 impl Default for AppPrefs {
@@ -280,6 +320,10 @@ impl Default for AppPrefs {
             lang: AppLang::Zh,
             card_style: CardStyle::Classic,
             has_completed_onboarding: false,
+            grid_compare_screen_time: false,
+            screen_time_range: ScreenTimeRange::Week,
+            screen_time_bucket_mins: 15,
+            clipflow_data_dir: None,
         }
     }
 }
@@ -298,6 +342,22 @@ pub fn format_duration_short(mins: u16) -> String {
         (0, m) => format!("{m}m"),
         (h, 0) => format!("{h}h"),
         (h, m) => format!("{h}h {m:02}m"),
+    }
+}
+
+/// Hindsight 风格紧凑毫秒时长格式化（`< 1m` 显秒如 `44s`，`< 1h` 显分如 `38m`，`>= 1h` 显 `4h 25m`）。
+pub fn format_duration_ms(ms: i64) -> String {
+    let total_secs = (ms.max(0) + 500) / 1000;
+    if total_secs < 60 {
+        return format!("{}s", total_secs.max(1));
+    }
+    let total_mins = (total_secs + 30) / 60;
+    let h = total_mins / 60;
+    let m = total_mins % 60;
+    match (h, m) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
     }
 }
 
