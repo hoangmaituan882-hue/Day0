@@ -83,6 +83,7 @@ pub struct Day0App {
     pub(crate) onboarding_started_at: Option<Instant>,
     pub(crate) onboarding_step_at: Option<Instant>,
     pub(crate) onboarding_closing_at: Option<Instant>,
+    pub(crate) onboarding_preview_anim: crate::ui::onboarding::OnboardingPreviewAnim,
     pub(crate) lang_reel_open: bool,
     pub(crate) lang_reel_hover: usize,
     pub(crate) shortcuts_expanded: bool,
@@ -282,6 +283,8 @@ impl Day0App {
         let init_hour_h = prefs.hour_height;
         let show_onboarding = !prefs.has_completed_onboarding;
         let onboard_now = show_onboarding.then(Instant::now);
+        let onboarding_preview_anim =
+            crate::ui::onboarding::OnboardingPreviewAnim::from_prefs(&prefs);
         Self {
             store,
             events,
@@ -306,6 +309,7 @@ impl Day0App {
             onboarding_started_at: onboard_now,
             onboarding_step_at: onboard_now,
             onboarding_closing_at: None,
+            onboarding_preview_anim,
             lang_reel_open: false,
             lang_reel_hover: 0,
             shortcuts_expanded: false,

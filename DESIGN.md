@@ -114,7 +114,7 @@
 | `LiquidPillState` + `CardEdgeGeom` + `render_liquid_pill_overlay` | [liquid_pill.rs](crates/day0-app/src/ui/liquid_pill.rs) | G1 三次贝塞尔液态桥、可中断弹射与实时追踪弧线融没胶囊 |
 | `BoundsTracker` | [drag.rs](crates/day0-app/src/ui/drag.rs) | 基于 `gpui::canvas` `prepaint` 的零成本绝对坐标采集器，用于任意拖拽/锚点浮层定位 |
 | `APP_ICON_ASSET` + Win32 `day0.ico` | [assets.rs](crates/day0-app/src/assets.rs) / [build.rs](crates/day0-app/build.rs) | macOS Liquid Glass 超椭圆图标（内置透明 PNG 供 UI 渲染 + EXE/任务栏资源 ID 1） |
-| `render_onboarding_overlay` / `replay_onboarding` | [onboarding.rs](crates/day0-app/src/ui/onboarding.rs) | 首次启动落日极光幕布 + `EvenOdd` 超椭圆传送门开场动画与三步实时预览新手引导（支持设置页随时重播） |
+| `render_onboarding_overlay` / `replay_onboarding` | [onboarding.rs](crates/day0-app/src/ui/onboarding.rs) | 首次启动落日极光幕布 + `EvenOdd` 超椭圆传送门、斜视 3D 移轴柔焦实时联动背景（随主题/卡片/天数/议程丝滑变形）与三步新手引导（支持设置页重播） |
 
 ### 4.3 桌面端标准 UI 范式（直接复制结构即可）
 1. **固定内高零抽搐抽屉（已复用于时间盘 & 图标盘）**：
