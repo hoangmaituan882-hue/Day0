@@ -1,23 +1,24 @@
-use std::collections::HashMap;
+use std::rc::Rc;
 
 use chrono::{Datelike, NaiveDate};
 use gpui::{
     AnyElement, BoxShadow, ClickEvent, Context, CursorStyle, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled,
-    Window, div, point, prelude::FluentBuilder, px, relative,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px, relative,
 };
-use gpui_component::{
+use crate::kit::{
     Icon, StyledExt, h_flex, scroll::ScrollableElement, v_flex,
 };
 use gpui_kit_assets::IconName;
 
 use day0_core::layout::{
-    MonthTimedItem, events_for_day_sorted, layout_month_week_with_sort, month_grid_dates,
+    MonthTimedItem, MonthWeekLayout, events_for_day_sorted, layout_month_week_with_sort,
+    month_grid_dates,
 };
 use day0_core::lunar::lunar_short_label;
 use day0_core::model::{
     CalendarColor, CalendarEvent, CardStyle, MonthAdjacentEvents, MonthPastEvents,
-    MonthScrollDirection, format_minutes, weekday_long,
+    MonthScrollDirection, MonthSortOrder, format_minutes, weekday_long,
 };
 
 use crate::assets::day_icon_by_key;
@@ -179,36 +180,79 @@ impl Day0App {
         }) - chrono::Duration::days(1);
         let grid_dates = month_grid_dates(year, month);
         let weeks_count = (grid_dates.len() / 7).max(1);
-        let visible_events = self.visible_events();
-        let event_map: HashMap<&str, &CalendarEvent> = visible_events
-            .iter()
-            .map(|ev| (ev.id.as_str(), ev))
-            .collect();
-        let month_layout_events: Vec<CalendarEvent> = if adjacent_mode == MonthAdjacentEvents::Hide
-        {
-            visible_events
-                .iter()
-                .filter_map(|ev| {
-                    if !ev.all_day || ev.recurrence.is_recurring() {
-                        return Some(ev.clone());
-                    }
-                    let ev_end = ev.end_date.max(ev.start_date);
-                    if ev_end < month_start || ev.start_date > month_end {
-                        return None;
-                    }
-                    let mut clipped = ev.clone();
-                    clipped.start_date = ev.start_date.max(month_start);
-                    clipped.end_date = ev_end.min(month_end);
-                    Some(clipped)
-                })
-                .collect()
-        } else {
-            Vec::new()
+        let sort_disc: u8 = match sort_order {
+            MonthSortOrder::Time => 0,
+            MonthSortOrder::Color => 1,
+            MonthSortOrder::Title => 2,
+            MonthSortOrder::Calendar => 3,
         };
-        let week_events: &[CalendarEvent] = if adjacent_mode == MonthAdjacentEvents::Hide {
-            &month_layout_events
-        } else {
-            &visible_events
+        let adj_disc: u8 = match adjacent_mode {
+            MonthAdjacentEvents::Show => 0,
+            MonthAdjacentEvents::Fade => 1,
+            MonthAdjacentEvents::Hide => 2,
+        };
+        let cache_key = (
+            year,
+            month,
+            self.events_rev,
+            self.hidden_colors_bitmask(),
+            focus_mask,
+            sort_disc,
+            adj_disc,
+        );
+        let week_layouts: Rc<Vec<MonthWeekLayout>> = {
+            let cached = self
+                .month_layout_cache
+                .borrow()
+                .as_ref()
+                .and_then(|(k, v)| (*k == cache_key).then(|| Rc::clone(v)));
+            if let Some(hit) = cached {
+                hit
+            } else {
+                let visible_rc = self.visible_events_rc();
+                let month_layout_events: Vec<CalendarEvent> =
+                    if adjacent_mode == MonthAdjacentEvents::Hide {
+                        visible_rc
+                            .iter()
+                            .filter_map(|ev| {
+                                if !ev.all_day || ev.recurrence.is_recurring() {
+                                    return Some(ev.clone());
+                                }
+                                let ev_end = ev.end_date.max(ev.start_date);
+                                if ev_end < month_start || ev.start_date > month_end {
+                                    return None;
+                                }
+                                let mut clipped = ev.clone();
+                                clipped.start_date = ev.start_date.max(month_start);
+                                clipped.end_date = ev_end.min(month_end);
+                                Some(clipped)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let week_events: &[CalendarEvent] = if adjacent_mode == MonthAdjacentEvents::Hide {
+                    &month_layout_events
+                } else {
+                    &visible_rc
+                };
+                let mut computed = Vec::with_capacity(weeks_count);
+                for r_idx in 0..weeks_count {
+                    let start = r_idx * 7;
+                    if let Ok(week_days) = <[NaiveDate; 7]>::try_from(&grid_dates[start..start + 7])
+                    {
+                        computed.push(layout_month_week_with_sort(
+                            week_events,
+                            week_days,
+                            focus_mask,
+                            sort_order,
+                        ));
+                    }
+                }
+                let rc = Rc::new(computed);
+                *self.month_layout_cache.borrow_mut() = Some((cache_key, Rc::clone(&rc)));
+                rc
+            }
         };
 
         let reveal_op = if reduce {
@@ -307,7 +351,9 @@ impl Day0App {
                 Ok(arr) => arr,
                 Err(_) => continue,
             };
-            let week = layout_month_week_with_sort(week_events, week_days, focus_mask, sort_order);
+            let Some(week) = week_layouts.get(r_idx) else {
+                continue;
+            };
             let visible_ad_lanes = week.all_day_lanes.min(max_ad_cap);
 
             // 1. 跨天全天连续胶囊覆盖层（直接在周行坐标系定位，无缝跨列）
@@ -392,9 +438,11 @@ impl Day0App {
                 } else {
                     pal.card_styled(eff_span_color, dark, span_style)
                 };
-                let span_id_rclick = span.event_id.clone();
-                let full_event = event_map.get(span.event_id.as_str()).copied().cloned();
-                let is_done = full_event.as_ref().is_some_and(|e| e.completed);
+                let span_id_drag: SharedString = span.event_id.clone().into();
+                let span_id_rclick = span_id_drag.clone();
+                let full_event_ref = self.find_event_by_id(span.event_id.as_str());
+                let has_event = full_event_ref.is_some();
+                let is_done = full_event_ref.is_some_and(|e| e.completed);
                 let is_dragged = dragged_id.as_deref() == Some(span.event_id.as_str());
                 let any_in_month = (eff_col_start..eff_col_end)
                     .any(|c| week_days[c].month() == month);
@@ -554,7 +602,7 @@ impl Day0App {
                                     .when(is_done, |s| s.line_through())
                                     .child(title_text),
                             )
-                            .when_some(full_event, |el, ev_full| {
+                            .when(has_event, |el| {
                                 el.on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, mouse_ev: &MouseDownEvent, _, cx| {
@@ -572,12 +620,16 @@ impl Day0App {
                                         } else {
                                             week_days[eff_col_start]
                                         };
-                                        this.start_month_event_drag(
-                                            ev_full.clone(),
-                                            origin_d,
-                                            mouse_ev,
-                                            cx,
-                                        );
+                                        if let Some(ev_full) =
+                                            this.find_event_by_id(&span_id_drag).cloned()
+                                        {
+                                            this.start_month_event_drag(
+                                                ev_full,
+                                                origin_d,
+                                                mouse_ev,
+                                                cx,
+                                            );
+                                        }
                                     }),
                                 )
                             })
@@ -907,7 +959,8 @@ impl Day0App {
                             let classic_norm = pal.card(eff_color, dark);
                             let classic_alt = alt_pal.card(eff_color, !dark);
                             let cc = if cell_t >= 0.5 { cc_alt } else { cc_norm };
-                            let ev_id_rclick = ev.id.clone();
+                            let ev_id_drag: SharedString = ev.id.clone().into();
+                            let ev_id_rclick = ev_id_drag.clone();
                             let is_done = ev.completed;
                             let is_dragged = dragged_id.as_deref() == Some(ev.id.as_str());
                             let is_spot_target = spot_ref.is_some_and(|(spot_id, spot_day, _, _)| {
@@ -943,7 +996,6 @@ impl Day0App {
                             };
                             let time_str = format_minutes(ev.start_min);
                             let title_str = ev.title.clone();
-                            let ev_drag = ev.clone();
                             let is_multiline = plan.alloc_lines > 1;
                             let strip_h = plan.height;
 
@@ -1321,12 +1373,16 @@ impl Day0App {
                                         MouseButton::Left,
                                         cx.listener(move |this, mouse_ev: &MouseDownEvent, _, cx| {
                                             cx.stop_propagation();
-                                            this.start_month_event_drag(
-                                                ev_drag.clone(),
-                                                day,
-                                                mouse_ev,
-                                                cx,
-                                            );
+                                            if let Some(ev_data) =
+                                                this.find_event_by_id(&ev_id_drag).cloned()
+                                            {
+                                                this.start_month_event_drag(
+                                                    ev_data,
+                                                    day,
+                                                    mouse_ev,
+                                                    cx,
+                                                );
+                                            }
                                         }),
                                     )
                                     .on_mouse_down(
@@ -1874,8 +1930,9 @@ impl Day0App {
         let show_lunar = self.prefs.show_lunar;
         let is_today = day == self.today;
 
+        let visible_rc = self.visible_events_rc();
         let day_events =
-            events_for_day_sorted(&self.visible_events(), day, self.prefs.month_sort_order);
+            events_for_day_sorted(&visible_rc, day, self.prefs.month_sort_order);
 
         let ot = if reduce { 1.0 } else { open_t.clamp(0.0, 1.0) };
         let elapsed = if reduce {
@@ -1930,7 +1987,17 @@ impl Day0App {
                     el.occlude()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                if ev.click_count >= 2 {
+                                    if let Some((day, anchor, _)) = this.day_peek {
+                                        if f32::from(ev.position.x - anchor.x).abs() <= 14.0
+                                            && f32::from(ev.position.y - anchor.y).abs() <= 14.0
+                                        {
+                                            this.drill_to_day_grid(day, cx);
+                                            return;
+                                        }
+                                    }
+                                }
                                 this.close_day_peek(cx);
                             }),
                         )

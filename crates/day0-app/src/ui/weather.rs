@@ -6,7 +6,7 @@ use gpui::{
     AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
     Point, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb,
 };
-use gpui_component::{Icon, StyledExt, h_flex, v_flex};
+use crate::kit::{Icon, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use day0_core::weather::{

@@ -7,13 +7,14 @@
 //!   窗口标题去噪清洗（去零宽字符 / 未读角标 / Edge 多标签计数 / 宿主后缀）、IDE 斜杠工作区、手动离线活动与离开空白；
 //! - 同时输出「Hindsight 多日/对照分桶块」与「简洁版并行泳道主题与精确时刻块」，零帧级重复 SQL，所有排序 100% 确定性。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use chrono::{Duration, Local, NaiveDate, TimeZone, Timelike};
-use rusqlite::{Connection, ErrorCode, OpenFlags, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 
 use crate::model::{AppLang, CalendarColor};
@@ -386,9 +387,42 @@ pub fn thread_accent_hex(color_index: usize, dark: bool) -> u32 {
     }
 }
 
+#[inline]
+fn ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+#[inline]
+fn trim_ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
+    let t = s.trim();
+    if t.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(t.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(t)
+    }
+}
+
+#[inline]
+fn clean_host_cow(raw: &str) -> Cow<'_, str> {
+    let s = raw.trim().trim_end_matches('.');
+    let stripped = if s.len() >= 4 && s.as_bytes()[..4].eq_ignore_ascii_case(b"www.") {
+        &s[4..]
+    } else {
+        s
+    };
+    if stripped.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(stripped.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(stripped)
+    }
+}
+
 pub fn clean_host(raw: &str) -> String {
-    let s = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    s.strip_prefix("www.").unwrap_or(&s).to_string()
+    clean_host_cow(raw).into_owned()
 }
 
 pub fn friendly_site_name(host: &str) -> String {
@@ -736,7 +770,7 @@ fn looks_like_github_repo_title(title: &str) -> bool {
 }
 
 fn infer_domain_from_title(title: &str) -> Option<String> {
-    let lower = title.to_ascii_lowercase();
+    let lower = ascii_lowercase_cow(title);
     for token in lower.split(|c: char| {
         c.is_whitespace() || matches!(c, '|' | '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'')
     }) {
@@ -819,7 +853,7 @@ fn infer_domain_from_title(title: &str) -> Option<String> {
     for (patterns, dom) in SITE_MAP {
         if patterns
             .iter()
-            .any(|p| contains_keyword_boundary(&lower, p))
+            .any(|p| contains_keyword_boundary(lower.as_ref(), p))
         {
             return Some((*dom).to_string());
         }
@@ -840,22 +874,29 @@ pub fn infer_browser_domain(
     if !is_browser_exe(exe_key) {
         return None;
     }
-    let clean_sub = clean_window_title_text(subwindow_name, app_name);
-    if !clean_sub.is_empty() {
-        if let Some(d) = infer_domain_from_title(&clean_sub) {
-            return Some(d);
+    if !subwindow_name.is_empty() {
+        let clean_sub = clean_window_title_text(subwindow_name, app_name);
+        if !clean_sub.is_empty() {
+            if let Some(d) = infer_domain_from_title(&clean_sub) {
+                return Some(d);
+            }
         }
     }
-    let clean_raw = clean_window_title_text(raw_title, app_name);
-    if !clean_raw.is_empty() {
-        return infer_domain_from_title(&clean_raw);
+    if !raw_title.is_empty() {
+        let clean_raw = clean_window_title_text(raw_title, app_name);
+        if !clean_raw.is_empty() {
+            return infer_domain_from_title(&clean_raw);
+        }
     }
     None
 }
 
 fn extract_slash_workspace(exe_key: &str, title: &str) -> Option<String> {
-    let key = exe_key.trim().to_ascii_lowercase();
-    if !SLASH_WORKSPACE_EXES.iter().any(|k| *k == key) {
+    let key = exe_key.trim();
+    if !SLASH_WORKSPACE_EXES
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(key))
+    {
         return None;
     }
     let (left, right) = title.split_once(" / ")?;
@@ -924,15 +965,49 @@ pub struct CategoryMeta {
 struct CompiledRule {
     exe_lower: Option<String>,
     domain_lower: Option<String>,
-    dot_domain: Option<String>,
     title_lower: Option<String>,
     category_id: String,
 }
 
 #[derive(Clone, Debug)]
+struct CompiledDomainRule {
+    exe_lower: Option<String>,
+    title_lower: Option<String>,
+    cat_idx: usize,
+    is_video: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledTitleRule {
+    exe_lower: Option<String>,
+    title_lower: String,
+    cat_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CompiledExeRule {
+    cat_idx: usize,
+    is_browsing: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct CategoryClassifier {
-    cats: HashMap<String, CategoryMeta>,
-    rules: Vec<CompiledRule>,
+    cat_list: Vec<CategoryMeta>,
+    cat_index: HashMap<String, usize>,
+    domain_rules: Vec<CompiledDomainRule>,
+    domain_index: HashMap<String, Vec<usize>>,
+    title_rules: Vec<CompiledTitleRule>,
+    exe_exact: HashMap<String, (CompiledExeRule, Option<usize>)>,
+    exe_contains: Vec<(&'static str, usize)>,
+    cat_work: Option<usize>,
+    cat_dev: usize,
+    cat_browsing: usize,
+    cat_entertainment: usize,
+    cat_video: Option<usize>,
+    cat_ai: Option<usize>,
+    cat_design: Option<usize>,
+    cat_office: Option<usize>,
+    cat_utilities: usize,
 }
 
 impl CategoryClassifier {
@@ -946,6 +1021,137 @@ impl CategoryClassifier {
             }
         }
         Self::builtin_default(lang)
+    }
+
+    fn build_indexed(
+        mut cats: HashMap<String, CategoryMeta>,
+        rules: Vec<CompiledRule>,
+        lang: AppLang,
+    ) -> Self {
+        for (id, zh, ja, col) in [
+            ("development", "开发编程", "開発", 0x4C7DF0),
+            ("work", "工作", "仕事", 0x14B8A6),
+            ("browsing", "网页浏览", "ブラウジング", 0x3B82F6),
+            ("entertainment", "娱乐休闲", "娯楽", 0xF59E0B),
+            ("video", "影音视频", "動画", 0xEA8C38),
+            ("utilities", "效率与系统", "ユーティリティ", 0x8B93A3),
+        ] {
+            cats.entry(id.to_string()).or_insert_with(|| CategoryMeta {
+                id: id.to_string(),
+                name: match lang {
+                    AppLang::Zh => zh.to_string(),
+                    AppLang::Ja => ja.to_string(),
+                },
+                color_hex: col,
+            });
+        }
+
+        let mut cat_list = Vec::with_capacity(cats.len());
+        let mut cat_index = HashMap::with_capacity(cats.len());
+        for (id, meta) in cats {
+            let idx = cat_list.len();
+            cat_list.push(meta);
+            cat_index.insert(id, idx);
+        }
+
+        let mut domain_rules = Vec::new();
+        let mut domain_index: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut title_rules = Vec::new();
+        let mut exe_exact: HashMap<String, (CompiledExeRule, Option<usize>)> = HashMap::new();
+
+        for r in rules {
+            let Some(&cat_idx) = cat_index.get(&r.category_id) else {
+                continue;
+            };
+            if let Some(dom) = r.domain_lower {
+                let d_idx = domain_rules.len();
+                let is_video = r.category_id == "video";
+                domain_rules.push(CompiledDomainRule {
+                    exe_lower: r.exe_lower,
+                    title_lower: r.title_lower,
+                    cat_idx,
+                    is_video,
+                });
+                domain_index.entry(dom).or_default().push(d_idx);
+            } else if let Some(title) = r.title_lower {
+                title_rules.push(CompiledTitleRule {
+                    exe_lower: r.exe_lower,
+                    title_lower: title,
+                    cat_idx,
+                });
+            } else if let Some(exe) = r.exe_lower {
+                let is_browsing = r.category_id == "browsing";
+                match exe_exact.get_mut(&exe) {
+                    None => {
+                        exe_exact.insert(
+                            exe,
+                            (
+                                CompiledExeRule {
+                                    cat_idx,
+                                    is_browsing,
+                                },
+                                None,
+                            ),
+                        );
+                    }
+                    Some((first, non_browsing_override)) => {
+                        if first.is_browsing && !is_browsing && non_browsing_override.is_none() {
+                            *non_browsing_override = Some(cat_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut exe_contains: Vec<(&'static str, usize)> = Vec::with_capacity(6);
+        if let Some(&dev_i) = cat_index.get("development") {
+            exe_contains.push(("t3 code", dev_i));
+            exe_contains.push(("antigravity", dev_i));
+            exe_contains.push(("day0", dev_i));
+        }
+        if let Some(&comm_i) = cat_index.get("communication") {
+            exe_contains.push(("qqkit", comm_i));
+        }
+        if let Some(&files_i) = cat_index.get("files") {
+            exe_contains.push(("pulse", files_i));
+        }
+        if let Some(&clip_i) = cat_index.get("system").or_else(|| cat_index.get("utilities")) {
+            exe_contains.push(("clipflow", clip_i));
+        }
+
+        let cat_work = cat_index.get("work").copied();
+        let cat_dev = cat_index["development"];
+        let cat_browsing = cat_index["browsing"];
+        let cat_entertainment = cat_index["entertainment"];
+        let cat_video = cat_index.get("video").copied();
+        let cat_ai = cat_index.get("ai").copied();
+        let cat_design = cat_index.get("design").copied();
+        let cat_office = cat_index.get("office").copied();
+        let cat_utilities = cat_index["utilities"];
+
+        Self {
+            cat_list,
+            cat_index,
+            domain_rules,
+            domain_index,
+            title_rules,
+            exe_exact,
+            exe_contains,
+            cat_work,
+            cat_dev,
+            cat_browsing,
+            cat_entertainment,
+            cat_video,
+            cat_ai,
+            cat_design,
+            cat_office,
+            cat_utilities,
+        }
+    }
+
+    #[inline]
+    fn cat_by_id(&self, id: &str) -> Option<&CategoryMeta> {
+        self.cat_index.get(id).map(|&idx| &self.cat_list[idx])
     }
 
     fn from_parsed(file: RawCategoriesFile, lang: AppLang) -> Self {
@@ -992,14 +1198,12 @@ impl CategoryClassifier {
                     .domain
                     .map(|s| clean_host(&s))
                     .filter(|s| !s.is_empty());
-                let dot_domain = dom.as_ref().map(|d| format!(".{d}"));
                 CompiledRule {
                     exe_lower: r
                         .exe
                         .map(|s| s.trim().to_ascii_lowercase())
                         .filter(|s| !s.is_empty()),
                     domain_lower: dom,
-                    dot_domain,
                     title_lower: r
                         .title_contains
                         .map(|s| s.trim().to_ascii_lowercase())
@@ -1009,9 +1213,7 @@ impl CategoryClassifier {
             })
             .collect();
 
-        let mut clf = Self { cats, rules };
-        clf.ensure_stage_fallbacks(lang);
-        clf
+        Self::build_indexed(cats, rules, lang)
     }
 
     /// 完整内置 ClipFlow 默认规则集（新装 ClipFlow 无 legacy `categories.json` 时同样 100% 精准归类）。
@@ -1052,7 +1254,6 @@ impl CategoryClassifier {
             rules.push(CompiledRule {
                 exe_lower: Some(exe.to_ascii_lowercase()),
                 domain_lower: None,
-                dot_domain: None,
                 title_lower: None,
                 category_id: cid.to_string(),
             });
@@ -1129,7 +1330,6 @@ impl CategoryClassifier {
             let d = clean_host(dom);
             rules.push(CompiledRule {
                 exe_lower: None,
-                dot_domain: Some(format!(".{d}")),
                 domain_lower: Some(d),
                 title_lower: None,
                 category_id: cid.to_string(),
@@ -1169,31 +1369,7 @@ impl CategoryClassifier {
             add_dom(dom, cid);
         }
 
-        let mut clf = Self { cats, rules };
-        clf.ensure_stage_fallbacks(lang);
-        clf
-    }
-
-    fn ensure_stage_fallbacks(&mut self, lang: AppLang) {
-        for (id, zh, ja, col) in [
-            ("development", "开发编程", "開発", 0x4C7DF0),
-            ("work", "工作", "仕事", 0x14B8A6),
-            ("browsing", "网页浏览", "ブラウジング", 0x3B82F6),
-            ("entertainment", "娱乐休闲", "娯楽", 0xF59E0B),
-            ("video", "影音视频", "動画", 0xEA8C38),
-            ("utilities", "效率与系统", "ユーティリティ", 0x8B93A3),
-        ] {
-            self.cats
-                .entry(id.to_string())
-                .or_insert_with(|| CategoryMeta {
-                    id: id.to_string(),
-                    name: match lang {
-                        AppLang::Zh => zh.to_string(),
-                        AppLang::Ja => ja.to_string(),
-                    },
-                    color_hex: col,
-                });
-        }
+        Self::build_indexed(cats, rules, lang)
     }
 
     /// 精确对齐 ClipFlow 分类优先级：域名规则 > 标题规则 > 进程 exe 规则（泛化浏览器规则不覆盖明确 stage）> stage 回退。
@@ -1204,130 +1380,128 @@ impl CategoryClassifier {
         raw_title: &str,
         stage: &str,
     ) -> &CategoryMeta {
-        let exe_l = exe_key.trim().to_ascii_lowercase();
-        let dom_l = domain.map(clean_host).filter(|d| !d.is_empty());
-        let title_l = raw_title.to_ascii_lowercase();
+        let exe_l = trim_ascii_lowercase_cow(exe_key);
+        let dom_l = domain.map(clean_host_cow).filter(|d| !d.is_empty());
+        let mut title_l: Option<Cow<'_, str>> = None;
 
-        // 1. 优先命中域名规则（零额外字符串分配：直接使用预计算的 dot_domain，并校验 exe/title 附加条件）
+        // 1. 优先命中域名规则（按域名与父级后缀 O(点数) 哈希索引，同时严格保留原始规则先后顺序）
         if let Some(ref d) = dom_l {
-            for r in &self.rules {
-                if let Some(ref rd) = r.domain_lower {
-                    let dom_ok = d == rd
-                        || r.dot_domain
-                            .as_deref()
-                            .is_some_and(|suffix| d.ends_with(suffix));
-                    if !dom_ok {
-                        continue;
-                    }
-                    let exe_ok = r.exe_lower.as_deref().is_none_or(|re| re == exe_l);
-                    let title_ok = r
-                        .title_lower
-                        .as_deref()
-                        .is_none_or(|rt| title_l.contains(rt));
-                    if exe_ok && title_ok {
-                        // 尊重 ClipFlow 的视频学习判定：若 B 站 / YouTube 被标为 create/flow 则归入工作学习而非纯娱乐
-                        if r.category_id == "video" && matches!(stage, "flow" | "create") {
-                            if let Some(m) = self.cats.get("work") {
-                                return m;
+            if !self.domain_index.is_empty() {
+                let mut best_rule_idx: Option<usize> = None;
+                let mut cur: &str = d.as_ref();
+                loop {
+                    if let Some(indices) = self.domain_index.get(cur) {
+                        for &r_idx in indices {
+                            if best_rule_idx.is_some_and(|b| r_idx >= b) {
+                                break;
+                            }
+                            let r = &self.domain_rules[r_idx];
+                            let exe_ok = r
+                                .exe_lower
+                                .as_deref()
+                                .is_none_or(|re| re == exe_l.as_ref());
+                            if !exe_ok {
+                                continue;
+                            }
+                            let title_ok = match r.title_lower.as_deref() {
+                                None => true,
+                                Some(rt) => {
+                                    let tl = title_l
+                                        .get_or_insert_with(|| ascii_lowercase_cow(raw_title));
+                                    tl.contains(rt)
+                                }
+                            };
+                            if title_ok {
+                                best_rule_idx = Some(r_idx);
+                                break;
                             }
                         }
-                        if let Some(meta) = self.cats.get(&r.category_id) {
-                            return meta;
+                    }
+                    match cur.find('.') {
+                        Some(dot) => cur = &cur[dot + 1..],
+                        None => break,
+                    }
+                }
+                if let Some(r_idx) = best_rule_idx {
+                    let r = &self.domain_rules[r_idx];
+                    // 尊重 ClipFlow 的视频学习判定：若 B 站 / YouTube 被标为 create/flow 则归入工作学习而非纯娱乐
+                    if r.is_video && matches!(stage, "flow" | "create") {
+                        if let Some(w_idx) = self.cat_work {
+                            return &self.cat_list[w_idx];
                         }
                     }
+                    return &self.cat_list[r.cat_idx];
                 }
             }
             // 内置常见娱乐/AI/开发域名兜底（防止旧版精简 categories.json 遗漏 x.com/douyu.com 等规则导致被浏览器泛化规则吞掉）
-            let builtin_dom_cat = match d.as_str() {
+            let builtin_idx = match d.as_ref() {
                 "x.com" | "twitter.com" | "weibo.com" | "xiaohongshu.com" | "reddit.com" => {
-                    Some("entertainment")
+                    Some(self.cat_entertainment)
                 }
                 "douyu.com" | "huya.com" | "douyin.com" | "twitch.tv" | "netflix.com" => {
-                    Some("video")
+                    self.cat_video
                 }
-                "aistudio.google.com" | "chat.deepseek.com" | "perplexity.ai" => Some("ai"),
+                "aistudio.google.com" | "chat.deepseek.com" | "perplexity.ai" => self.cat_ai,
                 "docs.rs" | "stackoverflow.com" | "developer.mozilla.org"
-                | "developer.apple.com" | "gitlab.com" | "localhost" => Some("development"),
-                "figma.com" => Some("design"),
-                "notion.so" => Some("office"),
+                | "developer.apple.com" | "gitlab.com" | "localhost" => Some(self.cat_dev),
+                "figma.com" => self.cat_design,
+                "notion.so" => self.cat_office,
                 _ => None,
             };
-            if let Some(cid) = builtin_dom_cat {
-                if let Some(meta) = self.cats.get(cid) {
-                    return meta;
-                }
+            if let Some(idx) = builtin_idx {
+                return &self.cat_list[idx];
             }
         }
 
         // 2. 命中标题包含规则
-        if !title_l.is_empty() {
-            for r in &self.rules {
-                if let Some(ref rt) = r.title_lower {
-                    let exe_ok = r.exe_lower.as_deref().is_none_or(|re| re == exe_l);
-                    if r.domain_lower.is_none() && exe_ok && title_l.contains(rt.as_str()) {
-                        if let Some(meta) = self.cats.get(&r.category_id) {
-                            return meta;
-                        }
-                    }
+        if !self.title_rules.is_empty() && !raw_title.is_empty() {
+            let tl = title_l.get_or_insert_with(|| ascii_lowercase_cow(raw_title));
+            for r in &self.title_rules {
+                let exe_ok = r
+                    .exe_lower
+                    .as_deref()
+                    .is_none_or(|re| re == exe_l.as_ref());
+                if exe_ok && tl.contains(r.title_lower.as_str()) {
+                    return &self.cat_list[r.cat_idx];
                 }
             }
         }
 
-        // 3. 命中进程 exe 规则（但泛化浏览器 browsing 规则不遮蔽明确的 flow/create/distract stage）
+        // 3. 命中进程 exe 规则（O(1) 哈希查表；泛化浏览器 browsing 规则不遮蔽明确的 flow/create/distract stage）
         let mut generic_browser_hit: Option<&CategoryMeta> = None;
         if !exe_l.is_empty() {
-            for r in &self.rules {
-                if r.domain_lower.is_none() && r.title_lower.is_none() {
-                    if r.exe_lower.as_deref() == Some(exe_l.as_str()) {
-                        if let Some(meta) = self.cats.get(&r.category_id) {
-                            if r.category_id == "browsing"
-                                && matches!(stage, "flow" | "create" | "distract")
-                            {
-                                generic_browser_hit = Some(meta);
-                            } else {
-                                return meta;
-                            }
-                        }
+            if let Some(&(first, non_browsing_override)) = self.exe_exact.get(exe_l.as_ref()) {
+                if first.is_browsing && matches!(stage, "flow" | "create" | "distract") {
+                    if let Some(ov_idx) = non_browsing_override {
+                        return &self.cat_list[ov_idx];
                     }
+                    generic_browser_hit = Some(&self.cat_list[first.cat_idx]);
+                } else {
+                    return &self.cat_list[first.cat_idx];
                 }
             }
-        }
 
-        // 4. 常见工具兜底（覆盖 T3 Code / Antigravity / Day0 / QQKit / Pulse / ClipFlow）
-        if exe_l.contains("t3 code") || exe_l.contains("antigravity") || exe_l.contains("day0") {
-            if let Some(m) = self.cats.get("development") {
-                return m;
-            }
-        }
-        if exe_l.contains("qqkit") {
-            if let Some(m) = self.cats.get("communication") {
-                return m;
-            }
-        }
-        if exe_l.contains("pulse") {
-            if let Some(m) = self.cats.get("files") {
-                return m;
-            }
-        }
-        if exe_l.contains("clipflow") {
-            if let Some(m) = self.cats.get("system").or_else(|| self.cats.get("utilities")) {
-                return m;
+            // 4. 常见工具兜底（覆盖 T3 Code / Antigravity / Day0 / QQKit / Pulse / ClipFlow）
+            for &(needle, cat_idx) in &self.exe_contains {
+                if exe_l.contains(needle) {
+                    return &self.cat_list[cat_idx];
+                }
             }
         }
 
         // 5. stage 精细兜底
-        let fallback_id = match stage {
-            "flow" => "development",
-            "create" => "work",
-            "distract" => "entertainment",
-            _ if generic_browser_hit.is_some() || is_browser_exe(&exe_l) => "browsing",
-            _ => "utilities",
-        };
-        self.cats
-            .get(fallback_id)
-            .or(generic_browser_hit)
-            .or_else(|| self.cats.get("utilities"))
-            .expect("stage fallback categories always exist")
+        match stage {
+            "flow" => &self.cat_list[self.cat_dev],
+            "create" => self
+                .cat_work
+                .map(|i| &self.cat_list[i])
+                .unwrap_or(&self.cat_list[self.cat_utilities]),
+            "distract" => &self.cat_list[self.cat_entertainment],
+            _ if generic_browser_hit.is_some() || is_browser_exe(exe_l.as_ref()) => {
+                &self.cat_list[self.cat_browsing]
+            }
+            _ => &self.cat_list[self.cat_utilities],
+        }
     }
 }
 
@@ -1382,8 +1556,8 @@ fn fallback_color_for_id(id: &str) -> u32 {
 }
 
 pub fn is_browser_exe(exe_key: &str) -> bool {
-    let key = exe_key.trim().to_ascii_lowercase();
-    BROWSER_EXES.iter().any(|b| *b == key)
+    let key = exe_key.trim();
+    BROWSER_EXES.iter().any(|b| b.eq_ignore_ascii_case(key))
 }
 
 // ───────────────────────── ClipFlow 多候选探测与安全 WAL 打开 ─────────────────────────
@@ -1427,10 +1601,16 @@ fn probe_candidate_db(dir: &Path) -> (bool, i64, SystemTime) {
     }
     let max_end: i64 = conn
         .query_row(
-            "SELECT COALESCE(MAX(end_ms), 0) FROM sr_sessions WHERE stage != 'away'",
+            "SELECT end_ms FROM sr_sessions
+             WHERE (stage IS NULL OR stage != 'away')
+               AND (source IS NULL OR source != 'away')
+             ORDER BY start_ms DESC LIMIT 1",
             [],
             |r| r.get(0),
         )
+        .optional()
+        .ok()
+        .flatten()
         .unwrap_or(0);
     (true, max_end, mtime)
 }
@@ -1578,6 +1758,7 @@ fn open_sqlite_readonly_safe(db_file: &Path) -> Result<Connection, String> {
             let _ = c.execute_batch(
                 "PRAGMA query_only = ON;
                  PRAGMA busy_timeout = 5000;
+                 PRAGMA cache_size = -512;
                  PRAGMA temp_store = MEMORY;",
             );
             // 探测一次读查询，确认不会因 WAL 恢复或缺少 -shm 报 SQLITE_READONLY
@@ -1601,6 +1782,7 @@ fn open_sqlite_readonly_safe(db_file: &Path) -> Result<Connection, String> {
     conn.execute_batch(
         "PRAGMA query_only = ON;
          PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -512;
          PRAGMA temp_store = MEMORY;",
     )
     .map_err(|e| format!("配置只读模式失败：{e}"))?;
@@ -1614,6 +1796,7 @@ struct RawSessionRow {
     start_ms: i64,
     end_ms: i64,
     app_id: i64,
+    title_id: Option<i64>,
     exe_key: String,
     display_name: String,
     icon_rel_path: Option<String>,
@@ -1624,6 +1807,17 @@ struct RawSessionRow {
     stage: String,
     source: String,
     manual_note: Option<String>,
+}
+
+struct ResolvedTitleInfo {
+    display_name: String,
+    app_key: String,
+    eff_domain: Option<String>,
+    clean_title: String,
+    title_distinct: bool,
+    thread_key: String,
+    thread_name: String,
+    color_index: usize,
 }
 
 pub struct ClipFlowScreenTimeReader {
@@ -1688,6 +1882,10 @@ impl ClipFlowScreenTimeReader {
         &self.data_dir
     }
 
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
     pub fn set_lang(&mut self, lang: AppLang) {
         if self.lang != lang {
             self.lang = lang;
@@ -1749,7 +1947,7 @@ impl ClipFlowScreenTimeReader {
         let range_end_ms = local_day_start_ms(end_date + Duration::days(1));
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT DISTINCT date(start_ms / 1000, 'unixepoch', 'localtime')
                  FROM sr_sessions
                  WHERE start_ms >= ?1 AND start_ms < ?2
@@ -1778,15 +1976,20 @@ impl ClipFlowScreenTimeReader {
 
     /// 查询数据库中最新一天有记录的历史日期（用于空日引导一键跳转）。
     pub fn latest_active_date(&self) -> Option<NaiveDate> {
-        let ts: i64 = self
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT COALESCE(MAX(start_ms), 0) FROM sr_sessions
-                 WHERE COALESCE(stage, '') != 'away' AND COALESCE(source, '') != 'away'",
-                [],
-                |r| r.get(0),
+            .prepare_cached(
+                "SELECT start_ms FROM sr_sessions
+                 WHERE (stage IS NULL OR stage != 'away')
+                   AND (source IS NULL OR source != 'away')
+                 ORDER BY start_ms DESC LIMIT 1",
             )
             .ok()?;
+        let ts: i64 = stmt
+            .query_row([], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()?;
         if ts <= 0 {
             return None;
         }
@@ -1804,41 +2007,51 @@ impl ClipFlowScreenTimeReader {
         bucket_mins: u16,
     ) -> Result<Vec<ScreenTimeDayData>, String> {
         let bucket_mins = normalize_bucket_mins(bucket_mins);
-        let range_start_ms = local_day_start_ms(start_date);
-        let range_end_ms = local_day_start_ms(end_date + Duration::days(1));
+        let mut day_bounds: Vec<(NaiveDate, i64, i64)> = Vec::new();
+        let mut cur_day = start_date;
+        let mut cur_start = local_day_start_ms(cur_day);
+        while cur_day <= end_date {
+            let next_day = cur_day + Duration::days(1);
+            let next_start = local_day_start_ms(next_day);
+            day_bounds.push((cur_day, cur_start, next_start));
+            cur_day = next_day;
+            cur_start = next_start;
+        }
+        if day_bounds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let range_start_ms = day_bounds[0].1;
+        let range_end_ms = day_bounds[day_bounds.len() - 1].2;
         let rows = self.fetch_raw_sessions(range_start_ms, range_end_ms)?;
 
-        // O(R) 按天分桶（替代 O(D × R) 重复扫描）
-        let mut by_day: HashMap<NaiveDate, Vec<usize>> = HashMap::new();
+        // O(R log D) 按预计算本地日边界分桶（零逐行系统时区调用）
+        let mut by_day: Vec<Vec<usize>> = (0..day_bounds.len()).map(|_| Vec::new()).collect();
         for (idx, r) in rows.iter().enumerate() {
             let s = r.start_ms.max(range_start_ms);
             let e = r.end_ms.min(range_end_ms);
             if e <= s {
                 continue;
             }
-            let Some(dt_s) = Local.timestamp_millis_opt(s).earliest() else {
-                continue;
-            };
-            let Some(dt_e) = Local.timestamp_millis_opt((e - 1).max(s)).earliest() else {
-                continue;
-            };
-            let mut d = dt_s.date_naive().max(start_date);
-            let d_end = dt_e.date_naive().min(end_date);
-            while d <= d_end {
-                by_day.entry(d).or_default().push(idx);
-                d += Duration::days(1);
+            let mut di = day_bounds.partition_point(|b| b.2 <= s);
+            while di < day_bounds.len() && day_bounds[di].1 < e {
+                by_day[di].push(idx);
+                di += 1;
             }
         }
 
-        let mut days_out = Vec::new();
-        let mut day = start_date;
-        while day <= end_date {
-            let d_start = local_day_start_ms(day);
-            let d_end = local_day_start_ms(day + Duration::days(1));
-            let day_indices = by_day.get(&day).map(Vec::as_slice).unwrap_or(&[]);
-            let day_data = self.aggregate_day(day, d_start, d_end, bucket_mins, &rows, day_indices);
+        let mut resolved_cache: HashMap<(i64, Option<i64>), ResolvedTitleInfo> = HashMap::new();
+        let mut days_out = Vec::with_capacity(day_bounds.len());
+        for (di, &(day, d_start, d_end)) in day_bounds.iter().enumerate() {
+            let day_data = self.aggregate_day(
+                day,
+                d_start,
+                d_end,
+                bucket_mins,
+                &rows,
+                &by_day[di],
+                &mut resolved_cache,
+            );
             days_out.push(day_data);
-            day += Duration::days(1);
         }
         Ok(days_out)
     }
@@ -1856,7 +2069,7 @@ impl ClipFlowScreenTimeReader {
 
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT date(MAX(s.start_ms, ?1) / 1000, 'unixepoch', 'localtime') AS d_key,
                         COALESCE(NULLIF(TRIM(a.exe_key), ''), ''),
                         COALESCE(NULLIF(TRIM(a.display_name), ''), NULLIF(TRIM(a.exe_key), ''), ''),
@@ -1975,8 +2188,8 @@ impl ClipFlowScreenTimeReader {
         let lower_seek = start_ms.saturating_sub(SESSION_LOOKBACK_MS);
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT s.id, s.start_ms, s.end_ms, COALESCE(s.app_id, 0),
+            .prepare_cached(
+                "SELECT s.id, s.start_ms, s.end_ms, COALESCE(s.app_id, 0), s.title_id,
                         COALESCE(NULLIF(TRIM(a.exe_key), ''), ''),
                         COALESCE(NULLIF(TRIM(a.display_name), ''), NULLIF(TRIM(a.exe_key), ''), ''),
                         a.icon_rel_path,
@@ -2004,16 +2217,17 @@ impl ClipFlowScreenTimeReader {
                     start_ms: row.get(1)?,
                     end_ms: row.get(2)?,
                     app_id: row.get(3)?,
-                    exe_key: row.get(4)?,
-                    display_name: row.get(5)?,
-                    icon_rel_path: row.get(6)?,
-                    raw_title: row.get(7)?,
-                    subwindow_name: row.get(8)?,
-                    domain: row.get(9)?,
-                    git_repo: row.get(10)?,
-                    stage: row.get(11)?,
-                    source: row.get(12)?,
-                    manual_note: row.get(13)?,
+                    title_id: row.get(4)?,
+                    exe_key: row.get(5)?,
+                    display_name: row.get(6)?,
+                    icon_rel_path: row.get(7)?,
+                    raw_title: row.get(8)?,
+                    subwindow_name: row.get(9)?,
+                    domain: row.get(10)?,
+                    git_repo: row.get(11)?,
+                    stage: row.get(12)?,
+                    source: row.get(13)?,
+                    manual_note: row.get(14)?,
                 })
             })
             .map_err(|e| format!("查询屏幕时间会话失败：{e}"))?;
@@ -2028,6 +2242,166 @@ impl ClipFlowScreenTimeReader {
         Ok(out)
     }
 
+    fn resolve_title_info(r: &RawSessionRow, lang: AppLang) -> ResolvedTitleInfo {
+        let is_manual = r.source == "manual";
+        let manual_note_trimmed = r
+            .manual_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        let display_name = if !r.display_name.is_empty() {
+            r.display_name.clone()
+        } else if is_manual {
+            manual_note_trimmed
+                .map(ToString::to_string)
+                .unwrap_or_else(|| match lang {
+                    AppLang::Zh => "离线活动".to_string(),
+                    AppLang::Ja => "オフライン活動".to_string(),
+                })
+        } else {
+            match lang {
+                AppLang::Zh => "未知应用".to_string(),
+                AppLang::Ja => "不明なアプリ".to_string(),
+            }
+        };
+
+        let is_browser = is_browser_exe(&r.exe_key);
+
+        // 每条唯一 (app_id, title_id) 仅清洗一次 subwindow_name / raw_title（延迟清洗 raw_title，彻底消除 4× 重复清洗）
+        let sub_clean = if !r.subwindow_name.is_empty()
+            && (manual_note_trimmed.is_none() || (is_browser && r.domain.is_none()))
+        {
+            clean_window_title_text(&r.subwindow_name, &display_name)
+        } else {
+            String::new()
+        };
+        let sub_usable = !sub_clean.is_empty() && !is_transient_title(&sub_clean);
+
+        let mut raw_clean_cache: Option<String> = None;
+        let eff_domain = r
+            .domain
+            .as_deref()
+            .map(clean_host)
+            .filter(|d| !d.is_empty())
+            .or_else(|| {
+                if !is_browser {
+                    return None;
+                }
+                if !sub_clean.is_empty() {
+                    if let Some(d) = infer_domain_from_title(&sub_clean) {
+                        return Some(d);
+                    }
+                }
+                if !r.raw_title.is_empty() {
+                    let rc = clean_window_title_text(&r.raw_title, &display_name);
+                    let dom = if !rc.is_empty() {
+                        infer_domain_from_title(&rc)
+                    } else {
+                        None
+                    };
+                    raw_clean_cache = Some(rc);
+                    return dom;
+                }
+                None
+            });
+
+        let ws_name = r
+            .git_repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| {
+                if g.chars().count() < 2
+                    || g.ends_with("...")
+                    || g.ends_with('…')
+                    || g.contains("://")
+                    || g.contains('/')
+                    || g.contains('\\')
+                {
+                    return false;
+                }
+                let app_t = display_name.trim();
+                let exe_t = r.exe_key.trim();
+                let exe_stem = exe_t
+                    .strip_suffix(".exe")
+                    .or_else(|| exe_t.strip_suffix(".EXE"))
+                    .unwrap_or(exe_t);
+                (app_t.is_empty() || !g.eq_ignore_ascii_case(app_t))
+                    && (exe_stem.is_empty() || !g.eq_ignore_ascii_case(exe_stem))
+            })
+            .map(ToString::to_string)
+            .or_else(|| extract_slash_workspace(&r.exe_key, &r.raw_title))
+            .or_else(|| extract_slash_workspace(&r.exe_key, &r.subwindow_name));
+
+        let clean_title = if let Some(note) = manual_note_trimmed {
+            truncate_chars(note, 52)
+        } else {
+            let cand = if sub_usable {
+                sub_clean
+            } else {
+                let rc = raw_clean_cache.take().unwrap_or_else(|| {
+                    if r.raw_title.is_empty() {
+                        String::new()
+                    } else {
+                        clean_window_title_text(&r.raw_title, &display_name)
+                    }
+                });
+                if !rc.is_empty() && !is_transient_title(&rc) {
+                    rc
+                } else {
+                    String::new()
+                }
+            };
+            let stripped = ws_name
+                .as_deref()
+                .map(|w| strip_slash_workspace_prefix(&cand, w).to_string())
+                .unwrap_or(cand);
+            if !stripped.is_empty() && !stripped.eq_ignore_ascii_case(&display_name) {
+                truncate_chars(&stripped, 52)
+            } else if let Some(ref d) = eff_domain {
+                friendly_site_name(d)
+            } else {
+                display_name.clone()
+            }
+        };
+
+        let app_key = if is_manual {
+            format!("manual:{}", display_name.to_ascii_lowercase())
+        } else if !r.exe_key.is_empty() {
+            r.exe_key.to_ascii_lowercase()
+        } else {
+            display_name.to_ascii_lowercase()
+        };
+
+        let title_distinct =
+            !clean_title.is_empty() && !clean_title.eq_ignore_ascii_case(&display_name);
+
+        let (thread_key, thread_name) = if let Some(ref dom) = eff_domain {
+            (format!("site:{dom}"), friendly_site_name(dom))
+        } else if let Some(ref ws) = ws_name {
+            (format!("repo:{}", ws.to_ascii_lowercase()), ws.clone())
+        } else if is_manual {
+            (
+                format!("manual:{}", display_name.to_ascii_lowercase()),
+                display_name.clone(),
+            )
+        } else {
+            (format!("app:{app_key}"), display_name.clone())
+        };
+        let color_index = stable_thread_color_index(&thread_key);
+
+        ResolvedTitleInfo {
+            display_name,
+            app_key,
+            eff_domain,
+            clean_title,
+            title_distinct,
+            thread_key,
+            thread_name,
+            color_index,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn aggregate_day(
         &mut self,
         date: NaiveDate,
@@ -2036,6 +2410,7 @@ impl ClipFlowScreenTimeReader {
         bucket_mins: u16,
         all_rows: &[RawSessionRow],
         day_indices: &[usize],
+        resolved_cache: &mut HashMap<(i64, Option<i64>), ResolvedTitleInfo>,
     ) -> ScreenTimeDayData {
         let bucket_count = (1440usize + bucket_mins as usize - 1) / bucket_mins as usize;
         let lang = self.lang;
@@ -2095,107 +2470,52 @@ impl ClipFlowScreenTimeReader {
             }
 
             let is_manual = r.source == "manual";
-            let display_name = if !r.display_name.is_empty() {
-                r.display_name.clone()
-            } else if is_manual {
-                r.manual_note
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|n| !n.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| match lang {
-                        AppLang::Zh => "离线活动".to_string(),
-                        AppLang::Ja => "オフライン活動".to_string(),
-                    })
+            let has_manual_note = r
+                .manual_note
+                .as_deref()
+                .is_some_and(|n| !n.trim().is_empty());
+
+            let ad_hoc: ResolvedTitleInfo;
+            let info: &ResolvedTitleInfo = if !is_manual && !has_manual_note {
+                resolved_cache
+                    .entry((r.app_id, r.title_id))
+                    .or_insert_with(|| Self::resolve_title_info(r, lang))
             } else {
-                match lang {
-                    AppLang::Zh => "未知应用".to_string(),
-                    AppLang::Ja => "不明なアプリ".to_string(),
-                }
+                ad_hoc = Self::resolve_title_info(r, lang);
+                &ad_hoc
             };
 
-            let eff_domain = r
-                .domain
-                .as_deref()
-                .map(clean_host)
-                .filter(|d| !d.is_empty())
-                .or_else(|| {
-                    infer_browser_domain(&r.exe_key, &display_name, &r.raw_title, &r.subwindow_name)
-                });
-
-            let ws_name = r
-                .git_repo
-                .as_deref()
-                .map(str::trim)
-                .filter(|g| {
-                    if g.chars().count() < 2
-                        || g.ends_with("...")
-                        || g.ends_with('…')
-                        || g.contains("://")
-                        || g.contains('/')
-                        || g.contains('\\')
-                    {
-                        return false;
-                    }
-                    let lower = g.to_ascii_lowercase();
-                    let app_l = display_name.trim().to_ascii_lowercase();
-                    let exe_l = r.exe_key.trim().to_ascii_lowercase();
-                    let exe_stem = exe_l.strip_suffix(".exe").unwrap_or(&exe_l);
-                    (app_l.is_empty() || lower != app_l)
-                        && (exe_stem.is_empty() || lower != exe_stem)
-                })
-                .map(ToString::to_string)
-                .or_else(|| extract_slash_workspace(&r.exe_key, &r.raw_title))
-                .or_else(|| extract_slash_workspace(&r.exe_key, &r.subwindow_name));
-
-            let clean_title = {
-                if let Some(note) = r
-                    .manual_note
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|n| !n.is_empty())
-                {
-                    truncate_chars(note, 52)
-                } else {
-                    let sub_clean = clean_window_title_text(&r.subwindow_name, &display_name);
-                    let raw_clean = clean_window_title_text(&r.raw_title, &display_name);
-                    let cand = if !sub_clean.is_empty() && !is_transient_title(&sub_clean) {
-                        sub_clean
-                    } else if !raw_clean.is_empty() && !is_transient_title(&raw_clean) {
-                        raw_clean
-                    } else {
-                        String::new()
-                    };
-                    let stripped = ws_name
-                        .as_deref()
-                        .map(|w| strip_slash_workspace_prefix(&cand, w).to_string())
-                        .unwrap_or(cand);
-                    if !stripped.is_empty() && !stripped.eq_ignore_ascii_case(&display_name) {
-                        truncate_chars(&stripped, 52)
-                    } else if let Some(ref d) = eff_domain {
-                        friendly_site_name(d)
-                    } else {
-                        display_name.clone()
-                    }
-                }
-            };
+            let display_name = info.display_name.as_str();
+            let app_key = info.app_key.as_str();
+            let eff_domain = info.eff_domain.as_deref();
+            let clean_title = info.clean_title.as_str();
+            let title_distinct = info.title_distinct;
+            let thread_key = info.thread_key.as_str();
+            let thread_name = info.thread_name.as_str();
+            let color_index = info.color_index;
 
             let title_for_cls = if !clean_title.is_empty() {
-                clean_title.as_str()
+                clean_title
             } else {
                 r.raw_title.as_str()
             };
             let meta = self
                 .classifier
-                .classify(&r.exe_key, eff_domain.as_deref(), title_for_cls, &r.stage)
-                .clone();
+                .classify(&r.exe_key, eff_domain, title_for_cls, &r.stage);
+            let meta_id = meta.id.as_str();
+            let meta_name = meta.name.as_str();
+            let meta_color = meta.color_hex;
 
             let seg_dur = e - s;
             active_intervals.push((s, e));
-            day_cat_totals
-                .entry(meta.id.clone())
-                .or_insert_with(|| (meta.name.clone(), meta.color_hex, 0))
-                .2 += seg_dur;
+            if let Some(entry) = day_cat_totals.get_mut(meta_id) {
+                entry.2 += seg_dur;
+            } else {
+                day_cat_totals.insert(
+                    meta_id.to_string(),
+                    (meta_name.to_string(), meta_color, seg_dur),
+                );
+            }
 
             // 1. 按本地墙钟分钟映射（DST 23h/25h 零偏移零丢块）
             let start_min_f = ms_to_local_min_f(s, day_start_ms, day_end_ms);
@@ -2206,14 +2526,6 @@ impl ClipFlowScreenTimeReader {
             let last_b = (((end_min_f - 0.001).max(start_min_f).floor() as usize)
                 / bucket_mins as usize)
                 .min(bucket_count.saturating_sub(1));
-
-            let app_key = if is_manual {
-                format!("manual:{}", display_name.to_ascii_lowercase())
-            } else if !r.exe_key.is_empty() {
-                r.exe_key.to_ascii_lowercase()
-            } else {
-                display_name.to_ascii_lowercase()
-            };
 
             let total_span_mins = (end_min_f - start_min_f).max(0.001);
             for b_idx in first_b..=last_b {
@@ -2229,78 +2541,96 @@ impl ClipFlowScreenTimeReader {
                 if is_manual {
                     b.has_manual = true;
                 }
-                b.cat_ms
-                    .entry(meta.id.clone())
-                    .or_insert_with(|| (meta.name.clone(), meta.color_hex, 0))
-                    .2 += ov;
-                if !clean_title.is_empty() && !clean_title.eq_ignore_ascii_case(&display_name) {
-                    *b.titles.entry(clean_title.clone()).or_insert(0) += ov;
+                if let Some(ce) = b.cat_ms.get_mut(meta_id) {
+                    ce.2 += ov;
+                } else {
+                    b.cat_ms.insert(
+                        meta_id.to_string(),
+                        (meta_name.to_string(), meta_color, ov),
+                    );
+                }
+                if title_distinct {
+                    if let Some(te) = b.titles.get_mut(clean_title) {
+                        *te += ov;
+                    } else {
+                        b.titles.insert(clean_title.to_string(), ov);
+                    }
                 }
 
-                let app_acc = b.apps.entry(app_key.clone()).or_insert_with(|| AppAcc {
-                    app_id: r.app_id,
-                    exe_key: r.exe_key.clone(),
-                    display_name: display_name.clone(),
-                    icon_rel: r.icon_rel_path.clone(),
-                    cat_ms: HashMap::new(),
-                    duration_ms: 0,
-                    domains: HashMap::new(),
-                    titles: HashMap::new(),
-                });
+                let app_acc = if let Some(existing) = b.apps.get_mut(app_key) {
+                    existing
+                } else {
+                    b.apps.entry(app_key.to_string()).or_insert_with(|| AppAcc {
+                        app_id: r.app_id,
+                        exe_key: r.exe_key.clone(),
+                        display_name: display_name.to_string(),
+                        icon_rel: r.icon_rel_path.clone(),
+                        cat_ms: HashMap::new(),
+                        duration_ms: 0,
+                        domains: HashMap::new(),
+                        titles: HashMap::new(),
+                    })
+                };
                 if app_acc.icon_rel.is_none() && r.icon_rel_path.is_some() {
                     app_acc.icon_rel = r.icon_rel_path.clone();
                 }
                 app_acc.duration_ms += ov;
-                *app_acc.cat_ms.entry(meta.id.clone()).or_insert(0) += ov;
-                if let Some(ref dom) = eff_domain {
-                    *app_acc.domains.entry(dom.clone()).or_insert(0) += ov;
+                if let Some(ce) = app_acc.cat_ms.get_mut(meta_id) {
+                    *ce += ov;
+                } else {
+                    app_acc.cat_ms.insert(meta_id.to_string(), ov);
                 }
-                if !clean_title.is_empty() && !clean_title.eq_ignore_ascii_case(&display_name) {
-                    *app_acc.titles.entry(clean_title.clone()).or_insert(0) += ov;
+                if let Some(dom) = eff_domain {
+                    if let Some(de) = app_acc.domains.get_mut(dom) {
+                        *de += ov;
+                    } else {
+                        app_acc.domains.insert(dom.to_string(), ov);
+                    }
+                }
+                if title_distinct {
+                    if let Some(te) = app_acc.titles.get_mut(clean_title) {
+                        *te += ov;
+                    } else {
+                        app_acc.titles.insert(clean_title.to_string(), ov);
+                    }
                 }
             }
 
             // 2. 简洁版并行泳道 Thread 归类（site > repo > manual > app）
-            let (thread_key, thread_name) = if let Some(ref dom) = eff_domain {
-                (format!("site:{dom}"), friendly_site_name(dom))
-            } else if let Some(ref ws) = ws_name {
-                (format!("repo:{}", ws.to_ascii_lowercase()), ws.clone())
-            } else if is_manual {
-                (format!("manual:{}", display_name.to_ascii_lowercase()), display_name.clone())
+            let t_entry = if let Some(existing) = thread_map.get_mut(thread_key) {
+                existing
             } else {
-                (format!("app:{app_key}"), display_name.clone())
-            };
-            let color_index = stable_thread_color_index(&thread_key);
-
-            let t_entry = thread_map
-                .entry(thread_key.clone())
-                .or_insert_with(|| ThreadAcc {
-                    key: thread_key.clone(),
-                    name: thread_name.clone(),
+                thread_map.entry(thread_key.to_string()).or_insert_with(|| ThreadAcc {
+                    key: thread_key.to_string(),
+                    name: thread_name.to_string(),
                     color_index,
                     icon_rel: r.icon_rel_path.clone(),
-                    domain: eff_domain.clone(),
+                    domain: eff_domain.map(ToString::to_string),
                     duration_ms: 0,
                     cat_ms: HashMap::new(),
-                });
+                })
+            };
             t_entry.duration_ms += seg_dur;
             if t_entry.icon_rel.is_none() && r.icon_rel_path.is_some() {
                 t_entry.icon_rel = r.icon_rel_path.clone();
             }
-            t_entry
-                .cat_ms
-                .entry(meta.id.clone())
-                .or_insert_with(|| (meta.name.clone(), meta.color_hex, 0))
-                .2 += seg_dur;
+            if let Some(ce) = t_entry.cat_ms.get_mut(meta_id) {
+                ce.2 += seg_dur;
+            } else {
+                t_entry.cat_ms.insert(
+                    meta_id.to_string(),
+                    (meta_name.to_string(), meta_color, seg_dur),
+                );
+            }
 
             // 紧邻 1.5 分钟内同主题微会话合并为一个基础 Moment，兼顾精确度与流畅度
-            let can_append = last_moment_by_thread.get(&thread_key).copied().filter(|&mi| {
+            let can_append = last_moment_by_thread.get(thread_key).copied().filter(|&mi| {
                 let prev = &moments[mi];
                 let gap = start_min_f - prev.end_min_f;
                 let span = end_min_f.max(prev.end_min_f) - prev.start_min_f;
-                let same_title = prev.title.eq_ignore_ascii_case(&clean_title)
-                    || prev.title.eq_ignore_ascii_case(&display_name)
-                    || clean_title.eq_ignore_ascii_case(&display_name);
+                let same_title = prev.title.eq_ignore_ascii_case(clean_title)
+                    || prev.title.eq_ignore_ascii_case(display_name)
+                    || clean_title.eq_ignore_ascii_case(display_name);
                 (-0.15..=1.5).contains(&gap) && span <= 30.0 && (same_title || gap <= 0.35)
             });
 
@@ -2311,30 +2641,37 @@ impl ClipFlowScreenTimeReader {
                 prev.session_count += 1;
                 if seg_dur > longest_session_ms[mi] && !clean_title.is_empty() {
                     longest_session_ms[mi] = seg_dur;
-                    prev.title = clean_title;
+                    prev.title = clean_title.to_string();
                 }
             } else {
+                let cat_id_owned = meta_id.to_string();
+                let cat_name_owned = meta_name.to_string();
+                let thread_key_owned = thread_key.to_string();
+                let thread_name_owned = thread_name.to_string();
+                let clean_title_owned = clean_title.to_string();
+                let display_name_owned = display_name.to_string();
+                let eff_domain_owned = eff_domain.map(ToString::to_string);
                 let icon_path = self.resolve_icon(r.icon_rel_path.as_deref());
                 let new_i = moments.len();
-                last_moment_by_thread.insert(thread_key.clone(), new_i);
+                last_moment_by_thread.insert(thread_key_owned.clone(), new_i);
                 longest_session_ms.push(seg_dur);
                 moments.push(DayMoment {
                     id: r.id,
                     date,
-                    thread_key,
-                    thread_name,
+                    thread_key: thread_key_owned,
+                    thread_name: thread_name_owned,
                     color_index,
                     start_min_f,
                     end_min_f,
                     duration_ms: seg_dur,
-                    title: clean_title,
-                    app_name: display_name,
+                    title: clean_title_owned,
+                    app_name: display_name_owned,
                     exe_key: r.exe_key.clone(),
                     icon_path,
-                    domain: eff_domain,
-                    category_id: meta.id,
-                    category_name: meta.name,
-                    category_color: meta.color_hex,
+                    domain: eff_domain_owned,
+                    category_id: cat_id_owned,
+                    category_name: cat_name_owned,
+                    category_color: meta_color,
                     session_count: 1,
                 });
             }
@@ -2345,8 +2682,8 @@ impl ClipFlowScreenTimeReader {
             compute_union_stats_and_gaps(&mut active_intervals, &explicit_aways, day_start_ms, day_end_ms);
 
         // 决定每个桶的主导分类并合并相邻同分类块（采用 5s 阈值 + 稀疏历史日兜底，绝不把有记录的历史日过滤成空白）
-        let build_blocks_with_min = |reader: &mut Self, buckets_ref: &[BucketAcc], min_ms: i64| -> Vec<ScreenTimeBlock> {
-            struct PendingBlock<'a> {
+        let build_blocks_with_min = |reader: &mut Self, buckets_owned: Vec<BucketAcc>, min_ms: i64| -> Vec<ScreenTimeBlock> {
+            struct PendingBlock {
                 start_b: usize,
                 end_b: usize,
                 dom_id: String,
@@ -2354,12 +2691,12 @@ impl ClipFlowScreenTimeReader {
                 dom_color: u32,
                 active_ms: i64,
                 cat_ms: HashMap<String, (String, u32, i64)>,
-                apps: HashMap<String, (&'a AppAcc, i64, HashMap<String, i64>, HashMap<String, i64>, HashMap<String, i64>)>,
+                apps: HashMap<String, AppAcc>,
                 titles: HashMap<String, i64>,
             }
 
-            let mut merged: Vec<PendingBlock<'_>> = Vec::new();
-            for (b_idx, b) in buckets_ref.iter().enumerate() {
+            let mut merged: Vec<PendingBlock> = Vec::new();
+            for (b_idx, b) in buckets_owned.into_iter().enumerate() {
                 if b.active_ms <= 0 || (!b.has_manual && b.active_ms < min_ms) {
                     continue;
                 }
@@ -2369,7 +2706,7 @@ impl ClipFlowScreenTimeReader {
                     .max_by(|(id_a, (_, _, ms_a)), (id_b, (_, _, ms_b))| {
                         ms_a.cmp(ms_b).then_with(|| id_b.cmp(id_a))
                     })
-                    .map(|(id, v)| (id.clone(), v.clone()))
+                    .map(|(id, (name, col, ms))| (id.clone(), (name.clone(), *col, *ms)))
                 else {
                     continue;
                 };
@@ -2385,44 +2722,39 @@ impl ClipFlowScreenTimeReader {
                     let prev = merged.last_mut().unwrap();
                     prev.end_b = b_idx;
                     prev.active_ms += clamped_active;
-                    for (cid, (cname, ccol, cms)) in &b.cat_ms {
+                    for (cid, (cname, ccol, cms)) in b.cat_ms {
                         prev.cat_ms
-                            .entry(cid.clone())
-                            .or_insert_with(|| (cname.clone(), *ccol, 0))
-                            .2 += *cms;
+                            .entry(cid)
+                            .and_modify(|e| e.2 += cms)
+                            .or_insert((cname, ccol, cms));
                     }
-                    for (t, tms) in &b.titles {
-                        *prev.titles.entry(t.clone()).or_insert(0) += *tms;
+                    for (t, tms) in b.titles {
+                        *prev.titles.entry(t).or_insert(0) += tms;
                     }
-                    for (akey, aacc) in &b.apps {
-                        let target = prev.apps.entry(akey.clone()).or_insert_with(|| {
-                            (aacc, 0, HashMap::new(), HashMap::new(), HashMap::new())
-                        });
-                        target.1 += aacc.duration_ms;
-                        for (cid, cms) in &aacc.cat_ms {
-                            *target.2.entry(cid.clone()).or_insert(0) += *cms;
-                        }
-                        for (dom, dms) in &aacc.domains {
-                            *target.3.entry(dom.clone()).or_insert(0) += *dms;
-                        }
-                        for (t, tms) in &aacc.titles {
-                            *target.4.entry(t.clone()).or_insert(0) += *tms;
+                    for (akey, aacc) in b.apps {
+                        match prev.apps.entry(akey) {
+                            std::collections::hash_map::Entry::Vacant(vac) => {
+                                vac.insert(aacc);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                                let target = occ.get_mut();
+                                if target.icon_rel.is_none() && aacc.icon_rel.is_some() {
+                                    target.icon_rel = aacc.icon_rel;
+                                }
+                                target.duration_ms += aacc.duration_ms;
+                                for (cid, cms) in aacc.cat_ms {
+                                    *target.cat_ms.entry(cid).or_insert(0) += cms;
+                                }
+                                for (dom, dms) in aacc.domains {
+                                    *target.domains.entry(dom).or_insert(0) += dms;
+                                }
+                                for (t, tms) in aacc.titles {
+                                    *target.titles.entry(t).or_insert(0) += tms;
+                                }
+                            }
                         }
                     }
                 } else {
-                    let mut apps = HashMap::new();
-                    for (akey, aacc) in &b.apps {
-                        apps.insert(
-                            akey.clone(),
-                            (
-                                aacc,
-                                aacc.duration_ms,
-                                aacc.cat_ms.clone(),
-                                aacc.domains.clone(),
-                                aacc.titles.clone(),
-                            ),
-                        );
-                    }
                     merged.push(PendingBlock {
                         start_b: b_idx,
                         end_b: b_idx,
@@ -2430,9 +2762,9 @@ impl ClipFlowScreenTimeReader {
                         dom_name,
                         dom_color,
                         active_ms: clamped_active,
-                        cat_ms: b.cat_ms.clone(),
-                        apps,
-                        titles: b.titles.clone(),
+                        cat_ms: b.cat_ms,
+                        apps: b.apps,
+                        titles: b.titles,
                     });
                 }
             }
@@ -2458,23 +2790,24 @@ impl ClipFlowScreenTimeReader {
                 });
 
                 let mut apps: Vec<AppUsage> = Vec::with_capacity(mb.apps.len());
-                for (_, (aacc, dur, cat_map, dom_map, title_map)) in mb.apps {
-                    if dur < 1_000 {
+                for (_, aacc) in mb.apps {
+                    if aacc.duration_ms < 1_000 {
                         continue;
                     }
-                    let best_cat_id = cat_map
-                        .iter()
+                    let best_cat_id = aacc
+                        .cat_ms
+                        .into_iter()
                         .max_by(|(ia, ma), (ib, mb_v)| ma.cmp(mb_v).then_with(|| ib.cmp(ia)))
-                        .map(|(id, _)| id.clone())
+                        .map(|(id, _)| id)
                         .unwrap_or_else(|| mb.dom_id.clone());
                     let (cat_name, cat_color) = reader
                         .classifier
-                        .cats
-                        .get(&best_cat_id)
+                        .cat_by_id(&best_cat_id)
                         .map(|m| (m.name.clone(), m.color_hex))
                         .unwrap_or_else(|| (mb.dom_name.clone(), mb.dom_color));
                     let icon_path = reader.resolve_icon(aacc.icon_rel.as_deref());
-                    let mut domains: Vec<DomainUsage> = dom_map
+                    let mut domains: Vec<DomainUsage> = aacc
+                        .domains
                         .into_iter()
                         .filter(|(_, ms)| *ms >= 1_000)
                         .map(|(domain, duration_ms)| DomainUsage {
@@ -2488,20 +2821,21 @@ impl ClipFlowScreenTimeReader {
                             .cmp(&a.duration_ms)
                             .then_with(|| a.domain.cmp(&b.domain))
                     });
-                    let primary_title = title_map
+                    let primary_title = aacc
+                        .titles
                         .into_iter()
                         .max_by(|(ta, ma), (tb, mb_v)| ma.cmp(mb_v).then_with(|| tb.cmp(ta)))
                         .map(|(t, _)| t);
                     let browser = is_browser_exe(&aacc.exe_key);
                     apps.push(AppUsage {
                         app_id: aacc.app_id,
-                        exe_key: aacc.exe_key.clone(),
-                        display_name: aacc.display_name.clone(),
+                        exe_key: aacc.exe_key,
+                        display_name: aacc.display_name,
                         icon_path,
                         category_id: best_cat_id,
                         category_name: cat_name,
                         category_color: cat_color,
-                        duration_ms: dur,
+                        duration_ms: aacc.duration_ms,
                         is_browser: browser,
                         domains,
                         primary_title,
@@ -2535,10 +2869,17 @@ impl ClipFlowScreenTimeReader {
             blocks
         };
 
-        let mut blocks = build_blocks_with_min(self, &buckets, EPHEMERAL_GLANCE_MS);
-        if blocks.is_empty() && day_total_ms > 0 {
-            blocks = build_blocks_with_min(self, &buckets, 1);
-        }
+        let has_standard_bucket = buckets.iter().any(|b| {
+            b.active_ms > 0
+                && (b.has_manual || b.active_ms >= EPHEMERAL_GLANCE_MS)
+                && !b.cat_ms.is_empty()
+        });
+        let min_ms = if has_standard_bucket || day_total_ms <= 0 {
+            EPHEMERAL_GLANCE_MS
+        } else {
+            1
+        };
+        let blocks = build_blocks_with_min(self, buckets, min_ms);
 
         // 构建确定性排序的线程泳道汇总
         let mut threads: Vec<DayThreadSummary> = Vec::with_capacity(thread_map.len());
@@ -2675,6 +3016,10 @@ fn ms_to_local_min_f(ts_ms: i64, day_start_ms: i64, day_end_ms: i64) -> f32 {
     }
     if ts_ms >= day_end_ms {
         return 1440.0;
+    }
+    // 标准 24 小时无夏令时跳变日直接线性换算（零系统时区调用，精度完全等价）
+    if day_end_ms - day_start_ms == 86_400_000 {
+        return (((ts_ms - day_start_ms) as f64) / 60_000.0).clamp(0.0, 1440.0) as f32;
     }
     if let Some(dt) = Local.timestamp_millis_opt(ts_ms).earliest() {
         let mins = dt.hour() as f32 * 60.0
@@ -2897,5 +3242,51 @@ mod tests {
         assert_eq!(adaptive_bucket_mins_for_hour_height(68.0), 15);
         assert_eq!(adaptive_bucket_mins_for_hour_height(90.0), 15);
         assert_eq!(adaptive_bucket_mins_for_hour_height(112.0), 15);
+    }
+
+    #[test]
+    fn classifier_priority_order_latest_active_date_and_shrink_memory() {
+        let dir = setup_mock_clipflow_dir("clf_latest");
+        let day = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        let reader = ClipFlowScreenTimeReader::open(dir.clone(), AppLang::Zh).unwrap();
+        // latest_active_date 跳过 away 并命中索引友好查询
+        assert_eq!(reader.latest_active_date(), Some(day));
+        // 只读模式下 shrink_memory 不报错也不写入
+        reader.shrink_memory();
+
+        // 分类器优先级：domain > title > exe > exe_contains > stage fallback
+        let clf = CategoryClassifier::builtin_default(AppLang::Zh);
+        assert_eq!(
+            clf.classify("chrome.exe", Some("gist.github.com"), "Rust", "browse").id,
+            "development"
+        );
+        assert_eq!(
+            clf.classify("chrome.exe", Some("www.bilibili.com"), "教程", "flow").id,
+            "work"
+        );
+        assert_eq!(
+            clf.classify("chrome.exe", Some("www.bilibili.com"), "娱乐", "distract").id,
+            "video"
+        );
+        assert_eq!(
+            clf.classify("CODE.EXE", None, "", "browse").id,
+            "development"
+        );
+        assert_eq!(
+            clf.classify("my-antigravity-dev.exe", None, "", "browse").id,
+            "development"
+        );
+        assert_eq!(
+            clf.classify("chrome.exe", None, "", "distract").id,
+            "entertainment"
+        );
+        assert_eq!(
+            clf.classify("chrome.exe", None, "", "browse").id,
+            "browsing"
+        );
+
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

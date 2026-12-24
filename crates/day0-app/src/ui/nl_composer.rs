@@ -6,11 +6,10 @@ use gpui::{
     PathBuilder, Pixels, StatefulInteractiveElement, Styled, Window, canvas, div, point,
     prelude::FluentBuilder, px, relative, rgb,
 };
-use gpui_base::spring;
-use gpui_component::{Icon, Sizable, StyledExt, h_flex, input::Input, v_flex};
+use crate::kit::spring;
+use crate::kit::{Icon, Sizable, StyledExt, h_flex, input::Input, v_flex};
 use gpui_kit_assets::IconName;
 
-use day0_core::layout::{GridBlockKind, layout_day_timed};
 use day0_core::model::{
     AppLang, CalendarColor, CalendarEvent, Recurrence, format_duration_short, format_minutes,
     weekday_short,
@@ -243,15 +242,15 @@ fn paint_mini_week_heatmap(
             }
         }
 
-        // 1. 当天已有日程（中性淡灰圆角块）
-        let placed = layout_day_timed(events, day, false);
-        for blk in placed {
-            if let GridBlockKind::Event { event } = blk.kind {
-                let y0 = to_y(event.start_min);
-                let y1 = to_y(event.end_min);
-                let bh = (y1 - y0).max(3.5);
-                paint_rounded_rect(window, cx + 2.5, y0, col_w - 5.0, bh, 2.0, busy_col);
+        // 1. 当天已有日程（零克隆直接扫描绘制中性淡灰圆角块，避免每帧重复排序与分列布局）
+        for ev in events {
+            if ev.all_day || !ev.recurrence.matches_day(ev.start_date, day) {
+                continue;
             }
+            let y0 = to_y(ev.start_min);
+            let y1 = to_y(ev.effective_end_min());
+            let bh = (y1 - y0).max(3.5);
+            paint_rounded_rect(window, cx + 2.5, y0, col_w - 5.0, bh, 2.0, busy_col);
         }
 
         // 2. 今日当前时刻红细线
@@ -444,7 +443,7 @@ impl Day0App {
 
         let heatmap_days = self.heatmap_days();
         let heatmap_header_days = heatmap_days.clone();
-        let visible_events = self.visible_events();
+        let visible_events = self.visible_events_rc();
         let cands_snapshot = if is_all_day || todo_unscheduled {
             Vec::new()
         } else {

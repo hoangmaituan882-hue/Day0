@@ -6,7 +6,7 @@ use gpui::{
     ParentElement, PathBuilder, Pixels, StatefulInteractiveElement, Styled, Window, canvas, div,
     img, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, rgb,
 };
-use gpui_component::{Icon, StyledExt, TitleBar, h_flex, v_flex};
+use crate::kit::{Icon, StyledExt, TitleBar, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use day0_core::model::{AppLang, AppPrefs, CalendarColor, CardStyle, ColorScheme, UiTheme, ViewMode};
@@ -2411,6 +2411,8 @@ impl Day0App {
     pub(crate) fn finish_onboarding(&mut self, cx: &mut Context<Self>) {
         if !self.prefs.has_completed_onboarding {
             self.prefs.has_completed_onboarding = true;
+            self.prefs.last_seen_announcement_version =
+                crate::ui::updater::CURRENT_VERSION.to_string();
             self.store.save_prefs(&self.prefs);
         }
         if cx.reduce_motion() {

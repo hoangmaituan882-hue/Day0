@@ -1,30 +1,36 @@
+use std::borrow::Cow;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use chrono::{Datelike, Duration, NaiveDate};
 use gpui::{
-    AnyElement, BoxShadow, Context, CursorStyle, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, PathBuilder, StatefulInteractiveElement, Styled,
-    Window, canvas, div, point, prelude::FluentBuilder, px, relative,
+    AnyElement, BorderStyle, Bounds, BoxShadow, Context, Corners, CursorStyle, Edges, FontWeight,
+    Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, PaintQuad, ParentElement,
+    PathBuilder, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point,
+    prelude::FluentBuilder, px, relative, size,
 };
-use gpui_base::spring;
-use gpui_component::{Icon, StyledExt, h_flex, scroll::ScrollableElement, v_flex};
+use crate::kit::spring;
+use crate::kit::{Icon, StyledExt, h_flex, scroll::ScrollableElement, v_flex};
 use gpui_kit_assets::IconName;
 
 use day0_core::layout::{
-    AllDaySpan, GridBlockKind, PlacedGridBlock, compute_drag_create_range_max, layout_all_day,
-    layout_day_timed_ext, snap_minutes_max, y_to_exact_minutes_max,
+    AllDaySpan, DAY_MINUTES, GridBlockKind, PlacedGridBlock, compute_drag_create_range_max,
+    layout_all_day, layout_day_timed_ext, layout_days_timed_batch, snap_minutes_max,
+    y_to_exact_minutes_max,
 };
 use day0_core::lunar::lunar_short_label;
 use day0_core::model::{
-    CalendarColor, CalendarEvent, CardStyle, MonthPastEvents, PrepKind, Recurrence, UiTheme,
-    format_duration_ms, format_duration_short, format_minutes, weekday_short,
+    CalendarColor, CalendarEvent, CardStyle, MAX_DAY_END_MINS, MonthPastEvents, PrepKind,
+    Recurrence, UiTheme, format_duration_ms, format_duration_short, format_minutes, weekday_short,
 };
 use day0_core::nlp::SlotCandidate;
 use day0_core::screen_time::{ScreenTimeBlock, ScreenTimeDayData};
 
 use crate::assets::{day_icon_by_key, event_icon_by_key, prep_kind_icon, resolve_event_icon};
 use crate::palette::Day0Palette;
-use crate::ui::app::{Day0App, MAX_HOUR_HEIGHT, MIN_HOUR_HEIGHT, TIME_GUTTER_W};
+use crate::ui::app::{
+    Day0App, GridLayoutSnapshot, MAX_HOUR_HEIGHT, MIN_HOUR_HEIGHT, TIME_GUTTER_W,
+};
 use crate::ui::drag::{DragKind, DragSession};
 use crate::ui::glass::{GlassColorBlob, render_progressive_header_glass};
 use crate::ui::i18n::UiText;
@@ -36,6 +42,78 @@ use crate::ui::nl_composer::{NlMode, candidate_tier_colors};
 use crate::ui::weather::weather_icon_and_color;
 
 const VIRTUAL_DRAG_ID: &str = "__drag_virtual__";
+
+/// 网格背景整点横线与深夜延展区底纹（单 `canvas` 批绘制，替代 336–476 个每列整点 `div`）。
+fn paint_grid_hour_lines(
+    day_end_h: usize,
+    hour_h: f32,
+    grid_line_color: Hsla,
+    midnight_border_color: Hsla,
+    dark: bool,
+) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let w = f32::from(bounds.size.width);
+            let h_total = f32::from(bounds.size.height);
+            if w <= 0.5 || h_total <= 0.5 || hour_h <= 1.0 || day_end_h == 0 {
+                return;
+            }
+            // 超过 24:00 的深夜延展区附极淡夜间底纹
+            if day_end_h > 24 {
+                let late_y0 = oy + 24.0 * hour_h;
+                let late_y1 = (oy + day_end_h as f32 * hour_h).min(oy + h_total);
+                if late_y1 > late_y0 {
+                    let late_bg = if dark {
+                        gpui::white().alpha(0.022)
+                    } else {
+                        gpui::black().alpha(0.022)
+                    };
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(
+                            point(px(ox), px(late_y0)),
+                            size(px(w), px(late_y1 - late_y0)),
+                        ),
+                        corner_radii: Corners::default(),
+                        background: late_bg.into(),
+                        border_widths: Edges::default(),
+                        border_color: gpui::transparent_black(),
+                        border_style: BorderStyle::Solid,
+                    });
+                }
+            }
+            // 绘制 1..=day_end_h 全部 1px 整点底部分隔线
+            for h in 1..=day_end_h {
+                let y = oy + (h as f32 * hour_h - 1.0).max(0.0);
+                window.paint_quad(PaintQuad {
+                    bounds: Bounds::new(point(px(ox), px(y)), size(px(w), px(1.0))),
+                    corner_radii: Corners::default(),
+                    background: grid_line_color.into(),
+                    border_widths: Edges::default(),
+                    border_color: gpui::transparent_black(),
+                    border_style: BorderStyle::Solid,
+                });
+            }
+            // 午夜 24:00 分界细线（对应原 h == 24 的 border_t_1）
+            if day_end_h > 24 {
+                let y_mid = oy + 24.0 * hour_h;
+                window.paint_quad(PaintQuad {
+                    bounds: Bounds::new(point(px(ox), px(y_mid)), size(px(w), px(1.0))),
+                    corner_radii: Corners::default(),
+                    background: midnight_border_color.into(),
+                    border_widths: Edges::default(),
+                    border_color: gpui::transparent_black(),
+                    border_style: BorderStyle::Solid,
+                });
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
 
 /// 绘制柔和卡片「提前准备」帽左侧的彩色竖虚线条（与下方主卡片 3px 实心色条像素对齐）。
 fn paint_prep_dashed_bar(color: Hsla, sharp: bool) -> AnyElement {
@@ -51,20 +129,26 @@ fn paint_prep_dashed_bar(color: Hsla, sharp: bool) -> AnyElement {
             }
             let dash_h = 4.5_f32;
             let gap_h = 3.2_f32;
+            let inset = if sharp { 0.0 } else { 0.35 };
+            let seg_w = (w - inset * 2.0).max(0.0);
+            if seg_w <= 0.0 {
+                return;
+            }
             let mut y = y0;
             while y < y1 {
                 let seg_h = (y1 - y).min(dash_h);
                 if seg_h >= 1.5 {
-                    let mut b = PathBuilder::fill();
-                    let inset = if sharp { 0.0 } else { 0.35 };
-                    b.move_to(point(px(x + inset), px(y)));
-                    b.line_to(point(px(x + w - inset), px(y)));
-                    b.line_to(point(px(x + w - inset), px(y + seg_h)));
-                    b.line_to(point(px(x + inset), px(y + seg_h)));
-                    b.close();
-                    if let Ok(path) = b.build() {
-                        window.paint_path(path, color);
-                    }
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(
+                            point(px(x + inset), px(y)),
+                            size(px(seg_w), px(seg_h)),
+                        ),
+                        corner_radii: Corners::default(),
+                        background: color.into(),
+                        border_widths: Edges::default(),
+                        border_color: gpui::transparent_black(),
+                        border_style: BorderStyle::Solid,
+                    });
                 }
                 y += dash_h + gap_h;
             }
@@ -89,18 +173,22 @@ pub(crate) fn paint_diagonal_card_stripes(stripe_color: Hsla) -> AnyElement {
             }
             let stripe_w = 4.0_f32;
             let pitch = 9.5_f32;
-            let mut d = -h - pitch;
-            while d < w + h + pitch {
-                let mut b = PathBuilder::fill();
+            let mut b = PathBuilder::fill();
+            let mut any = false;
+            let mut d = -h;
+            while d < w {
                 b.move_to(point(px(ox + d), px(oy + h)));
                 b.line_to(point(px(ox + d + stripe_w), px(oy + h)));
                 b.line_to(point(px(ox + d + h + stripe_w), px(oy)));
                 b.line_to(point(px(ox + d + h), px(oy)));
                 b.close();
+                any = true;
+                d += pitch;
+            }
+            if any {
                 if let Ok(path) = b.build() {
                     window.paint_path(path, stripe_color);
                 }
-                d += pitch;
             }
         },
     )
@@ -122,15 +210,23 @@ fn paint_solid_prep_hatch(stripe_color: Hsla) -> AnyElement {
                 return;
             }
             let step = 8.0_f32;
+            let half_dx = 1.5 * std::f32::consts::FRAC_1_SQRT_2;
+            let mut b = PathBuilder::fill();
+            let mut any = false;
             let mut d = -h;
-            while d < w + h {
-                let mut b = PathBuilder::stroke(px(1.5));
-                b.move_to(point(px(ox + d), px(oy + h)));
-                b.line_to(point(px(ox + d + h), px(oy)));
+            while d < w + half_dx {
+                b.move_to(point(px(ox + d - half_dx), px(oy + h)));
+                b.line_to(point(px(ox + d + half_dx), px(oy + h)));
+                b.line_to(point(px(ox + d + h + half_dx), px(oy)));
+                b.line_to(point(px(ox + d + h - half_dx), px(oy)));
+                b.close();
+                any = true;
+                d += step;
+            }
+            if any {
                 if let Ok(path) = b.build() {
                     window.paint_path(path, stripe_color);
                 }
-                d += step;
             }
         },
     )
@@ -459,23 +555,213 @@ struct ResizeDurPillAnim {
     width: f32,
 }
 
+/// 实时拖拽或草稿编辑对可见事件列表的单条增量变更描述：
+/// 避免在每帧拖拽或每次击键时全量克隆事件列表并重算所有 14 天的网格布局。
+struct LiveTimedOverlay {
+    replace_id: Option<String>,
+    replacement: Option<CalendarEvent>,
+    active_id: Option<String>,
+    active_day: Option<NaiveDate>,
+    is_resize_bottom: bool,
+    show_resize_dur: bool,
+    /// `Some(days)` 表示仅这些日期的定时布局可能受影响；`None` 表示涉及重复事件，回退全量重算。
+    dirty_days: Option<Vec<NaiveDate>>,
+    /// 变更是否影响全天通栏布局（纯定时拖拽/草稿时为 `false`，直接复用缓存 `all_day_spans`）。
+    all_day_dirty: bool,
+}
+
+/// 收集单条定时事件在给定 `limit` 下触及的日期集合；若为重复事件返回 `false`（回退全量重算）。
+fn collect_timed_event_days(ev: &CalendarEvent, limit: u16, out: &mut Vec<NaiveDate>) -> bool {
+    if ev.all_day {
+        return true;
+    }
+    if ev.recurrence.is_recurring() {
+        return false;
+    }
+    if !out.contains(&ev.start_date) {
+        out.push(ev.start_date);
+    }
+    if ev.effective_end_min() > limit {
+        let next_day = ev.start_date + Duration::days(1);
+        if !out.contains(&next_day) {
+            out.push(next_day);
+        }
+    }
+    true
+}
+
+/// 判断定时事件是否可能落在任意 `dirty_cols` 当天（含前一日跨午夜超出 `limit` 的次日尾段）。
+#[inline]
+fn event_touches_any_day(
+    ev: &CalendarEvent,
+    dirty_cols: &[(usize, NaiveDate)],
+    limit: u16,
+) -> bool {
+    if ev.all_day {
+        return false;
+    }
+    let has_tail = ev.effective_end_min() > limit;
+    dirty_cols.iter().any(|&(_, day)| {
+        ev.recurrence.matches_day(ev.start_date, day)
+            || (has_tail && ev.recurrence.matches_day(ev.start_date, day - Duration::days(1)))
+    })
+}
+
+/// 仅提取触及 `dirty_cols` 的定时事件并按原始顺序原位应用单条增量变更，供 `layout_day_timed_ext` 局部重算。
+fn build_dirty_timed_events(
+    visible_events: &[CalendarEvent],
+    replace_id: Option<&str>,
+    replacement: Option<&CalendarEvent>,
+    dirty_cols: &[(usize, NaiveDate)],
+    limit: u16,
+) -> Vec<CalendarEvent> {
+    let mut out = Vec::new();
+    let mut replaced = false;
+    for ev in visible_events {
+        if !replaced && replace_id == Some(ev.id.as_str()) {
+            replaced = true;
+            if let Some(rep) = replacement {
+                if event_touches_any_day(rep, dirty_cols, limit) {
+                    out.push(rep.clone());
+                }
+            }
+            continue;
+        }
+        if event_touches_any_day(ev, dirty_cols, limit) {
+            out.push(ev.clone());
+        }
+    }
+    if replace_id.is_none() {
+        if let Some(rep) = replacement {
+            if event_touches_any_day(rep, dirty_cols, limit) {
+                out.push(rep.clone());
+            }
+        }
+    }
+    out
+}
+
+/// 仅提取全天事件并按原始顺序原位应用单条增量变更，供 `layout_all_day` 重算。
+fn build_live_all_day_events(
+    visible_events: &[CalendarEvent],
+    replace_id: Option<&str>,
+    replacement: Option<&CalendarEvent>,
+) -> Vec<CalendarEvent> {
+    let mut out = Vec::new();
+    let mut replaced = false;
+    for ev in visible_events {
+        if !replaced && replace_id == Some(ev.id.as_str()) {
+            replaced = true;
+            if let Some(rep) = replacement {
+                if rep.all_day {
+                    out.push(rep.clone());
+                }
+            }
+            continue;
+        }
+        if ev.all_day {
+            out.push(ev.clone());
+        }
+    }
+    if replace_id.is_none() {
+        if let Some(rep) = replacement {
+            if rep.all_day {
+                out.push(rep.clone());
+            }
+        }
+    }
+    out
+}
+
+/// 全量回退路径（重复事件或非连续日期窗口）：复制 `visible_events` 并应用单条增量变更。
+fn build_full_live_events(
+    visible_events: &[CalendarEvent],
+    replace_id: Option<&str>,
+    replacement: Option<&CalendarEvent>,
+) -> Vec<CalendarEvent> {
+    let mut live = visible_events.to_vec();
+    if let Some(rep) = replacement {
+        if let Some(rid) = replace_id {
+            if let Some(ev) = live.iter_mut().find(|e| e.id == rid) {
+                *ev = rep.clone();
+            }
+        } else {
+            live.push(rep.clone());
+        }
+    }
+    live
+}
+
 impl Day0App {
-    /// 构造实时拖拽或草稿编辑生效后的虚拟事件列表：
-    /// 1. 拖拽期间驱动冲突分列实时弹簧避让；
+    /// 解析实时拖拽或草稿编辑产生的单条增量事件变更与脏日集合：
+    /// 1. 拖拽期间驱动冲突分列实时弹簧避让，仅重算受影响的 1–2 天；
     /// 2. 拖拉/双击新建松手后，草稿卡片继续以相同 ID 停留在时间轴上（改标题/时间/颜色实时联动网格）。
-    /// 返回 `(live_events, active_timed_drag_id, active_day, is_resize_bottom, show_resize_dur)`。
-    fn build_live_timed_events(
+    fn resolve_live_timed_overlay(
         &self,
         visible_events: &[CalendarEvent],
+        day_end_mins: u16,
         cx: &Context<Self>,
-    ) -> (
-        Vec<CalendarEvent>,
-        Option<String>,
-        Option<NaiveDate>,
-        bool,
-        bool,
-    ) {
-        let mut live = visible_events.to_vec();
+    ) -> LiveTimedOverlay {
+        let limit = day_end_mins.clamp(DAY_MINUTES, MAX_DAY_END_MINS);
+        let from_replace = |orig: &CalendarEvent,
+                            updated: CalendarEvent,
+                            active_id: Option<String>,
+                            active_day: Option<NaiveDate>,
+                            is_resize_bottom: bool,
+                            show_resize_dur: bool|
+         -> LiveTimedOverlay {
+            let all_day_dirty = orig.all_day || updated.all_day;
+            let mut dirty = Vec::with_capacity(4);
+            let bounded = collect_timed_event_days(orig, limit, &mut dirty)
+                && collect_timed_event_days(&updated, limit, &mut dirty);
+            LiveTimedOverlay {
+                replace_id: Some(orig.id.clone()),
+                replacement: Some(updated),
+                active_id,
+                active_day,
+                is_resize_bottom,
+                show_resize_dur,
+                dirty_days: bounded.then_some(dirty),
+                all_day_dirty,
+            }
+        };
+        let from_insert = |created: CalendarEvent,
+                           active_id: Option<String>,
+                           active_day: Option<NaiveDate>,
+                           is_resize_bottom: bool,
+                           show_resize_dur: bool|
+         -> LiveTimedOverlay {
+            let all_day_dirty = created.all_day;
+            let mut dirty = Vec::with_capacity(2);
+            let bounded = collect_timed_event_days(&created, limit, &mut dirty);
+            LiveTimedOverlay {
+                replace_id: None,
+                replacement: Some(created),
+                active_id,
+                active_day,
+                is_resize_bottom,
+                show_resize_dur,
+                dirty_days: bounded.then_some(dirty),
+                all_day_dirty,
+            }
+        };
+        let noop = |active_id: Option<String>,
+                    active_day: Option<NaiveDate>,
+                    is_resize_bottom: bool,
+                    show_resize_dur: bool|
+         -> LiveTimedOverlay {
+            LiveTimedOverlay {
+                replace_id: None,
+                replacement: None,
+                active_id,
+                active_day,
+                is_resize_bottom,
+                show_resize_dur,
+                dirty_days: Some(Vec::new()),
+                all_day_dirty: false,
+            }
+        };
+
         let Some(session) = self.drag.as_ref().filter(|d| d.active) else {
             // 无活跃拖拽时：若有正在新建/编辑的草稿，持续在时间轴上实时呈现卡片不消失
             if let Some(draft) = &self.draft {
@@ -486,33 +772,34 @@ impl Day0App {
                 } else {
                     raw_title
                 };
-                let day_end_mins = self.prefs.day_end_mins();
                 if let Some(edit_id) = draft.id.as_deref() {
-                    if let Some(ev) = live.iter_mut().find(|e| e.id == edit_id) {
-                        ev.title = live_title;
-                        ev.start_date = draft.start_date;
-                        ev.end_date = draft.end_date.max(draft.start_date);
-                        ev.all_day = draft.all_day;
-                        ev.start_min = draft.start_min;
-                        ev.end_min = draft
+                    if let Some(orig) = visible_events.iter().find(|e| e.id == edit_id) {
+                        let mut updated = orig.clone();
+                        updated.title = live_title;
+                        updated.start_date = draft.start_date;
+                        updated.end_date = draft.end_date.max(draft.start_date);
+                        updated.all_day = draft.all_day;
+                        updated.start_min = draft.start_min;
+                        updated.end_min = draft
                             .end_min
                             .max(draft.start_min + 15)
                             .min(day_end_mins.max(draft.end_min));
-                        ev.color = draft.color;
-                        ev.recurrence = draft.recurrence;
-                        ev.secondary = draft.secondary;
-                        ev.icon = draft.icon.clone();
-                        ev.solid_accent = draft.solid_accent;
-                        ev.prep_mins = if draft.all_day { 0 } else { draft.prep_mins };
-                        ev.prep_kind = if draft.all_day || draft.prep_mins == 0 {
+                        updated.color = draft.color;
+                        updated.recurrence = draft.recurrence;
+                        updated.secondary = draft.secondary;
+                        updated.icon = draft.icon.clone();
+                        updated.solid_accent = draft.solid_accent;
+                        updated.prep_mins = if draft.all_day { 0 } else { draft.prep_mins };
+                        updated.prep_kind = if draft.all_day || draft.prep_mins == 0 {
                             PrepKind::None
                         } else {
                             draft.prep_kind.or_default_prep()
                         };
-                        ev.striped = draft.striped;
+                        updated.striped = draft.striped;
+                        return from_replace(orig, updated, None, None, false, false);
                     }
                 } else {
-                    live.push(CalendarEvent {
+                    let created = CalendarEvent {
                         id: VIRTUAL_DRAG_ID.to_string(),
                         title: live_title,
                         notes: String::new(),
@@ -540,16 +827,18 @@ impl Day0App {
                         striped: draft.striped,
                         external_source: draft.external_source.clone(),
                         external_id: draft.external_id.clone(),
-                    });
+                    };
+                    return from_insert(created, None, None, false, false);
                 }
             }
-            return (live, None, None, false, false);
+            return noop(None, None, false, false);
         };
+
         match &session.kind {
             DragKind::MoveEvent {
                 hover_todo_drawer: true,
                 ..
-            } => (live, None, None, false, false),
+            } => noop(None, None, false, false),
             DragKind::MoveEvent {
                 event,
                 display_date,
@@ -559,75 +848,91 @@ impl Day0App {
                 ..
             } => {
                 let delta_days = (*target_date - *display_date).num_days();
-                if let Some(ev) = live.iter_mut().find(|e| e.id == event.id) {
-                    if ev.recurrence.is_recurring() {
-                        ev.start_date += Duration::days(delta_days);
-                        ev.end_date += Duration::days(delta_days);
+                if let Some(orig) = visible_events.iter().find(|e| e.id == event.id) {
+                    let mut updated = orig.clone();
+                    if updated.recurrence.is_recurring() {
+                        updated.start_date += Duration::days(delta_days);
+                        updated.end_date += Duration::days(delta_days);
                     } else {
-                        ev.start_date = *target_date;
-                        ev.end_date = *target_date;
+                        updated.start_date = *target_date;
+                        updated.end_date = *target_date;
                     }
-                    ev.start_min = *target_start_min;
-                    ev.end_min = *target_end_min;
+                    updated.start_min = *target_start_min;
+                    updated.end_min = *target_end_min;
+                    from_replace(
+                        orig,
+                        updated,
+                        Some(event.id.clone()),
+                        Some(*target_date),
+                        false,
+                        false,
+                    )
+                } else {
+                    noop(Some(event.id.clone()), Some(*target_date), false, false)
                 }
-                (
-                    live,
-                    Some(event.id.clone()),
-                    Some(*target_date),
-                    false,
-                    false,
-                )
             }
             DragKind::ResizeTop {
                 event,
                 display_date,
                 target_start_min,
             } => {
-                if let Some(ev) = live.iter_mut().find(|e| e.id == event.id) {
-                    ev.start_min = *target_start_min;
+                if let Some(orig) = visible_events.iter().find(|e| e.id == event.id) {
+                    let mut updated = orig.clone();
+                    updated.start_min = *target_start_min;
+                    from_replace(
+                        orig,
+                        updated,
+                        Some(event.id.clone()),
+                        Some(*display_date),
+                        false,
+                        true,
+                    )
+                } else {
+                    noop(Some(event.id.clone()), Some(*display_date), false, true)
                 }
-                (
-                    live,
-                    Some(event.id.clone()),
-                    Some(*display_date),
-                    false,
-                    true,
-                )
             }
             DragKind::ResizePrep {
                 event,
                 display_date,
                 target_prep_mins,
             } => {
-                if let Some(ev) = live.iter_mut().find(|e| e.id == event.id) {
-                    ev.prep_mins = *target_prep_mins;
-                    if *target_prep_mins > 0 && !ev.prep_kind.is_active() {
-                        ev.prep_kind = PrepKind::Prep;
+                if let Some(orig) = visible_events.iter().find(|e| e.id == event.id) {
+                    let mut updated = orig.clone();
+                    updated.prep_mins = *target_prep_mins;
+                    if *target_prep_mins > 0 && !updated.prep_kind.is_active() {
+                        updated.prep_kind = PrepKind::Prep;
                     }
+                    from_replace(
+                        orig,
+                        updated,
+                        Some(event.id.clone()),
+                        Some(*display_date),
+                        false,
+                        false,
+                    )
+                } else {
+                    noop(Some(event.id.clone()), Some(*display_date), false, false)
                 }
-                (
-                    live,
-                    Some(event.id.clone()),
-                    Some(*display_date),
-                    false,
-                    false,
-                )
             }
             DragKind::ResizeBottom {
                 event,
                 display_date,
                 target_end_min,
             } => {
-                if let Some(ev) = live.iter_mut().find(|e| e.id == event.id) {
-                    ev.end_min = *target_end_min;
+                if let Some(orig) = visible_events.iter().find(|e| e.id == event.id) {
+                    let mut updated = orig.clone();
+                    updated.end_min = *target_end_min;
+                    from_replace(
+                        orig,
+                        updated,
+                        Some(event.id.clone()),
+                        Some(*display_date),
+                        true,
+                        true,
+                    )
+                } else {
+                    noop(Some(event.id.clone()), Some(*display_date), true, true)
                 }
-                (
-                    live,
-                    Some(event.id.clone()),
-                    Some(*display_date),
-                    true,
-                    true,
-                )
             }
             DragKind::CreateTimed {
                 date,
@@ -639,9 +944,9 @@ impl Day0App {
                     *anchor_min,
                     *current_min,
                     session.step_mins(),
-                    self.prefs.day_end_mins(),
+                    day_end_mins,
                 );
-                live.push(CalendarEvent {
+                let created = CalendarEvent {
                     id: VIRTUAL_DRAG_ID.to_string(),
                     title: txt.new_event.to_string(),
                     notes: String::new(),
@@ -662,9 +967,9 @@ impl Day0App {
                     striped: false,
                     external_source: None,
                     external_id: None,
-                });
-                (
-                    live,
+                };
+                from_insert(
+                    created,
                     Some(VIRTUAL_DRAG_ID.to_string()),
                     Some(*date),
                     *current_min >= *anchor_min,
@@ -675,7 +980,7 @@ impl Day0App {
                 todo,
                 hover_slot: Some((slot_day, start_min)),
             } => {
-                live.push(CalendarEvent {
+                let created = CalendarEvent {
                     id: VIRTUAL_DRAG_ID.to_string(),
                     title: todo.title.clone(),
                     notes: todo.notes.clone(),
@@ -683,7 +988,7 @@ impl Day0App {
                     end_date: *slot_day,
                     all_day: false,
                     start_min: *start_min,
-                    end_min: (*start_min + 60).min(self.prefs.day_end_mins()),
+                    end_min: (*start_min + 60).min(day_end_mins),
                     color: todo.color,
                     recurrence: Recurrence::None,
                     todo_id: Some(todo.id.clone()),
@@ -696,16 +1001,16 @@ impl Day0App {
                     striped: false,
                     external_source: None,
                     external_id: None,
-                });
-                (
-                    live,
+                };
+                from_insert(
+                    created,
                     Some(VIRTUAL_DRAG_ID.to_string()),
                     Some(*slot_day),
                     false,
                     false,
                 )
             }
-            _ => (live, None, None, false, false),
+            _ => noop(None, None, false, false),
         }
     }
 
@@ -760,7 +1065,6 @@ impl Day0App {
         let days: Vec<NaiveDate> = (-(extra_left as i64)..(render_count + extra_right) as i64)
             .map(|off| self.anchor_date + Duration::days(off))
             .collect();
-        let visible_events = self.visible_events();
 
         // 网格 ↔ 议程切换轻盈淡入（仅在 190ms 过渡期内请求动画帧，静止 0% CPU）
         let mode_reveal_op = if reduce {
@@ -836,10 +1140,243 @@ impl Day0App {
             .map(str::to_string);
         let allday_preview = self.active_allday_preview(&days);
 
-        // 实时冲突分列布局 + 弹簧步进 + 液态时间胶囊坐标求解（同时覆盖草稿停留态与全天草稿条）
-        let (live_events, active_timed_id, active_timed_day, is_resize_bottom, show_resize_dur) =
-            self.build_live_timed_events(&visible_events, cx);
-        let (all_day_spans, lane_count) = layout_all_day(&live_events, &days);
+        // 实时冲突分列布局 + 弹簧步进 + 液态时间胶囊坐标求解（无拖拽/草稿时走 O(1) 零克隆快照缓存）
+        let active_drag = self.drag.as_ref().filter(|d| d.active);
+        let has_live_overlay = match active_drag {
+            Some(session) => matches!(
+                &session.kind,
+                DragKind::MoveEvent {
+                    hover_todo_drawer: false,
+                    ..
+                } | DragKind::ResizeTop { .. }
+                    | DragKind::ResizePrep { .. }
+                    | DragKind::ResizeBottom { .. }
+                    | DragKind::CreateTimed { .. }
+                    | DragKind::ScheduleTodo {
+                        hover_slot: Some(_),
+                        ..
+                    }
+            ),
+            None => self.draft.is_some(),
+        };
+        let days_contiguous = !days.is_empty()
+            && days
+                .iter()
+                .enumerate()
+                .all(|(i, &d)| d == days[0] + Duration::days(i as i64));
+
+        enum GridLayoutSource {
+            Cached(Rc<GridLayoutSnapshot>),
+            Delta {
+                base: Rc<GridLayoutSnapshot>,
+                all_day_override: Option<(Vec<AllDaySpan>, usize)>,
+                day_overrides: Vec<(usize, Vec<PlacedGridBlock>)>,
+            },
+            Live(GridLayoutSnapshot),
+        }
+        impl GridLayoutSource {
+            #[inline]
+            fn all_day(&self) -> (&[AllDaySpan], usize) {
+                match self {
+                    Self::Cached(rc) => (&rc.all_day_spans, rc.all_day_lanes),
+                    Self::Delta {
+                        base,
+                        all_day_override,
+                        ..
+                    } => match all_day_override {
+                        Some((spans, lanes)) => (spans.as_slice(), *lanes),
+                        None => (&base.all_day_spans, base.all_day_lanes),
+                    },
+                    Self::Live(s) => (&s.all_day_spans, s.all_day_lanes),
+                }
+            }
+
+            #[inline]
+            fn day_blocks(&self, col_idx: usize) -> &[PlacedGridBlock] {
+                match self {
+                    Self::Cached(rc) => &rc.day_blocks[col_idx],
+                    Self::Delta {
+                        base,
+                        day_overrides,
+                        ..
+                    } => day_overrides
+                        .iter()
+                        .find(|(idx, _)| *idx == col_idx)
+                        .map(|(_, blocks)| blocks.as_slice())
+                        .unwrap_or(&base.day_blocks[col_idx]),
+                    Self::Live(s) => &s.day_blocks[col_idx],
+                }
+            }
+        }
+
+        // 始终维护基础布局快照缓存（含拖拽/草稿编辑期间），未受影响的列直接零分配复用基础快照
+        let base_snap_opt: Option<Rc<GridLayoutSnapshot>> = if days_contiguous {
+            let cache_key = (
+                days[0],
+                days.len(),
+                self.events_rev,
+                self.hidden_colors_bitmask(),
+                self.prefs.focus_mask,
+                day_end_mins,
+            );
+            let cached = self
+                .grid_layout_cache
+                .borrow()
+                .as_ref()
+                .and_then(|(k, v)| (*k == cache_key).then(|| Rc::clone(v)));
+            Some(if let Some(hit) = cached {
+                hit
+            } else {
+                let visible_rc = self.visible_events_rc();
+                let (all_day_spans, all_day_lanes) = layout_all_day(&visible_rc, &days);
+                let day_blocks = layout_days_timed_batch(
+                    &visible_rc,
+                    &days,
+                    self.prefs.focus_mask,
+                    day_end_mins,
+                );
+                let rc = Rc::new(GridLayoutSnapshot {
+                    all_day_spans,
+                    all_day_lanes,
+                    day_blocks,
+                });
+                *self.grid_layout_cache.borrow_mut() = Some((cache_key, Rc::clone(&rc)));
+                rc
+            })
+        } else {
+            None
+        };
+
+        let (
+            layout_src,
+            active_timed_id,
+            active_timed_day,
+            is_resize_bottom,
+            show_resize_dur,
+        ) = if !has_live_overlay {
+            if let Some(snap_rc) = base_snap_opt {
+                (GridLayoutSource::Cached(snap_rc), None, None, false, false)
+            } else {
+                let visible_rc = self.visible_events_rc();
+                let (all_day_spans, all_day_lanes) = layout_all_day(&visible_rc, &days);
+                let day_blocks = layout_days_timed_batch(
+                    &visible_rc,
+                    &days,
+                    self.prefs.focus_mask,
+                    day_end_mins,
+                );
+                (
+                    GridLayoutSource::Live(GridLayoutSnapshot {
+                        all_day_spans,
+                        all_day_lanes,
+                        day_blocks,
+                    }),
+                    None,
+                    None,
+                    false,
+                    false,
+                )
+            }
+        } else {
+            let visible_rc = self.visible_events_rc();
+            let overlay = self.resolve_live_timed_overlay(&visible_rc, day_end_mins, cx);
+            let limit = day_end_mins.clamp(DAY_MINUTES, MAX_DAY_END_MINS);
+            let src = if let Some(base_rc) = base_snap_opt {
+                let all_day_override = if overlay.all_day_dirty {
+                    let live_all_day = build_live_all_day_events(
+                        &visible_rc,
+                        overlay.replace_id.as_deref(),
+                        overlay.replacement.as_ref(),
+                    );
+                    Some(layout_all_day(&live_all_day, &days))
+                } else {
+                    None
+                };
+                let day_overrides = if let Some(ref dirty_days) = overlay.dirty_days {
+                    let dirty_cols: Vec<(usize, NaiveDate)> = days
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &d)| dirty_days.contains(&d).then_some((i, d)))
+                        .collect();
+                    if dirty_cols.is_empty() {
+                        Vec::new()
+                    } else {
+                        let dirty_events = build_dirty_timed_events(
+                            &visible_rc,
+                            overlay.replace_id.as_deref(),
+                            overlay.replacement.as_ref(),
+                            &dirty_cols,
+                            limit,
+                        );
+                        dirty_cols
+                            .into_iter()
+                            .map(|(col_idx, day)| {
+                                (
+                                    col_idx,
+                                    layout_day_timed_ext(
+                                        &dirty_events,
+                                        day,
+                                        self.prefs.focus_mask,
+                                        day_end_mins,
+                                    ),
+                                )
+                            })
+                            .collect()
+                    }
+                } else {
+                    let full_live = build_full_live_events(
+                        &visible_rc,
+                        overlay.replace_id.as_deref(),
+                        overlay.replacement.as_ref(),
+                    );
+                    days.iter()
+                        .enumerate()
+                        .map(|(col_idx, &day)| {
+                            (
+                                col_idx,
+                                layout_day_timed_ext(
+                                    &full_live,
+                                    day,
+                                    self.prefs.focus_mask,
+                                    day_end_mins,
+                                ),
+                            )
+                        })
+                        .collect()
+                };
+                GridLayoutSource::Delta {
+                    base: base_rc,
+                    all_day_override,
+                    day_overrides,
+                }
+            } else {
+                let full_live = build_full_live_events(
+                    &visible_rc,
+                    overlay.replace_id.as_deref(),
+                    overlay.replacement.as_ref(),
+                );
+                let (all_day_spans, all_day_lanes) = layout_all_day(&full_live, &days);
+                let day_blocks = days
+                    .iter()
+                    .map(|&day| {
+                        layout_day_timed_ext(&full_live, day, self.prefs.focus_mask, day_end_mins)
+                    })
+                    .collect();
+                GridLayoutSource::Live(GridLayoutSnapshot {
+                    all_day_spans,
+                    all_day_lanes,
+                    day_blocks,
+                })
+            };
+            (
+                src,
+                overlay.active_id,
+                overlay.active_day,
+                overlay.is_resize_bottom,
+                overlay.show_resize_dur,
+            )
+        };
+        let (all_day_spans, lane_count) = layout_src.all_day();
         let target_all_day_h = (lane_count.max(1) as f32) * 26.0 + 10.0;
         let all_day_h = if reduce {
             target_all_day_h
@@ -847,6 +1384,10 @@ impl Day0App {
             spring("day0-allday-h", target_all_day_h, SPRING_CONTROL, window, cx).max(32.0)
         };
         let dt = self.card_flow.next_dt();
+        if let (Some(&first_d), Some(&last_d)) = (days.first(), days.last()) {
+            self.card_flow
+                .prune_outside(first_d - Duration::days(7), last_d + Duration::days(7));
+        }
 
         // 网格「对照」模式：按每列真实渲染宽度 `col_w` 平滑分轨（宽列 52% 规划 / 48% 屏幕时间；窄列 `< 120px` 自动收束为右缘律动色带）
         let picking = self.nl_mode == NlMode::Picking;
@@ -854,21 +1395,6 @@ impl Day0App {
             && self.prefs.grid_compare_screen_time
             && self.screen_time.is_connected()
             && !picking;
-        if compare_on {
-            if let (Some(&first_d), Some(&last_d)) = (days.first(), days.last()) {
-                if first_d <= self.today {
-                    let capped_last = last_d.min(self.today);
-                    let override_dir = self.prefs.clipflow_data_dir.clone();
-                    self.screen_time.ensure_days_range(
-                        first_d,
-                        capped_last,
-                        self.effective_screen_time_bucket_mins(),
-                        self.prefs.lang,
-                        override_dir.as_deref(),
-                    );
-                }
-            }
-        }
         let target_right_frac = if !compare_on {
             0.0_f32
         } else if col_w >= 120.0 {
@@ -911,7 +1437,7 @@ impl Day0App {
             }
             _ => None,
         };
-        let mut per_day_blocks: Vec<Vec<(PlacedGridBlock, AnimatedPlacedBlock)>> =
+        let mut per_day_blocks: Vec<(Cow<'_, [PlacedGridBlock]>, Vec<AnimatedPlacedBlock>)> =
             Vec::with_capacity(days.len());
 
         let prefer_right_id = active_timed_id
@@ -927,11 +1453,23 @@ impl Day0App {
         for (col_idx, &day) in days.iter().enumerate() {
             let col_has_compare = day <= self.today;
             let col_planned_frac = if col_has_compare { planned_frac } else { 1.0 };
-            let mut placed =
-                layout_day_timed_ext(&live_events, day, self.prefs.focus_mask, day_end_mins);
-            rebalance_preferred_right(&mut placed, prefer_right_id);
+            let base_placed: &[PlacedGridBlock] = layout_src.day_blocks(col_idx);
+            let needs_rebalance = prefer_right_id.is_some_and(|pref_id| {
+                base_placed.iter().any(|b| {
+                    b.sub_cols > 1
+                        && b.sub_col != b.sub_cols - 1
+                        && matches!(&b.kind, GridBlockKind::Event { event } if event.id == pref_id)
+                })
+            });
+            let placed: Cow<'_, [PlacedGridBlock]> = if needs_rebalance {
+                let mut cloned = base_placed.to_vec();
+                rebalance_preferred_right(&mut cloned, prefer_right_id);
+                Cow::Owned(cloned)
+            } else {
+                Cow::Borrowed(base_placed)
+            };
             let mut animated_col = Vec::with_capacity(placed.len());
-            for block in placed {
+            for block in placed.iter() {
                 let raw_top = (block.start_min as f32 / 60.0) * hour_h + 1.0;
                 let raw_h = (((block.end_min.saturating_sub(block.start_min)).max(20) as f32
                     / 60.0)
@@ -977,28 +1515,42 @@ impl Day0App {
                                 + eff_l * col_w
                                 + card_pad_x;
                             let card_w = (eff_w * col_w - card_pad_x * 2.0).max(0.0);
-                            let dur = event.end_min.saturating_sub(event.start_min).max(15);
-                            let est_pill_w =
-                                estimate_pill_width(&format_duration_short(dur), 10.0, 6.0);
-                            let time_at_bottom = self.prefs.card_time_at_bottom;
-                            let fits_active = resize_dur_pill_fits(
-                                event,
-                                card_w,
-                                h,
-                                est_pill_w,
-                                card_solid,
-                                time_at_bottom,
-                                6.0,
-                            );
-                            let fits_render = resize_dur_pill_fits(
-                                event,
-                                card_w,
-                                h,
-                                est_pill_w,
-                                card_solid,
-                                time_at_bottom,
-                                2.0,
-                            );
+                            let is_resize_pill_owner = self
+                                .last_resize_pill
+                                .as_ref()
+                                .is_some_and(|(pid, pday, _)| pid == &event.id && *pday == day);
+                            let (fits_active, fits_render, dur) =
+                                if (is_active && show_resize_dur) || is_resize_pill_owner {
+                                    let dur = event.end_min.saturating_sub(event.start_min).max(15);
+                                    let est_pill_w =
+                                        estimate_pill_width(&format_duration_short(dur), 10.0, 6.0);
+                                    let time_at_bottom = self.prefs.card_time_at_bottom;
+                                    let fa = if is_active && show_resize_dur {
+                                        resize_dur_pill_fits(
+                                            event,
+                                            card_w,
+                                            h,
+                                            est_pill_w,
+                                            card_solid,
+                                            time_at_bottom,
+                                            6.0,
+                                        )
+                                    } else {
+                                        false
+                                    };
+                                    let fr = resize_dur_pill_fits(
+                                        event,
+                                        card_w,
+                                        h,
+                                        est_pill_w,
+                                        card_solid,
+                                        time_at_bottom,
+                                        2.0,
+                                    );
+                                    (fa, fr, dur)
+                                } else {
+                                    (false, false, 0)
+                                };
                             let prep_eff = if is_tail_segment {
                                 0
                             } else {
@@ -1084,21 +1636,18 @@ impl Day0App {
                         }
                     };
 
-                animated_col.push((
-                    block,
-                    AnimatedPlacedBlock {
-                        left_pct: anim_l,
-                        width_pct: anim_w,
-                        top: anim_t,
-                        height: anim_h,
-                        card_w,
-                        is_active_drag: is_active,
-                        show_resize_dur: is_active && show_resize_dur,
-                        dur_pill_fits,
-                    },
-                ));
+                animated_col.push(AnimatedPlacedBlock {
+                    left_pct: anim_l,
+                    width_pct: anim_w,
+                    top: anim_t,
+                    height: anim_h,
+                    card_w,
+                    is_active_drag: is_active,
+                    show_resize_dur: is_active && show_resize_dur,
+                    dur_pill_fits,
+                });
             }
-            per_day_blocks.push(animated_col);
+            per_day_blocks.push((placed, animated_col));
         }
 
         // 右下角拉伸时长胶囊：弹簧显隐（出现/退场柔和上浮）+ 弹簧自适应宽度（`1h ↔ 1h 15m` 丝滑伸缩）
@@ -1272,7 +1821,7 @@ impl Day0App {
 
             let mut blobs = self.glass_blobs.borrow_mut();
             blobs.clear();
-            for (col_idx, ((&day, placed_col), st_opt)) in days
+            for (col_idx, ((&day, (placed_col, anims_col)), st_opt)) in days
                 .iter()
                 .zip(per_day_blocks.iter())
                 .zip(per_day_st.iter())
@@ -1280,7 +1829,7 @@ impl Day0App {
             {
                 let slot_f = col_idx as f32 - extra_left as f32;
                 let col_origin_x = vp_origin_x + TIME_GUTTER_W + slot_f * col_w + pan_px;
-                for (block, anim) in placed_col {
+                for (block, anim) in placed_col.iter().zip(anims_col.iter()) {
                     let card_y = vp_origin_y + anim.top + scroll_y;
                     let card_h = anim.height;
                     if card_y + card_h < vis_top || card_y > vis_bot {
@@ -1685,7 +2234,7 @@ impl Day0App {
                                         let mut normal_pills: Vec<AnyElement> =
                                             Vec::with_capacity(all_day_spans.len());
                                         let mut lifted_pills: Vec<AnyElement> = Vec::new();
-                                        for (idx, span) in all_day_spans.into_iter().enumerate() {
+                                        for (idx, span) in all_day_spans.iter().enumerate() {
                                             let is_ghost = dragged_id.as_deref()
                                                 == Some(span.event_id.as_str());
                                             let is_spot_target = spot_ref.is_some_and(
@@ -1751,6 +2300,7 @@ impl Day0App {
                                     .on_pinch(cx.listener(Self::handle_calendar_pinch))
                                     // 左侧时间刻度轴 + 当前鲜红胶囊（液态胶囊靠近整点时平滑避让渐隐）
                                     .child(self.render_time_gutter(
+                                        day_end_h,
                                         hour_h,
                                         now_top,
                                         pill_fade,
@@ -1766,14 +2316,21 @@ impl Day0App {
                                             .min_w_0()
                                             .overflow_hidden()
                                             .child(self.grid_content_bounds.overlay())
+                                            .child(paint_grid_hour_lines(
+                                                day_end_h,
+                                                hour_h,
+                                                pal.grid_line,
+                                                pal.border,
+                                                dark,
+                                            ))
                                             .children({
                                                 let mut cols: Vec<AnyElement> =
                                                     Vec::with_capacity(days.len());
-                                                for (col_idx, ((&day, placed), st_day)) in days
-                                                    .iter()
-                                                    .zip(per_day_blocks.into_iter())
-                                                    .zip(per_day_st.into_iter())
-                                                    .enumerate()
+                                                for (col_idx, ((&day, (placed, anims)), st_day)) in
+                                                    days.iter()
+                                                        .zip(per_day_blocks.iter())
+                                                        .zip(per_day_st.into_iter())
+                                                        .enumerate()
                                                 {
                                                     let is_today = day == self.today;
                                                     let slot_f = col_idx as f32 - extra_left as f32;
@@ -1800,7 +2357,8 @@ impl Day0App {
                                                         is_today,
                                                         hour_h,
                                                         now_top,
-                                                        placed,
+                                                        placed.as_ref(),
+                                                        anims.as_slice(),
                                                         resize_pill_anim,
                                                         planned_frac,
                                                         right_frac,
@@ -1832,6 +2390,7 @@ impl Day0App {
 
     pub(crate) fn render_time_gutter(
         &self,
+        day_end_h: usize,
         hour_h: f32,
         now_top: f32,
         pill_fade: Option<(f32, f32)>,
@@ -1846,7 +2405,6 @@ impl Day0App {
             1.0
         };
 
-        let day_end_h = self.prefs.clamped_day_end_hour() as usize;
         div()
             .relative()
             .w(px(TIME_GUTTER_W))
@@ -2034,7 +2592,7 @@ impl Day0App {
     #[allow(clippy::too_many_arguments)]
     fn render_all_day_pill(
         &self,
-        span: AllDaySpan,
+        span: &AllDaySpan,
         anim_days: f32,
         extra_left: usize,
         col_w: f32,
@@ -2240,7 +2798,7 @@ impl Day0App {
                                 pill_fg
                             })
                             .truncate()
-                            .child(span.title),
+                            .child(span.title.clone()),
                     )
                     // 右边缘跨天数拉伸热区（8px，圆角贴合全天胶囊右端，悬停不露直角）
                     .child(
@@ -2293,7 +2851,8 @@ impl Day0App {
         is_today: bool,
         hour_h: f32,
         now_top: f32,
-        placed: Vec<(PlacedGridBlock, AnimatedPlacedBlock)>,
+        placed: &[PlacedGridBlock],
+        anims: &[AnimatedPlacedBlock],
         resize_pill_anim: ResizeDurPillAnim,
         planned_frac: f32,
         right_frac: f32,
@@ -2379,25 +2938,6 @@ impl Day0App {
                     }
                 }),
             )
-            // 24..28 小时轻盈分隔线（超过 24:00 的深夜延展区附极淡夜间底纹与午夜分界细线）
-            .children((0..self.prefs.clamped_day_end_hour() as usize).map(|h| {
-                let late_zone = h >= 24;
-                let late_bg = if self.prefs.dark_mode {
-                    gpui::white().alpha(0.022)
-                } else {
-                    gpui::black().alpha(0.022)
-                };
-                div()
-                    .absolute()
-                    .top(px(h as f32 * hour_h))
-                    .left_0()
-                    .right_0()
-                    .h(px(hour_h))
-                    .when(late_zone, |el| el.bg(late_bg))
-                    .when(h == 24, |el| el.border_t_1().border_color(pal.border))
-                    .border_b_1()
-                    .border_color(pal.grid_line)
-            }))
             // 对照模式右轨：屏幕时间真实轨迹（零深拷贝 Arc 切片，仅在今日及历史日挂载，未来日保持全宽规划）
             .when(show_right_track, |el| {
                 let blocks_slice: &[ScreenTimeBlock] = st_day
@@ -2487,7 +3027,7 @@ impl Day0App {
             .children({
                 let mut normal_els: Vec<AnyElement> = Vec::with_capacity(placed.len());
                 let mut lifted_els: Vec<AnyElement> = Vec::with_capacity(1);
-                for (b_idx, (block, anim)) in placed.into_iter().enumerate() {
+                for (b_idx, (block, &anim)) in placed.iter().zip(anims.iter()).enumerate() {
                     let is_spot_lifted = spotlight.is_some_and(|(sid, sday, _, _)| {
                         sday == day
                             && matches!(&block.kind, GridBlockKind::Event { event } if event.id == sid)
@@ -2550,9 +3090,9 @@ impl Day0App {
         let icon = prep_kind_icon(kind).unwrap_or(IconName::Clock);
         let dur_label = format_duration_short(prep_mins);
         let stacked = prep_h >= 34.0;
-        let ev_for_prep = event.clone();
-        let ev_for_move = event.clone();
-        let ev_id_rclick = event.id.clone();
+        let ev_id_prep: SharedString = event.id.clone().into();
+        let ev_id_move = ev_id_prep.clone();
+        let ev_id_rclick = ev_id_prep.clone();
 
         let cap_bg = if solid {
             cc.bg.alpha(if dark { 0.30 } else { 0.25 })
@@ -2590,7 +3130,9 @@ impl Day0App {
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.start_event_move_drag(ev_for_move.clone(), display_date, ev, cx);
+                        if let Some(ev_data) = this.find_event_by_id(&ev_id_move).cloned() {
+                            this.start_event_move_drag(ev_data, display_date, ev, cx);
+                        }
                     }),
                 )
             })
@@ -2691,12 +3233,9 @@ impl Day0App {
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
-                                this.start_event_resize_prep(
-                                    ev_for_prep.clone(),
-                                    display_date,
-                                    ev,
-                                    cx,
-                                );
+                                if let Some(ev_data) = this.find_event_by_id(&ev_id_prep).cloned() {
+                                    this.start_event_resize_prep(ev_data, display_date, ev, cx);
+                                }
                             }),
                         )
                         .child(
@@ -2717,7 +3256,7 @@ impl Day0App {
     fn render_grid_block(
         &self,
         display_date: NaiveDate,
-        block: PlacedGridBlock,
+        block: &PlacedGridBlock,
         anim: AnimatedPlacedBlock,
         hour_h: f32,
         uid: usize,
@@ -2737,7 +3276,7 @@ impl Day0App {
         let show_resize_dur = anim.show_resize_dur;
         let spot_t = spotlight.map(|(_, _, t, _)| t).unwrap_or(0.0);
 
-        match block.kind {
+        match &block.kind {
             GridBlockKind::Event { event } => {
                 let is_spot_target = spotlight.is_some_and(|(spot_id, spot_day, _, _)| {
                     event.id == spot_id && display_date == spot_day
@@ -2781,7 +3320,7 @@ impl Day0App {
                                         .font_medium()
                                         .text_color(pal.text_muted)
                                         .truncate()
-                                        .child(event.title),
+                                        .child(event.title.clone()),
                                 )
                                 .when(spot_dim, |el| {
                                     el.child(
@@ -2829,11 +3368,11 @@ impl Day0App {
                 };
                 let cc = pal.card_styled(eff_ev_color, dark, card_style_resolved);
                 let classic_cc = pal.card(eff_ev_color, dark);
-                let ev_for_move = event.clone();
-                let ev_for_top = event.clone();
-                let ev_for_bot = event.clone();
-                let ev_id_chk = event.id.clone();
-                let ev_id_rclick = event.id.clone();
+                let ev_id_move: SharedString = event.id.clone().into();
+                let ev_id_top = ev_id_move.clone();
+                let ev_id_bot = ev_id_move.clone();
+                let ev_id_chk = ev_id_move.clone();
+                let ev_id_rclick = ev_id_move.clone();
                 let is_lifted_to_todo = self.drag.as_ref().is_some_and(|s| {
                     s.active
                         && matches!(
@@ -2874,10 +3413,14 @@ impl Day0App {
                 } else {
                     dur_mins
                 };
-                let pill_dur_text = format_duration_short(pill_dur_mins);
                 let show_animated_dur_pill = resize_pill_anim.vis > 0.02
                     && (show_resize_dur || is_resize_pill_owner)
                     && anim.dur_pill_fits;
+                let pill_dur_text = if show_animated_dur_pill {
+                    format_duration_short(pill_dur_mins)
+                } else {
+                    String::new()
+                };
                 let dur_pill_float_y = (1.0 - resize_pill_anim.vis) * 4.0;
                 // 柔和卡片顶行默认仅显示开始时刻；开启「卡片时间：底部」时在底部展示完整起止时间
                 let time_at_bottom = self.prefs.card_time_at_bottom;
@@ -2973,7 +3516,7 @@ impl Day0App {
                         || (is_editing && !is_liquid_bound);
                     let prep_cap = show_prep.then(|| {
                         self.render_prep_cap(
-                            &event,
+                            event,
                             display_date,
                             prep_mins,
                             prep_h,
@@ -3043,12 +3586,11 @@ impl Day0App {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.start_event_move_drag(
-                                        ev_for_move.clone(),
-                                        display_date,
-                                        ev,
-                                        cx,
-                                    );
+                                    if let Some(ev_data) =
+                                        this.find_event_by_id(&ev_id_move).cloned()
+                                    {
+                                        this.start_event_move_drag(ev_data, display_date, ev, cx);
+                                    }
                                 }),
                             )
                         })
@@ -3234,12 +3776,16 @@ impl Day0App {
                                         cx.listener(
                                             move |this, ev: &MouseDownEvent, _, cx| {
                                                 cx.stop_propagation();
-                                                this.start_event_resize_top(
-                                                    ev_for_top.clone(),
-                                                    display_date,
-                                                    ev,
-                                                    cx,
-                                                );
+                                                if let Some(ev_data) =
+                                                    this.find_event_by_id(&ev_id_top).cloned()
+                                                {
+                                                    this.start_event_resize_top(
+                                                        ev_data,
+                                                        display_date,
+                                                        ev,
+                                                        cx,
+                                                    );
+                                                }
                                             },
                                         ),
                                     )
@@ -3271,12 +3817,16 @@ impl Day0App {
                                         cx.listener(
                                             move |this, ev: &MouseDownEvent, _, cx| {
                                                 cx.stop_propagation();
-                                                this.start_event_resize_bottom(
-                                                    ev_for_bot.clone(),
-                                                    display_date,
-                                                    ev,
-                                                    cx,
-                                                );
+                                                if let Some(ev_data) =
+                                                    this.find_event_by_id(&ev_id_bot).cloned()
+                                                {
+                                                    this.start_event_resize_bottom(
+                                                        ev_data,
+                                                        display_date,
+                                                        ev,
+                                                        cx,
+                                                    );
+                                                }
                                             },
                                         ),
                                     )
@@ -3414,7 +3964,7 @@ impl Day0App {
 
                 let prep_cap = show_prep.then(|| {
                     self.render_prep_cap(
-                        &event,
+                        event,
                         display_date,
                         prep_mins,
                         prep_h,
@@ -3481,12 +4031,16 @@ impl Day0App {
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
-                                        this.start_event_move_drag(
-                                            ev_for_move.clone(),
-                                            display_date,
-                                            ev,
-                                            cx,
-                                        );
+                                        if let Some(ev_data) =
+                                            this.find_event_by_id(&ev_id_move).cloned()
+                                        {
+                                            this.start_event_move_drag(
+                                                ev_data,
+                                                display_date,
+                                                ev,
+                                                cx,
+                                            );
+                                        }
                                     }),
                                 )
                             })
@@ -3846,12 +4400,16 @@ impl Day0App {
                                             MouseButton::Left,
                                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                                 cx.stop_propagation();
-                                                this.start_event_resize_top(
-                                                    ev_for_top.clone(),
-                                                    display_date,
-                                                    ev,
-                                                    cx,
-                                                );
+                                                if let Some(ev_data) =
+                                                    this.find_event_by_id(&ev_id_top).cloned()
+                                                {
+                                                    this.start_event_resize_top(
+                                                        ev_data,
+                                                        display_date,
+                                                        ev,
+                                                        cx,
+                                                    );
+                                                }
                                             }),
                                         )
                                         .child(
@@ -3881,12 +4439,16 @@ impl Day0App {
                                             MouseButton::Left,
                                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                                 cx.stop_propagation();
-                                                this.start_event_resize_bottom(
-                                                    ev_for_bot.clone(),
-                                                    display_date,
-                                                    ev,
-                                                    cx,
-                                                );
+                                                if let Some(ev_data) =
+                                                    this.find_event_by_id(&ev_id_bot).cloned()
+                                                {
+                                                    this.start_event_resize_bottom(
+                                                        ev_data,
+                                                        display_date,
+                                                        ev,
+                                                        cx,
+                                                    );
+                                                }
                                             }),
                                         )
                                         .child(
@@ -3951,6 +4513,7 @@ impl Day0App {
                     .into_any_element()
             }
             GridBlockKind::Cluster { count } => {
+                let count = *count;
                 let cc = pal.card(CalendarColor::Slate, self.prefs.dark_mode);
                 let dur = block.end_min.saturating_sub(block.start_min);
                 let spot_dim = spot_t > 0.001;
@@ -4378,5 +4941,95 @@ mod tests {
         assert_eq!(tall.font_size, 9.0);
         assert!(tall.allow_wrap);
         assert!(tall.tight_pad);
+    }
+
+    fn sample_timed_event(id: &str, date: NaiveDate, start_min: u16, end_min: u16) -> CalendarEvent {
+        CalendarEvent {
+            id: id.to_string(),
+            title: id.to_string(),
+            notes: String::new(),
+            start_date: date,
+            end_date: date,
+            all_day: false,
+            start_min,
+            end_min,
+            color: CalendarColor::Amber,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+        }
+    }
+
+    #[test]
+    fn delta_dirty_timed_matches_full_recompute_across_move_and_overnight() {
+        let d0 = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let d1 = d0 + Duration::days(1);
+        let d2 = d0 + Duration::days(2);
+        let d3 = d0 + Duration::days(3);
+        let days = [d0, d1, d2, d3];
+
+        let mut rec = sample_timed_event("rec", d0, 540, 600);
+        rec.recurrence = Recurrence::Daily;
+        let orig = sample_timed_event("dragged", d1, 540, 660);
+        let prev_overnight = sample_timed_event("overnight_prev", d0, 23 * 60, 26 * 60);
+        let other_day = sample_timed_event("d3_ev", d3, 600, 660);
+        let visible = vec![rec, orig.clone(), prev_overnight, other_day];
+
+        // 拖拽至 d1 跨午夜超出 limit=24:00，同时影响 d1 与 d2
+        let mut updated = orig.clone();
+        updated.start_min = 23 * 60;
+        updated.end_min = 25 * 60 + 30;
+        let limit = DAY_MINUTES;
+
+        let mut dirty = Vec::new();
+        assert!(collect_timed_event_days(&orig, limit, &mut dirty));
+        assert!(collect_timed_event_days(&updated, limit, &mut dirty));
+        assert_eq!(dirty, vec![d1, d2]);
+
+        let dirty_cols: Vec<(usize, NaiveDate)> = days
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| dirty.contains(&d).then_some((i, d)))
+            .collect();
+        let dirty_events =
+            build_dirty_timed_events(&visible, Some(&orig.id), Some(&updated), &dirty_cols, limit);
+        // 无关日期 d3 的事件不应被克隆进入脏集
+        assert!(!dirty_events.iter().any(|e| e.id == "d3_ev"));
+        // 前一日跨午夜尾段落入 d1 的事件必须保留
+        assert!(dirty_events.iter().any(|e| e.id == "overnight_prev"));
+
+        let full_live = build_full_live_events(&visible, Some(&orig.id), Some(&updated));
+        for &(_, day) in &dirty_cols {
+            let delta_blocks = layout_day_timed_ext(&dirty_events, day, false, limit);
+            let full_blocks = layout_day_timed_ext(&full_live, day, false, limit);
+            assert_eq!(delta_blocks.len(), full_blocks.len());
+            for (a, b) in delta_blocks.iter().zip(full_blocks.iter()) {
+                assert_eq!((a.start_min, a.end_min, a.sub_col, a.sub_cols), (b.start_min, b.end_min, b.sub_col, b.sub_cols));
+            }
+        }
+    }
+
+    #[test]
+    fn collect_timed_event_days_falls_back_for_recurring_and_skips_all_day() {
+        let d0 = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let mut recurring = sample_timed_event("r", d0, 540, 600);
+        recurring.recurrence = Recurrence::Weekly;
+        let mut dirty = Vec::new();
+        assert!(!collect_timed_event_days(&recurring, DAY_MINUTES, &mut dirty));
+
+        let mut all_day = sample_timed_event("ad", d0, 0, 60);
+        all_day.all_day = true;
+        all_day.recurrence = Recurrence::Daily;
+        dirty.clear();
+        assert!(collect_timed_event_days(&all_day, DAY_MINUTES, &mut dirty));
+        assert!(dirty.is_empty());
     }
 }

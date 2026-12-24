@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use gpui::{AssetSource, Result, SharedString};
-use gpui_kit_assets::{Assets, IconName, icon_assets};
+use gpui_kit_assets::{IconName, icon_assets};
 
 // 按需静态嵌入 Day0 实际用到的 Lucide 图标（替代全量 1600+ SVG 的 AllAssets），
 // 显著加快链接速度并缩小最终单二进制体积与常驻只读内存。
@@ -259,7 +259,7 @@ pub fn infer_event_icon(title: &str) -> Option<IconName> {
     }
 }
 
-/// 组合资源源：优先解析 Day0 专属图标，再回退到 gpui-component 默认控件内置图标。
+/// 精简资源源：仅内嵌 Day0 实际用到的 81 枚 Lucide 图标与超椭圆应用图标（零冗余默认组件图标包）。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Day0Assets;
 
@@ -268,19 +268,10 @@ impl AssetSource for Day0Assets {
         if path == APP_ICON_ASSET {
             return Ok(Some(Cow::Borrowed(APP_ICON_BYTES)));
         }
-        if let Some(data) = Day0Icons.load(path)? {
-            return Ok(Some(data));
-        }
-        Assets.load(path)
+        Day0Icons.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut items = Day0Icons.list(path)?;
-        for extra in Assets.list(path)? {
-            if !items.contains(&extra) {
-                items.push(extra);
-            }
-        }
-        Ok(items)
+        Day0Icons.list(path)
     }
 }

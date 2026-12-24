@@ -212,48 +212,56 @@ pub fn parse_nl_schedule_at(
     let notes = extract_notes(&mut work, &mut tokens);
 
     // 1. 检测整体或局部软偏好词（尽量 / 最好 / できれば / ideally）
-    let lower_all = work.to_lowercase();
-    let has_soft_day_cue = work.contains("尽量周")
-        || work.contains("尽量下周")
-        || work.contains("尽量星期")
-        || work.contains("尽量明")
-        || work.contains("尽量今")
-        || work.contains("尽量后天")
-        || work.contains("最好周")
-        || work.contains("最好下周")
-        || work.contains("最好明")
-        || work.contains("できれば月")
-        || work.contains("できれば火")
-        || work.contains("できれば水")
-        || work.contains("できれば木")
-        || work.contains("できれば金")
-        || work.contains("できれば土")
-        || work.contains("できれば日")
-        || work.contains("できれば来週")
-        || work.contains("できれば明日")
-        || lower_all.contains("ideally mon")
-        || lower_all.contains("ideally tue")
-        || lower_all.contains("ideally wed")
-        || lower_all.contains("ideally thu")
-        || lower_all.contains("ideally fri")
-        || lower_all.contains("ideally sat")
-        || lower_all.contains("ideally sun");
-    let has_soft_time_cue = work.contains("尽量上午")
-        || work.contains("尽量下午")
-        || work.contains("尽量早上")
-        || work.contains("尽量晚上")
-        || work.contains("最好上午")
-        || work.contains("最好下午")
-        || work.contains("最好早上")
-        || work.contains("最好晚上")
-        || work.contains("できれば午前")
-        || work.contains("できれば午後")
-        || work.contains("できれば朝")
-        || work.contains("できれば夜")
-        || lower_all.contains("ideally in the")
-        || lower_all.contains("ideally morning")
-        || lower_all.contains("ideally afternoon")
-        || lower_all.contains("ideally evening");
+    let has_ideally = find_ascii_ci_from(&work, "ideally ", 0).is_some();
+    let has_soft_day_cue = (work.contains("尽量")
+        && (work.contains("尽量周")
+            || work.contains("尽量下周")
+            || work.contains("尽量星期")
+            || work.contains("尽量明")
+            || work.contains("尽量今")
+            || work.contains("尽量后天")))
+        || (work.contains("最好")
+            && (work.contains("最好周")
+                || work.contains("最好下周")
+                || work.contains("最好明")))
+        || (work.contains("できれば")
+            && (work.contains("できれば月")
+                || work.contains("できれば火")
+                || work.contains("できれば水")
+                || work.contains("できれば木")
+                || work.contains("できれば金")
+                || work.contains("できれば土")
+                || work.contains("できれば日")
+                || work.contains("できれば来週")
+                || work.contains("できれば明日")))
+        || (has_ideally
+            && (find_ascii_ci_from(&work, "ideally mon", 0).is_some()
+                || find_ascii_ci_from(&work, "ideally tue", 0).is_some()
+                || find_ascii_ci_from(&work, "ideally wed", 0).is_some()
+                || find_ascii_ci_from(&work, "ideally thu", 0).is_some()
+                || find_ascii_ci_from(&work, "ideally fri", 0).is_some()
+                || find_ascii_ci_from(&work, "ideally sat", 0).is_some()
+                || find_ascii_ci_from(&work, "ideally sun", 0).is_some()));
+    let has_soft_time_cue = (work.contains("尽量")
+        && (work.contains("尽量上午")
+            || work.contains("尽量下午")
+            || work.contains("尽量早上")
+            || work.contains("尽量晚上")))
+        || (work.contains("最好")
+            && (work.contains("最好上午")
+                || work.contains("最好下午")
+                || work.contains("最好早上")
+                || work.contains("最好晚上")))
+        || (work.contains("できれば")
+            && (work.contains("できれば午前")
+                || work.contains("できれば午後")
+                || work.contains("できれば朝")
+                || work.contains("できれば夜")))
+        || (has_ideally
+            && (find_ascii_ci_from(&work, "ideally in the", 0).is_some()
+                || find_ascii_ci_from(&work, "ideally morning", 0).is_some()
+                || find_ascii_ci_from(&work, "ideally afternoon", 0).is_some()
+                || find_ascii_ci_from(&work, "ideally evening", 0).is_some()));
 
     // 2. 待办意图 / 优先级 / 颜色标签 / 无日期
     let mut is_todo = extract_todo_intent(&mut work, &mut tokens);
@@ -802,13 +810,107 @@ fn replace_once(s: &mut String, pat: &str) -> bool {
     }
 }
 
+#[inline]
+fn has_ascii_alpha(s: &str) -> bool {
+    s.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+#[inline]
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// 零分配 ASCII 大小写不敏感子串搜索（非 ASCII 字节精确匹配，纯非 ASCII 针走 SIMD `str::find`）。
+#[inline]
+fn find_ascii_ci_from(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 {
+        return Some(from);
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    if from + n > h_bytes.len() {
+        return None;
+    }
+    if !n_bytes.iter().any(u8::is_ascii_alphabetic) {
+        return haystack[from..].find(needle).map(|rel| from + rel);
+    }
+    let first = n_bytes[0];
+    let end_limit = h_bytes.len() - n;
+    if first.is_ascii_alphabetic() {
+        let first_lo = first.to_ascii_lowercase();
+        let first_hi = first_lo - 32;
+        let mut i = from;
+        while i <= end_limit {
+            let b = h_bytes[i];
+            if (b == first_lo || b == first_hi)
+                && h_bytes[i..i + n].eq_ignore_ascii_case(n_bytes)
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+    } else {
+        let mut i = from;
+        while i <= end_limit {
+            if h_bytes[i] == first && h_bytes[i..i + n].eq_ignore_ascii_case(n_bytes) {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+#[inline]
+fn find_concat2(s: &str, a: &str, b: &str) -> Option<usize> {
+    if a.is_empty() {
+        return s.find(b);
+    }
+    let mut from = 0usize;
+    while let Some(rel) = s[from..].find(a) {
+        let pos = from + rel;
+        if s[pos + a.len()..].starts_with(b) {
+            return Some(pos);
+        }
+        let step = s[pos..].chars().next().map_or(1, char::len_utf8);
+        from = pos + step;
+    }
+    None
+}
+
+#[inline]
+fn find_concat3(s: &str, a: &str, b: &str, c: &str) -> Option<usize> {
+    if a.is_empty() {
+        return find_concat2(s, b, c);
+    }
+    let mut from = 0usize;
+    while let Some(rel) = s[from..].find(a) {
+        let pos = from + rel;
+        let after_a = &s[pos + a.len()..];
+        if let Some(after_b) = after_a.strip_prefix(b) {
+            if after_b.starts_with(c) {
+                return Some(pos);
+            }
+        }
+        let step = s[pos..].chars().next().map_or(1, char::len_utf8);
+        from = pos + step;
+    }
+    None
+}
+
 fn replace_ci(s: &mut String, pat_lower: &str) -> Option<String> {
-    let lower = s.to_lowercase();
-    if let Some(pos) = lower.find(pat_lower) {
-        // 确保 ASCII 边界安全
-        if s.is_char_boundary(pos) && s.is_char_boundary(pos + pat_lower.len()) {
-            let matched = s[pos..pos + pat_lower.len()].to_string();
-            s.replace_range(pos..pos + pat_lower.len(), TOKEN_SEP);
+    if let Some(pos) = find_ascii_ci_from(s, pat_lower, 0) {
+        let end = pos + pat_lower.len();
+        if s.is_char_boundary(pos) && s.is_char_boundary(end) {
+            let matched = s[pos..end].to_string();
+            s.replace_range(pos..end, TOKEN_SEP);
             return Some(matched);
         }
     }
@@ -828,10 +930,8 @@ fn is_ascii_word_boundary(s: &str, start: usize, end: usize) -> bool {
 }
 
 fn replace_ci_word(s: &mut String, pat_lower: &str) -> Option<String> {
-    let lower = s.to_lowercase();
     let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find(pat_lower) {
-        let pos = search_from + rel;
+    while let Some(pos) = find_ascii_ci_from(s, pat_lower, search_from) {
         let end = pos + pat_lower.len();
         if s.is_char_boundary(pos)
             && s.is_char_boundary(end)
@@ -842,7 +942,7 @@ fn replace_ci_word(s: &mut String, pat_lower: &str) -> Option<String> {
             return Some(matched);
         }
         search_from = pos + 1;
-        while search_from < lower.len() && !lower.is_char_boundary(search_from) {
+        while search_from < s.len() && !s.is_char_boundary(search_from) {
             search_from += 1;
         }
     }
@@ -860,9 +960,8 @@ fn replace_time_span(work: &mut String, pat: &str) -> bool {
     // 前置英文介词 `at ` / `from ` / 日语助词 `の`
     let before = &work[..start];
     let before_trim = before.trim_end_matches(' ');
-    let before_low = before_trim.to_lowercase();
     for pref in ["from", "at"] {
-        if before_low.ends_with(pref) {
+        if ends_with_ascii_ci(before_trim, pref) {
             let p_start = before_trim.len() - pref.len();
             if is_ascii_word_boundary(before_trim, p_start, before_trim.len()) {
                 start = p_start;
@@ -889,10 +988,8 @@ fn replace_time_span(work: &mut String, pat: &str) -> bool {
 
 /// 替换时长片段时同时吸收紧邻的英文介词（`for `）与日语后缀（`間` / `ほど` / `くらい` / `ぐらい`）。
 fn replace_duration_span(work: &mut String, pat_lower: &str, word_bound: bool) -> Option<String> {
-    let lower = work.to_lowercase();
     let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find(pat_lower) {
-        let pos = search_from + rel;
+    while let Some(pos) = find_ascii_ci_from(work, pat_lower, search_from) {
         let end0 = pos + pat_lower.len();
         if work.is_char_boundary(pos)
             && work.is_char_boundary(end0)
@@ -902,8 +999,7 @@ fn replace_duration_span(work: &mut String, pat_lower: &str, word_bound: bool) -
             let mut start = pos;
             let mut end = end0;
             let before_trim = work[..start].trim_end_matches(' ');
-            let before_low = before_trim.to_lowercase();
-            if before_low.ends_with("for") {
+            if ends_with_ascii_ci(before_trim, "for") {
                 let p_start = before_trim.len() - 3;
                 if is_ascii_word_boundary(before_trim, p_start, before_trim.len()) {
                     start = p_start;
@@ -920,7 +1016,7 @@ fn replace_duration_span(work: &mut String, pat_lower: &str, word_bound: bool) -
             return Some(matched);
         }
         search_from = pos + 1;
-        while search_from < lower.len() && !lower.is_char_boundary(search_from) {
+        while search_from < work.len() && !work.is_char_boundary(search_from) {
             search_from += 1;
         }
     }
@@ -928,9 +1024,11 @@ fn replace_duration_span(work: &mut String, pat_lower: &str, word_bound: bool) -
 }
 
 fn extract_notes(work: &mut String, tokens: &mut Vec<NlToken>) -> String {
-    let lower = work.to_lowercase();
+    if !work.contains(':') && !work.contains('：') {
+        return String::new();
+    }
     for cue in ["备注：", "备注:", "说明：", "说明:", "メモ：", "メモ:", "note:", "notes:"] {
-        if let Some(pos) = lower.find(cue) {
+        if let Some(pos) = find_ascii_ci_from(work, cue, 0) {
             if work.is_char_boundary(pos) && work.is_char_boundary(pos + cue.len()) {
                 let tail = work[pos + cue.len()..].trim().to_string();
                 let cue_raw = work[pos..pos + cue.len()].trim_end_matches([':', '：']).to_string();
@@ -985,29 +1083,32 @@ fn extract_todo_intent(work: &mut String, tokens: &mut Vec<NlToken>) -> bool {
         }
     }
 
-    let ascii_cues = ["remind me to", "remind me", "to-do", "todo", "task"];
-    for kw in ascii_cues {
-        if let Some(m) = replace_ci_word(work, kw) {
-            let trimmed = work.trim_start();
-            if trimmed.starts_with(':') || trimmed.starts_with('：') {
-                if let Some(pos) = work.find([':', '：']) {
-                    if work[..pos].trim().is_empty() {
-                        let ch_len = work[pos..].chars().next().map_or(1, char::len_utf8);
-                        work.replace_range(pos..pos + ch_len, " ");
+    if has_ascii_alpha(work) {
+        let ascii_cues = ["remind me to", "remind me", "to-do", "todo", "task"];
+        for kw in ascii_cues {
+            if let Some(m) = replace_ci_word(work, kw) {
+                let trimmed = work.trim_start();
+                if trimmed.starts_with(':') || trimmed.starts_with('：') {
+                    if let Some(pos) = work.find([':', '：']) {
+                        if work[..pos].trim().is_empty() {
+                            let ch_len = work[pos..].chars().next().map_or(1, char::len_utf8);
+                            work.replace_range(pos..pos + ch_len, " ");
+                        }
                     }
                 }
+                tokens.push(NlToken {
+                    kind: NlTokenKind::Todo,
+                    text: m,
+                });
+                return true;
             }
-            tokens.push(NlToken {
-                kind: NlTokenKind::Todo,
-                text: m,
-            });
-            return true;
         }
     }
     false
 }
 
 fn extract_priority(work: &mut String, tokens: &mut Vec<NlToken>) -> Option<u8> {
+    let ascii = has_ascii_alpha(work);
     let exact_cues: [(&str, u8, bool); 23] = [
         ("非常紧急", 2, false),
         ("最高优先级", 2, false),
@@ -1034,6 +1135,9 @@ fn extract_priority(work: &mut String, tokens: &mut Vec<NlToken>) -> Option<u8> 
         ("low priority", 0, true),
     ];
     for (kw, prio, word_bound) in exact_cues {
+        if word_bound && !ascii {
+            continue;
+        }
         let matched = if word_bound {
             replace_ci_word(work, kw)
         } else {
@@ -1083,6 +1187,9 @@ fn extract_priority(work: &mut String, tokens: &mut Vec<NlToken>) -> Option<u8> 
 }
 
 fn extract_color_tag(work: &mut String) -> Option<CalendarColor> {
+    if !work.contains('#') {
+        return None;
+    }
     let tags: [(&str, CalendarColor); 34] = [
         ("#工作", CalendarColor::Amber),
         ("#交付", CalendarColor::Amber),
@@ -1161,6 +1268,7 @@ fn extract_no_date(work: &mut String, tokens: &mut Vec<NlToken>) -> bool {
 }
 
 fn extract_all_day_cue(work: &mut String, tokens: &mut Vec<NlToken>) -> bool {
+    let ascii = has_ascii_alpha(work);
     for (kw, word_bound) in [
         ("全天", false),
         ("整天", false),
@@ -1169,6 +1277,9 @@ fn extract_all_day_cue(work: &mut String, tokens: &mut Vec<NlToken>) -> bool {
         ("all-day", true),
         ("all day", true),
     ] {
+        if word_bound && !ascii {
+            continue;
+        }
         let matched = if word_bound {
             replace_ci_word(work, kw)
         } else {
@@ -1208,52 +1319,29 @@ fn extract_recurrence(
     tokens: &mut Vec<NlToken>,
 ) -> (Recurrence, Option<NaiveDate>) {
     // 1. 复合每周+星期：`每周一` / `每星期三` / `每礼拜五`（同时保留周重复和对应目标周几！）
-    let zh_days: [(&str, Weekday); 8] = [
-        ("一", Weekday::Mon),
-        ("二", Weekday::Tue),
-        ("三", Weekday::Wed),
-        ("四", Weekday::Thu),
-        ("五", Weekday::Fri),
-        ("六", Weekday::Sat),
-        ("日", Weekday::Sun),
-        ("天", Weekday::Sun),
-    ];
-    for prefix in ["每周", "每星期", "每礼拜"] {
-        for (d_str, wd) in zh_days {
-            let pat = format!("{prefix}{d_str}");
-            if replace_once(work, &pat) {
-                tokens.push(NlToken {
-                    kind: NlTokenKind::Recurrence,
-                    text: pat,
-                });
-                return (Recurrence::Weekly, Some(next_weekday(today, wd, false)));
+    if work.contains('每') {
+        let zh_days: [(&str, Weekday); 8] = [
+            ("一", Weekday::Mon),
+            ("二", Weekday::Tue),
+            ("三", Weekday::Wed),
+            ("四", Weekday::Thu),
+            ("五", Weekday::Fri),
+            ("六", Weekday::Sat),
+            ("日", Weekday::Sun),
+            ("天", Weekday::Sun),
+        ];
+        for prefix in ["每周", "每星期", "每礼拜"] {
+            if !work.contains(prefix) {
+                continue;
             }
-        }
-    }
-
-    // 2. 日语复合毎週+曜日：`毎週月曜日` / `毎週月曜` / `毎週の月曜日`
-    let ja_days: [(&str, Weekday); 7] = [
-        ("月", Weekday::Mon),
-        ("火", Weekday::Tue),
-        ("水", Weekday::Wed),
-        ("木", Weekday::Thu),
-        ("金", Weekday::Fri),
-        ("土", Weekday::Sat),
-        ("日", Weekday::Sun),
-    ];
-    for pref in ["毎週の", "毎週"] {
-        for suffix in ["曜日", "曜"] {
-            for (d_str, wd) in ja_days {
-                let pat = format!("{pref}{d_str}{suffix}");
-                if let Some(pos) = work.find(&pat) {
-                    let mut end = pos + pat.len();
-                    if work[end..].starts_with('の') {
-                        end += 'の'.len_utf8();
-                    }
-                    work.replace_range(pos..end, TOKEN_SEP);
+            for (d_str, wd) in zh_days {
+                if let Some(pos) = find_concat2(work, prefix, d_str) {
+                    let len = prefix.len() + d_str.len();
+                    let matched = work[pos..pos + len].to_string();
+                    work.replace_range(pos..pos + len, TOKEN_SEP);
                     tokens.push(NlToken {
                         kind: NlTokenKind::Recurrence,
-                        text: pat,
+                        text: matched,
                     });
                     return (Recurrence::Weekly, Some(next_weekday(today, wd, false)));
                 }
@@ -1261,58 +1349,101 @@ fn extract_recurrence(
         }
     }
 
+    // 2. 日语复合毎週+曜日：`毎週月曜日` / `毎週月曜` / `毎週の月曜日`
+    if work.contains("毎週") {
+        let ja_days: [(&str, Weekday); 7] = [
+            ("月", Weekday::Mon),
+            ("火", Weekday::Tue),
+            ("水", Weekday::Wed),
+            ("木", Weekday::Thu),
+            ("金", Weekday::Fri),
+            ("土", Weekday::Sat),
+            ("日", Weekday::Sun),
+        ];
+        for pref in ["毎週の", "毎週"] {
+            if !work.contains(pref) {
+                continue;
+            }
+            for suffix in ["曜日", "曜"] {
+                if !work.contains(suffix) {
+                    continue;
+                }
+                for (d_str, wd) in ja_days {
+                    if let Some(pos) = find_concat3(work, pref, d_str, suffix) {
+                        let pat_len = pref.len() + d_str.len() + suffix.len();
+                        let matched = work[pos..pos + pat_len].to_string();
+                        let mut end = pos + pat_len;
+                        if work[end..].starts_with('の') {
+                            end += 'の'.len_utf8();
+                        }
+                        work.replace_range(pos..end, TOKEN_SEP);
+                        tokens.push(NlToken {
+                            kind: NlTokenKind::Recurrence,
+                            text: matched,
+                        });
+                        return (Recurrence::Weekly, Some(next_weekday(today, wd, false)));
+                    }
+                }
+            }
+        }
+    }
+
     // 3. 英文复合 `every monday` .. `every sun`
-    let en_days: [(&str, Weekday); 14] = [
-        ("monday", Weekday::Mon),
-        ("tuesday", Weekday::Tue),
-        ("wednesday", Weekday::Wed),
-        ("thursday", Weekday::Thu),
-        ("friday", Weekday::Fri),
-        ("saturday", Weekday::Sat),
-        ("sunday", Weekday::Sun),
-        ("mon", Weekday::Mon),
-        ("tue", Weekday::Tue),
-        ("wed", Weekday::Wed),
-        ("thu", Weekday::Thu),
-        ("fri", Weekday::Fri),
-        ("sat", Weekday::Sat),
-        ("sun", Weekday::Sun),
-    ];
-    for (kw, wd) in en_days {
-        let pat = format!("every {kw}");
-        if let Some(m) = replace_ci_word(work, &pat) {
-            tokens.push(NlToken {
-                kind: NlTokenKind::Recurrence,
-                text: m,
-            });
-            return (Recurrence::Weekly, Some(next_weekday(today, wd, false)));
+    let ascii = has_ascii_alpha(work);
+    if ascii && find_ascii_ci_from(work, "every ", 0).is_some() {
+        let en_days: [(&str, Weekday); 14] = [
+            ("every monday", Weekday::Mon),
+            ("every tuesday", Weekday::Tue),
+            ("every wednesday", Weekday::Wed),
+            ("every thursday", Weekday::Thu),
+            ("every friday", Weekday::Fri),
+            ("every saturday", Weekday::Sat),
+            ("every sunday", Weekday::Sun),
+            ("every mon", Weekday::Mon),
+            ("every tue", Weekday::Tue),
+            ("every wed", Weekday::Wed),
+            ("every thu", Weekday::Thu),
+            ("every fri", Weekday::Fri),
+            ("every sat", Weekday::Sat),
+            ("every sun", Weekday::Sun),
+        ];
+        for (pat, wd) in en_days {
+            if let Some(m) = replace_ci_word(work, pat) {
+                tokens.push(NlToken {
+                    kind: NlTokenKind::Recurrence,
+                    text: m,
+                });
+                return (Recurrence::Weekly, Some(next_weekday(today, wd, false)));
+            }
         }
     }
 
     // 4. 复合每月几号：`每月15日` / `每月15号` / `毎月15日`
-    for m_pref in ["每月", "毎月"] {
-        if let Some(pos) = work.find(m_pref) {
-            let after = &work[pos + m_pref.len()..];
-            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty() {
-                let tail = &after[digits.len()..];
-                let suffix = if tail.starts_with('日') {
-                    "日"
-                } else if tail.starts_with('号') {
-                    "号"
-                } else {
-                    ""
-                };
-                if !suffix.is_empty() {
-                    if let Ok(day_num) = digits.parse::<u32>() {
-                        if let Some(d) = next_month_day(today, day_num) {
-                            let matched = format!("{m_pref}{digits}{suffix}");
-                            replace_once(work, &matched);
-                            tokens.push(NlToken {
-                                kind: NlTokenKind::Recurrence,
-                                text: matched,
-                            });
-                            return (Recurrence::Monthly, Some(d));
+    if work.contains('每') || work.contains('毎') {
+        for m_pref in ["每月", "毎月"] {
+            if let Some(pos) = work.find(m_pref) {
+                let after = &work[pos + m_pref.len()..];
+                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() {
+                    let tail = &after[digits.len()..];
+                    let suffix = if tail.starts_with('日') {
+                        "日"
+                    } else if tail.starts_with('号') {
+                        "号"
+                    } else {
+                        ""
+                    };
+                    if !suffix.is_empty() {
+                        if let Ok(day_num) = digits.parse::<u32>() {
+                            if let Some(d) = next_month_day(today, day_num) {
+                                let matched = format!("{m_pref}{digits}{suffix}");
+                                replace_once(work, &matched);
+                                tokens.push(NlToken {
+                                    kind: NlTokenKind::Recurrence,
+                                    text: matched,
+                                });
+                                return (Recurrence::Monthly, Some(d));
+                            }
                         }
                     }
                 }
@@ -1341,6 +1472,9 @@ fn extract_recurrence(
         ("monthly", Recurrence::Monthly, true),
     ];
     for (kw, rec, word_bound) in rules {
+        if word_bound && !ascii {
+            continue;
+        }
         let matched = if word_bound {
             replace_ci_word(work, kw)
         } else {
@@ -1364,104 +1498,109 @@ fn extract_relative_offset(
     now_mins: u16,
     tokens: &mut Vec<NlToken>,
 ) -> Option<(NaiveDate, u16, u16)> {
-    // 1. 中/日固定高频短语（含小数、汉字数字与日语「に」后缀）
-    let presets: [(&str, u16); 20] = [
-        ("一个半小时之后", 90),
-        ("一个半小时以后", 90),
-        ("一个半小时后", 90),
-        ("1个半小时后", 90),
-        ("1.5小时之后", 90),
-        ("1.5小时后", 90),
-        ("1時間半後に", 90),
-        ("1時間半後", 90),
-        ("半个小时之后", 30),
-        ("半个小时后", 30),
-        ("半小时之后", 30),
-        ("半小时以后", 30),
-        ("半小时后", 30),
-        ("半時間後に", 30),
-        ("半時間後", 30),
-        ("一小时后", 60),
-        ("一个小时后", 60),
-        ("两小时后", 120),
-        ("两个小时后", 120),
-        ("1時間後に", 60),
-    ];
-    for (pat, off) in presets {
-        if replace_once(work, pat) {
-            let total = now_mins as u32 + off as u32;
-            let date = today + Duration::days((total / (24 * 60)) as i64);
-            let start_min = (total % (24 * 60)) as u16;
-            tokens.push(NlToken {
-                kind: NlTokenKind::Time,
-                text: pat.trim_end_matches('に').to_string(),
-            });
-            return Some((date, start_min, off));
-        }
-    }
-
-    // 2. 通用 `<数字>(分钟|分|小时|个小时|時間)(之后|以后|后|後に|後)`
-    let unit_suffixes: [(&str, u16); 15] = [
-        ("分钟之后", 1),
-        ("分钟以后", 1),
-        ("分钟后", 1),
-        ("分之后", 1),
-        ("分以后", 1),
-        ("分后", 1),
-        ("分後に", 1),
-        ("分後", 1),
-        ("个小时之后", 60),
-        ("个小时后", 60),
-        ("小时之后", 60),
-        ("小时以后", 60),
-        ("小时后", 60),
-        ("時間後に", 60),
-        ("時間後", 60),
-    ];
-    for (suf, mult) in unit_suffixes {
-        if let Some(pos) = work.find(suf) {
-            let before = &work[..pos];
-            let num_str: String = before
-                .chars()
-                .rev()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            let (val_mins, num_raw) = if !num_str.is_empty() {
-                if let Ok(v) = num_str.parse::<f32>() {
-                    let mins = (v * mult as f32).round() as u16;
-                    ((mins >= 1 && mins <= 12 * 60).then_some(mins), num_str)
-                } else {
-                    (None, String::new())
-                }
-            } else {
-                let (zh_opt, zh_raw) = parse_trailing_zh_hour(before);
-                (
-                    zh_opt.and_then(|v| {
-                        let mins = v.saturating_mul(mult);
-                        (mins >= 1 && mins <= 12 * 60).then_some(mins)
-                    }),
-                    zh_raw,
-                )
-            };
-            if let Some(off) = val_mins {
-                let matched = format!("{num_raw}{suf}");
-                replace_once(work, &matched);
+    if work.contains('后') || work.contains('後') {
+        // 1. 中/日固定高频短语（含小数、汉字数字与日语「に」后缀）
+        let presets: [(&str, u16); 20] = [
+            ("一个半小时之后", 90),
+            ("一个半小时以后", 90),
+            ("一个半小时后", 90),
+            ("1个半小时后", 90),
+            ("1.5小时之后", 90),
+            ("1.5小时后", 90),
+            ("1時間半後に", 90),
+            ("1時間半後", 90),
+            ("半个小时之后", 30),
+            ("半个小时后", 30),
+            ("半小时之后", 30),
+            ("半小时以后", 30),
+            ("半小时后", 30),
+            ("半時間後に", 30),
+            ("半時間後", 30),
+            ("一小时后", 60),
+            ("一个小时后", 60),
+            ("两小时后", 120),
+            ("两个小时后", 120),
+            ("1時間後に", 60),
+        ];
+        for (pat, off) in presets {
+            if replace_once(work, pat) {
                 let total = now_mins as u32 + off as u32;
                 let date = today + Duration::days((total / (24 * 60)) as i64);
                 let start_min = (total % (24 * 60)) as u16;
                 tokens.push(NlToken {
                     kind: NlTokenKind::Time,
-                    text: matched.trim_end_matches('に').to_string(),
+                    text: pat.trim_end_matches('に').to_string(),
                 });
                 return Some((date, start_min, off));
+            }
+        }
+
+        // 2. 通用 `<数字>(分钟|分|小时|个小时|時間)(之后|以后|后|後に|後)`
+        let unit_suffixes: [(&str, u16); 15] = [
+            ("分钟之后", 1),
+            ("分钟以后", 1),
+            ("分钟后", 1),
+            ("分之后", 1),
+            ("分以后", 1),
+            ("分后", 1),
+            ("分後に", 1),
+            ("分後", 1),
+            ("个小时之后", 60),
+            ("个小时后", 60),
+            ("小时之后", 60),
+            ("小时以后", 60),
+            ("小时后", 60),
+            ("時間後に", 60),
+            ("時間後", 60),
+        ];
+        for (suf, mult) in unit_suffixes {
+            if let Some(pos) = work.find(suf) {
+                let before = &work[..pos];
+                let num_str: String = before
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                let (val_mins, num_raw) = if !num_str.is_empty() {
+                    if let Ok(v) = num_str.parse::<f32>() {
+                        let mins = (v * mult as f32).round() as u16;
+                        ((mins >= 1 && mins <= 12 * 60).then_some(mins), num_str)
+                    } else {
+                        (None, String::new())
+                    }
+                } else {
+                    let (zh_opt, zh_raw) = parse_trailing_zh_hour(before);
+                    (
+                        zh_opt.and_then(|v| {
+                            let mins = v.saturating_mul(mult);
+                            (mins >= 1 && mins <= 12 * 60).then_some(mins)
+                        }),
+                        zh_raw,
+                    )
+                };
+                if let Some(off) = val_mins {
+                    let matched = format!("{num_raw}{suf}");
+                    replace_once(work, &matched);
+                    let total = now_mins as u32 + off as u32;
+                    let date = today + Duration::days((total / (24 * 60)) as i64);
+                    let start_min = (total % (24 * 60)) as u16;
+                    tokens.push(NlToken {
+                        kind: NlTokenKind::Time,
+                        text: matched.trim_end_matches('に').to_string(),
+                    });
+                    return Some((date, start_min, off));
+                }
             }
         }
     }
 
     // 3. 英文 `in 30 minutes` / `in 2 hours` / `in half an hour` / `in an hour`
+    if !has_ascii_alpha(work) {
+        return None;
+    }
     for (pat, off) in [("in half an hour", 30_u16), ("in an hour", 60_u16)] {
         if let Some(m) = replace_ci_word(work, pat) {
             let total = now_mins as u32 + off as u32;
@@ -1474,14 +1613,16 @@ fn extract_relative_offset(
             return Some((date, start_min, off));
         }
     }
-    let lower = work.to_lowercase();
-    if let Some(in_pos) = lower.find("in ") {
+    if let Some(in_pos) = find_ascii_ci_from(work, "in ", 0) {
         if work.is_char_boundary(in_pos) && is_ascii_word_boundary(work, in_pos, in_pos + 2) {
             let after_in = &work[in_pos + 3..];
-            let num_str: String = after_in.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !num_str.is_empty() {
-                let rest = after_in[num_str.len()..].trim_start();
-                let rest_low = rest.to_lowercase();
+            let num_len = after_in
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            if num_len > 0 {
+                let num_str = &after_in[..num_len];
+                let rest = after_in[num_len..].trim_start();
                 for (u, mult) in [
                     ("minutes", 1_u16),
                     ("minute", 1),
@@ -1492,7 +1633,7 @@ fn extract_relative_offset(
                     ("hrs", 60),
                     ("hr", 60),
                 ] {
-                    if rest_low.starts_with(u) {
+                    if starts_with_ascii_ci(rest, u) {
                         let unit_end_in_rest = u.len();
                         let after_unit = &rest[unit_end_in_rest..];
                         if after_unit
@@ -1503,8 +1644,8 @@ fn extract_relative_offset(
                             if let Ok(v) = num_str.parse::<u16>() {
                                 let off = v.saturating_mul(mult);
                                 if (1..=12 * 60).contains(&off) {
-                                    let ws_len = after_in[num_str.len()..].len() - rest.len();
-                                    let total_len = 3 + num_str.len() + ws_len + unit_end_in_rest;
+                                    let ws_len = after_in[num_len..].len() - rest.len();
+                                    let total_len = 3 + num_len + ws_len + unit_end_in_rest;
                                     let matched = work[in_pos..in_pos + total_len].to_string();
                                     work.replace_range(in_pos..in_pos + total_len, TOKEN_SEP);
                                     let total = now_mins as u32 + off as u32;
@@ -1527,134 +1668,143 @@ fn extract_relative_offset(
     None
 }
 
+#[inline]
+fn match_leading_duration(s: &str, candidates: &[(u16, &[&str])]) -> Option<(u16, usize)> {
+    let first = *s.as_bytes().first()?;
+    if !first.is_ascii_digit() && first < 0x80 {
+        return None;
+    }
+    let mut best: Option<(u16, usize)> = None;
+    for &(mins, dur_strs) in candidates {
+        for &ds in dur_strs {
+            let d_bytes = ds.as_bytes();
+            if d_bytes[0] == first && starts_with_ascii_ci(s, ds) {
+                let len = d_bytes.len();
+                let end_ok = !d_bytes[len - 1].is_ascii_alphabetic()
+                    || s.as_bytes()
+                        .get(len)
+                        .is_none_or(|b| !b.is_ascii_alphanumeric());
+                if end_ok && best.is_none_or(|(_, bl)| len > bl) {
+                    best = Some((mins, len));
+                }
+            }
+        }
+    }
+    best
+}
+
+#[inline]
+fn match_trailing_duration(s: &str, candidates: &[(u16, &[&str])]) -> Option<(u16, usize)> {
+    let last = *s.as_bytes().last()?;
+    let last_lo = last.to_ascii_lowercase();
+    let mut best: Option<(u16, usize)> = None;
+    for &(mins, dur_strs) in candidates {
+        for &ds in dur_strs {
+            let d_bytes = ds.as_bytes();
+            let len = d_bytes.len();
+            if d_bytes[len - 1] == last_lo && ends_with_ascii_ci(s, ds) {
+                let start = s.len() - len;
+                let start_ok = !d_bytes[0].is_ascii_digit()
+                    || start == 0
+                    || {
+                        let prev = s.as_bytes()[start - 1];
+                        !prev.is_ascii_digit() && prev != b'.'
+                    };
+                if start_ok && best.is_none_or(|(_, bl)| len > bl) {
+                    best = Some((mins, len));
+                }
+            }
+        }
+    }
+    best
+}
+
+#[inline]
+fn match_prefix_before(before: &str, prefixes: &[&str]) -> usize {
+    for &p in prefixes {
+        if ends_with_ascii_ci(before, p) {
+            return p.len();
+        }
+    }
+    0
+}
+
+/// 零分配词法匹配：定位关键词 `kw` 在 `work` 中的每个出现位置，直接检查紧邻前后的时长表达式与可选前缀。
+fn match_kw_with_duration(
+    work: &str,
+    kw: &str,
+    prefixes: &[&str],
+    candidates: &[(u16, &[&str])],
+    kw_first: bool,
+) -> Option<(usize, usize, u16)> {
+    let mut search_from = 0usize;
+    while let Some(kw_start) = find_ascii_ci_from(work, kw, search_from) {
+        let kw_end = kw_start + kw.len();
+        if work.is_char_boundary(kw_start) && work.is_char_boundary(kw_end) {
+            let before = &work[..kw_start];
+            let after = &work[kw_end..];
+
+            // 1. 关键词后紧跟时长：`{p?}{kw}{ds}` / `{kw} {ds}`
+            let after_hit = if let Some((mins, ds_len)) = match_leading_duration(after, candidates)
+            {
+                let pref_len = match_prefix_before(before, prefixes);
+                Some((kw_start - pref_len, kw_end + ds_len, mins, pref_len > 0))
+            } else if let Some(after_sp) = after.strip_prefix(' ') {
+                match_leading_duration(after_sp, candidates)
+                    .map(|(mins, ds_len)| (kw_start, kw_end + 1 + ds_len, mins, false))
+            } else {
+                None
+            };
+
+            // 2. 关键词前紧跟时长：`{p?}{ds}{kw}` / `{p?}{ds} {kw}` / `{ds} to {kw}`
+            let (ds_end, allow_prefix) = if ends_with_ascii_ci(before, " to ") {
+                (kw_start - 4, false)
+            } else if before.ends_with(' ') {
+                (kw_start - 1, true)
+            } else {
+                (kw_start, true)
+            };
+            let before_hit = match_trailing_duration(&work[..ds_end], candidates).map(
+                |(mins, ds_len)| {
+                    let ds_start = ds_end - ds_len;
+                    let pref_len = if allow_prefix {
+                        match_prefix_before(&work[..ds_start], prefixes)
+                    } else {
+                        0
+                    };
+                    (ds_start - pref_len, kw_end, mins, pref_len > 0)
+                },
+            );
+
+            let chosen = match (after_hit, before_hit) {
+                (Some(a), Some(b)) => {
+                    if a.3 != b.3 {
+                        if a.3 { Some(a) } else { Some(b) }
+                    } else if kw_first {
+                        Some(a)
+                    } else {
+                        Some(b)
+                    }
+                }
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some((span_start, span_end, mins, _)) = chosen {
+                return Some((span_start, span_end, mins));
+            }
+        }
+        let step = work[kw_start..].chars().next().map_or(1, char::len_utf8);
+        search_from = kw_start + step;
+    }
+    None
+}
+
 fn extract_prep_with_kind(
     work: &mut String,
     tokens: &mut Vec<NlToken>,
 ) -> (Option<u16>, PrepKind) {
-    let kind_groups: [(PrepKind, &[&str], &[&str]); 5] = [
-        (
-            PrepKind::Bike,
-            &[
-                "骑车到达需要",
-                "骑车到达要",
-                "骑车过去需要",
-                "骑车过去要",
-                "骑车去需要",
-                "骑车去要",
-                "骑行需要",
-                "骑行要",
-                "骑车需要",
-                "骑车要",
-                "骑车过去",
-                "骑车到达",
-                "骑车去",
-                "骑行",
-                "骑车",
-                "自転車で",
-                "自転車",
-                "cycling",
-                "biking",
-                "bike",
-            ],
-            &["提前", "出发", "出行", "路上", "需要", "要", "约", "大概", "前に", "前"],
-        ),
-        (
-            PrepKind::Transit,
-            &[
-                "坐地铁需要",
-                "坐地铁要",
-                "坐公交需要",
-                "坐公交要",
-                "乘车需要",
-                "乘车要",
-                "坐车需要",
-                "坐车要",
-                "出行时间",
-                "出行需要",
-                "出行要",
-                "路程需要",
-                "路程要",
-                "通勤需要",
-                "通勤要",
-                "坐地铁",
-                "坐公交",
-                "乘车",
-                "坐车",
-                "地铁",
-                "公交",
-                "高铁",
-                "出行",
-                "路程",
-                "路上",
-                "通勤",
-                "電車で",
-                "バスで",
-                "電車",
-                "移動",
-                "commute",
-                "transit",
-                "subway",
-                "train",
-                "travel",
-                "bus",
-            ],
-            &["提前", "出发", "需要", "要", "约", "大概", "前に", "前"],
-        ),
-        (
-            PrepKind::Drive,
-            &[
-                "开车到达需要",
-                "开车到达要",
-                "开车过去需要",
-                "开车过去要",
-                "开车去需要",
-                "开车去要",
-                "驾车需要",
-                "驾车要",
-                "开车需要",
-                "开车要",
-                "开车过去",
-                "开车到达",
-                "开车去",
-                "驾车",
-                "开车",
-                "車で",
-                "ドライブ",
-                "driving",
-                "drive",
-            ],
-            &["提前", "出发", "出行", "路上", "需要", "要", "约", "大概", "前に", "前"],
-        ),
-        (
-            PrepKind::Walk,
-            &[
-                "走过去需要",
-                "走过去要",
-                "步行需要",
-                "步行要",
-                "走路去要",
-                "走路需要",
-                "走路要",
-                "走过去",
-                "走路去",
-                "步行",
-                "走路",
-                "徒歩で",
-                "徒歩",
-                "歩いて",
-                "walking",
-                "walk",
-            ],
-            &["提前", "出发", "出行", "路上", "需要", "要", "约", "大概", "前に", "前"],
-        ),
-        (
-            PrepKind::Prep,
-            &["准备", "预热", "準備", "prepare", "prep"],
-            &["提前", "会前", "需要", "要", "前に", "前"],
-        ),
-    ];
-
-    let candidates: [(u16, &[&str]); 11] = [
+    const PREP_CANDIDATES: &[(u16, &[&str])] = &[
         (5, &["5分钟", "5分", "5m", "5 min", "5 minutes"]),
         (10, &["10分钟", "10分", "10m", "10 min", "10 minutes"]),
         (15, &["15分钟", "15分", "15m", "15 min", "15 minutes"]),
@@ -1709,35 +1859,168 @@ fn extract_prep_with_kind(
         ),
     ];
 
-    let lower = work.to_lowercase();
-    for (prep_kind, keywords, prefixes) in kind_groups {
-        for kw in keywords {
-            if !lower.contains(kw) {
+    let ascii = has_ascii_alpha(work);
+    let has_che = work.contains('车');
+
+    let kind_groups: [(PrepKind, bool, &[&str], &[&str]); 5] = [
+        (
+            PrepKind::Bike,
+            ascii || work.contains('骑') || work.contains("自転車"),
+            &[
+                "骑车到达需要",
+                "骑车到达要",
+                "骑车过去需要",
+                "骑车过去要",
+                "骑车去需要",
+                "骑车去要",
+                "骑行需要",
+                "骑行要",
+                "骑车需要",
+                "骑车要",
+                "骑车过去",
+                "骑车到达",
+                "骑车去",
+                "骑行",
+                "骑车",
+                "自転車で",
+                "自転車",
+                "cycling",
+                "biking",
+                "bike",
+            ],
+            &["提前", "出发", "出行", "路上", "需要", "要", "约", "大概", "前に", "前"],
+        ),
+        (
+            PrepKind::Transit,
+            ascii
+                || has_che
+                || work.contains('铁')
+                || work.contains("公交")
+                || work.contains("出行")
+                || work.contains('路')
+                || work.contains("通勤")
+                || work.contains('電')
+                || work.contains("バス")
+                || work.contains("移動"),
+            &[
+                "坐地铁需要",
+                "坐地铁要",
+                "坐公交需要",
+                "坐公交要",
+                "乘车需要",
+                "乘车要",
+                "坐车需要",
+                "坐车要",
+                "出行时间",
+                "出行需要",
+                "出行要",
+                "路程需要",
+                "路程要",
+                "通勤需要",
+                "通勤要",
+                "坐地铁",
+                "坐公交",
+                "乘车",
+                "坐车",
+                "地铁",
+                "公交",
+                "高铁",
+                "出行",
+                "路程",
+                "路上",
+                "通勤",
+                "電車で",
+                "バスで",
+                "電車",
+                "移動",
+                "commute",
+                "transit",
+                "subway",
+                "train",
+                "travel",
+                "bus",
+            ],
+            &["提前", "出发", "需要", "要", "约", "大概", "前に", "前"],
+        ),
+        (
+            PrepKind::Drive,
+            ascii || has_che || work.contains('車') || work.contains("ドライブ"),
+            &[
+                "开车到达需要",
+                "开车到达要",
+                "开车过去需要",
+                "开车过去要",
+                "开车去需要",
+                "开车去要",
+                "驾车需要",
+                "驾车要",
+                "开车需要",
+                "开车要",
+                "开车过去",
+                "开车到达",
+                "开车去",
+                "驾车",
+                "开车",
+                "車で",
+                "ドライブ",
+                "driving",
+                "drive",
+            ],
+            &["提前", "出发", "出行", "路上", "需要", "要", "约", "大概", "前に", "前"],
+        ),
+        (
+            PrepKind::Walk,
+            ascii
+                || work.contains('走')
+                || work.contains("步行")
+                || work.contains("徒歩")
+                || work.contains("歩いて"),
+            &[
+                "走过去需要",
+                "走过去要",
+                "步行需要",
+                "步行要",
+                "走路去要",
+                "走路需要",
+                "走路要",
+                "走过去",
+                "走路去",
+                "步行",
+                "走路",
+                "徒歩で",
+                "徒歩",
+                "歩いて",
+                "walking",
+                "walk",
+            ],
+            &["提前", "出发", "出行", "路上", "需要", "要", "约", "大概", "前に", "前"],
+        ),
+        (
+            PrepKind::Prep,
+            ascii || work.contains("准备") || work.contains("预热") || work.contains("準備"),
+            &["准备", "预热", "準備", "prepare", "prep"],
+            &["提前", "会前", "需要", "要", "前に", "前"],
+        ),
+    ];
+
+    for (prep_kind, may_match, keywords, prefixes) in kind_groups {
+        if !may_match {
+            continue;
+        }
+        for &kw in keywords {
+            if !ascii && kw.is_ascii() {
                 continue;
             }
-            for (mins, dur_strs) in candidates {
-                for ds in dur_strs {
-                    let mut patterns: Vec<String> = Vec::with_capacity(prefixes.len() * 3 + 6);
-                    for p in prefixes {
-                        patterns.push(format!("{p}{kw}{ds}"));
-                        patterns.push(format!("{p}{ds}{kw}"));
-                        patterns.push(format!("{p}{ds} {kw}"));
-                    }
-                    patterns.push(format!("{kw}{ds}"));
-                    patterns.push(format!("{kw} {ds}"));
-                    patterns.push(format!("{ds}{kw}"));
-                    patterns.push(format!("{ds} {kw}"));
-                    patterns.push(format!("{ds} to {kw}"));
-                    for pat in patterns {
-                        if let Some(matched) = replace_ci(work, &pat.to_lowercase()) {
-                            tokens.push(NlToken {
-                                kind: NlTokenKind::Prep,
-                                text: matched,
-                            });
-                            return (Some(mins), prep_kind);
-                        }
-                    }
-                }
+            if let Some((start, end, mins)) =
+                match_kw_with_duration(work, kw, prefixes, PREP_CANDIDATES, true)
+            {
+                let matched = work[start..end].to_string();
+                work.replace_range(start..end, TOKEN_SEP);
+                tokens.push(NlToken {
+                    kind: NlTokenKind::Prep,
+                    text: matched,
+                });
+                return (Some(mins), prep_kind);
             }
         }
     }
@@ -1752,40 +2035,28 @@ fn extract_buffer_mins(
     tokens: &mut Vec<NlToken>,
 ) -> Option<u16> {
     // 匹配形如 `提前30分钟准备`、`30分钟准备`、`30m prep`、`30 min follow-up`、`留30分钟收尾`
-    let candidates: [(u16, &[&str]); 4] = [
+    const BUFFER_CANDIDATES: &[(u16, &[&str])] = &[
         (15, &["15分钟", "15分", "15m", "15 min", "15 minutes"]),
         (30, &["30分钟", "30分", "半小时", "30m", "30 min", "30 minutes"]),
         (45, &["45分钟", "45分", "45m", "45 min", "45 minutes"]),
         (60, &["60分钟", "1小时", "1時間", "60m", "1h", "1 hour"]),
     ];
 
-    let lower = work.to_lowercase();
-    for kw in keywords {
-        if lower.contains(kw) {
-            for (mins, dur_strs) in candidates {
-                for ds in dur_strs {
-                    // 优先匹配带前缀的更长短语（如 `提前30分钟准备`、`留30分钟收尾`），避免残留前缀字
-                    let mut patterns: Vec<String> = Vec::with_capacity(prefixes.len() * 2 + 5);
-                    for p in prefixes {
-                        patterns.push(format!("{p}{ds}{kw}"));
-                        patterns.push(format!("{p}{ds} {kw}"));
-                    }
-                    patterns.push(format!("{ds}{kw}"));
-                    patterns.push(format!("{ds} {kw}"));
-                    patterns.push(format!("{ds} to {kw}"));
-                    patterns.push(format!("{kw}{ds}"));
-                    patterns.push(format!("{kw} {ds}"));
-                    for pat in patterns {
-                        if let Some(matched) = replace_ci(work, &pat.to_lowercase()) {
-                            tokens.push(NlToken {
-                                kind,
-                                text: matched,
-                            });
-                            return Some(mins);
-                        }
-                    }
-                }
-            }
+    let ascii = has_ascii_alpha(work);
+    for &kw in keywords {
+        if !ascii && kw.is_ascii() {
+            continue;
+        }
+        if let Some((start, end, mins)) =
+            match_kw_with_duration(work, kw, prefixes, BUFFER_CANDIDATES, false)
+        {
+            let matched = work[start..end].to_string();
+            work.replace_range(start..end, TOKEN_SEP);
+            tokens.push(NlToken {
+                kind,
+                text: matched,
+            });
+            return Some(mins);
         }
     }
     None
@@ -1813,9 +2084,8 @@ fn consume_deadline_around(work: &mut String, date_pos: usize, date_len: usize) 
     let mut found = false;
 
     let before_trim = work[..start].trim_end_matches(' ');
-    let before_low = before_trim.to_lowercase();
     for pref in ["due", "by", "before"] {
-        if before_low.ends_with(pref) {
+        if ends_with_ascii_ci(before_trim, pref) {
             let p_start = before_trim.len() - pref.len();
             if is_ascii_word_boundary(before_trim, p_start, before_trim.len()) {
                 start = p_start;
@@ -1824,7 +2094,7 @@ fn consume_deadline_around(work: &mut String, date_pos: usize, date_len: usize) 
             }
         }
     }
-    if !found && before_low.ends_with("on") {
+    if !found && ends_with_ascii_ci(before_trim, "on") {
         let p_start = before_trim.len() - 2;
         if is_ascii_word_boundary(before_trim, p_start, before_trim.len()) {
             start = p_start;
@@ -1883,7 +2153,11 @@ fn extract_date(
         ("tmr", 1, true),
         ("the day after tomorrow", 2, true),
     ];
+    let ascii = has_ascii_alpha(work);
     for (kw, off, word_bound) in rels {
+        if word_bound && !ascii {
+            continue;
+        }
         if matches!(kw, "明早" | "明朝") && work.contains(kw) {
             if let Some(pos) = work.find(kw) {
                 work.replace_range(pos..pos + kw.len(), &format!("{TOKEN_SEP}早上 "));
@@ -1911,21 +2185,18 @@ fn extract_date(
                 });
                 return (Some(today), false);
             }
-        } else {
-            let lower = work.to_lowercase();
-            if let Some(pos) = lower.find(kw) {
-                let end = pos + kw.len();
-                if work.is_char_boundary(pos)
-                    && work.is_char_boundary(end)
-                    && (!word_bound || is_ascii_word_boundary(work, pos, end))
-                {
-                    let (matched, deadline) = replace_date_span(work, pos, kw.len());
-                    tokens.push(NlToken {
-                        kind: NlTokenKind::Day,
-                        text: matched,
-                    });
-                    return (Some(today + Duration::days(off)), deadline);
-                }
+        } else if let Some(pos) = find_ascii_ci_from(work, kw, 0) {
+            let end = pos + kw.len();
+            if work.is_char_boundary(pos)
+                && work.is_char_boundary(end)
+                && (!word_bound || is_ascii_word_boundary(work, pos, end))
+            {
+                let (matched, deadline) = replace_date_span(work, pos, kw.len());
+                tokens.push(NlToken {
+                    kind: NlTokenKind::Day,
+                    text: matched,
+                });
+                return (Some(today + Duration::days(off)), deadline);
             }
         }
     }
@@ -1951,10 +2222,12 @@ fn extract_date(
         ("星期", false),
         ("礼拜", false),
     ] {
+        if !work.contains(prefix) {
+            continue;
+        }
         for (d_str, wd) in zh_days {
-            let pat = format!("{prefix}{d_str}");
-            if let Some(pos) = work.find(&pat) {
-                let (matched, deadline) = replace_date_span(work, pos, pat.len());
+            if let Some(pos) = find_concat2(work, prefix, d_str) {
+                let (matched, deadline) = replace_date_span(work, pos, prefix.len() + d_str.len());
                 tokens.push(NlToken {
                     kind: NlTokenKind::Day,
                     text: matched,
@@ -1965,70 +2238,93 @@ fn extract_date(
     }
 
     // 3. 日语星期（含 `来週の月曜日` / `来週月曜` / `今週の金曜` / `水曜日` / `金曜`）
-    let ja_days: [(&str, Weekday); 7] = [
-        ("月", Weekday::Mon),
-        ("火", Weekday::Tue),
-        ("水", Weekday::Wed),
-        ("木", Weekday::Thu),
-        ("金", Weekday::Fri),
-        ("土", Weekday::Sat),
-        ("日", Weekday::Sun),
-    ];
-    for (prefix, next_wk) in [
-        ("来週の", true),
-        ("来週", true),
-        ("今週の", false),
-        ("今週", false),
-        ("", false),
-    ] {
-        for suffix in ["曜日", "曜"] {
-            for (d_str, wd) in ja_days {
-                let pat = format!("{prefix}{d_str}{suffix}");
-                if let Some(pos) = work.find(&pat) {
-                    let (matched, deadline) = replace_date_span(work, pos, pat.len());
-                    tokens.push(NlToken {
-                        kind: NlTokenKind::Day,
-                        text: matched,
-                    });
-                    return (Some(next_weekday(today, wd, next_wk)), deadline);
+    if work.contains('曜') {
+        let ja_days: [(&str, Weekday); 7] = [
+            ("月", Weekday::Mon),
+            ("火", Weekday::Tue),
+            ("水", Weekday::Wed),
+            ("木", Weekday::Thu),
+            ("金", Weekday::Fri),
+            ("土", Weekday::Sat),
+            ("日", Weekday::Sun),
+        ];
+        for (prefix, next_wk) in [
+            ("来週の", true),
+            ("来週", true),
+            ("今週の", false),
+            ("今週", false),
+            ("", false),
+        ] {
+            if !prefix.is_empty() && !work.contains(prefix) {
+                continue;
+            }
+            for suffix in ["曜日", "曜"] {
+                if !work.contains(suffix) {
+                    continue;
+                }
+                for (d_str, wd) in ja_days {
+                    if let Some(pos) = find_concat3(work, prefix, d_str, suffix) {
+                        let len = prefix.len() + d_str.len() + suffix.len();
+                        let (matched, deadline) = replace_date_span(work, pos, len);
+                        tokens.push(NlToken {
+                            kind: NlTokenKind::Day,
+                            text: matched,
+                        });
+                        return (Some(next_weekday(today, wd, next_wk)), deadline);
+                    }
                 }
             }
         }
     }
 
     // 4. 英文星期
-    let en_days: [(&str, Weekday); 14] = [
-        ("monday", Weekday::Mon),
-        ("tuesday", Weekday::Tue),
-        ("wednesday", Weekday::Wed),
-        ("thursday", Weekday::Thu),
-        ("friday", Weekday::Fri),
-        ("saturday", Weekday::Sat),
-        ("sunday", Weekday::Sun),
-        ("mon", Weekday::Mon),
-        ("tue", Weekday::Tue),
-        ("wed", Weekday::Wed),
-        ("thu", Weekday::Thu),
-        ("fri", Weekday::Fri),
-        ("sat", Weekday::Sat),
-        ("sun", Weekday::Sun),
-    ];
-    for (kw, wd) in en_days {
-        for pref in ["next ", "on ", ""] {
-            let pat = format!("{pref}{kw}");
-            let lower = work.to_lowercase();
-            if let Some(pos) = lower.find(&pat) {
-                let end = pos + pat.len();
-                if work.is_char_boundary(pos)
+    if ascii {
+        let en_days: [(&str, Weekday); 14] = [
+            ("monday", Weekday::Mon),
+            ("tuesday", Weekday::Tue),
+            ("wednesday", Weekday::Wed),
+            ("thursday", Weekday::Thu),
+            ("friday", Weekday::Fri),
+            ("saturday", Weekday::Sat),
+            ("sunday", Weekday::Sun),
+            ("mon", Weekday::Mon),
+            ("tue", Weekday::Tue),
+            ("wed", Weekday::Wed),
+            ("thu", Weekday::Thu),
+            ("fri", Weekday::Fri),
+            ("sat", Weekday::Sat),
+            ("sun", Weekday::Sun),
+        ];
+        for (kw, wd) in en_days {
+            let mut search_from = 0usize;
+            while let Some(kw_pos) = find_ascii_ci_from(work, kw, search_from) {
+                let end = kw_pos + kw.len();
+                if work.is_char_boundary(kw_pos)
                     && work.is_char_boundary(end)
-                    && is_ascii_word_boundary(work, pos, end)
+                    && is_ascii_word_boundary(work, kw_pos, end)
                 {
-                    let (matched, deadline) = replace_date_span(work, pos, pat.len());
+                    let before = &work[..kw_pos];
+                    let (start, next_wk) = if ends_with_ascii_ci(before, "next ")
+                        && is_ascii_word_boundary(work, kw_pos - 5, end)
+                    {
+                        (kw_pos - 5, true)
+                    } else if ends_with_ascii_ci(before, "on ")
+                        && is_ascii_word_boundary(work, kw_pos - 3, end)
+                    {
+                        (kw_pos - 3, false)
+                    } else {
+                        (kw_pos, false)
+                    };
+                    let (matched, deadline) = replace_date_span(work, start, end - start);
                     tokens.push(NlToken {
                         kind: NlTokenKind::Day,
                         text: matched,
                     });
-                    return (Some(next_weekday(today, wd, pref == "next ")), deadline);
+                    return (Some(next_weekday(today, wd, next_wk)), deadline);
+                }
+                search_from = kw_pos + 1;
+                while search_from < work.len() && !work.is_char_boundary(search_from) {
+                    search_from += 1;
                 }
             }
         }
@@ -2134,48 +2430,49 @@ fn find_month_day(s: &str) -> Option<(Option<i32>, u32, u32, String)> {
         }
     }
     // 匹配英文 `Dec 25` / `December 25`
-    let en_months: [(&str, u32); 23] = [
-        ("january", 1),
-        ("february", 2),
-        ("march", 3),
-        ("april", 4),
-        ("june", 6),
-        ("july", 7),
-        ("august", 8),
-        ("september", 9),
-        ("october", 10),
-        ("november", 11),
-        ("december", 12),
-        ("jan", 1),
-        ("feb", 2),
-        ("mar", 3),
-        ("apr", 4),
-        ("may", 5),
-        ("jun", 6),
-        ("jul", 7),
-        ("aug", 8),
-        ("sep", 9),
-        ("oct", 10),
-        ("nov", 11),
-        ("dec", 12),
-    ];
-    let lower = s.to_lowercase();
-    for (m_name, month) in en_months {
-        if let Some(pos) = lower.find(m_name) {
-            let end = pos + m_name.len();
-            if s.is_char_boundary(pos)
-                && s.is_char_boundary(end)
-                && is_ascii_word_boundary(s, pos, end)
-            {
-                let after = &s[end..];
-                let trimmed = after.trim_start();
-                let ws_len = after.len() - trimmed.len();
-                let d_digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if !d_digits.is_empty() {
-                    if let Ok(day) = d_digits.parse::<u32>() {
-                        if (1..=31).contains(&day) {
-                            let matched = &s[pos..end + ws_len + d_digits.len()];
-                            return Some((None, month, day, matched.to_string()));
+    if has_ascii_alpha(s) {
+        let en_months: [(&str, u32); 23] = [
+            ("january", 1),
+            ("february", 2),
+            ("march", 3),
+            ("april", 4),
+            ("june", 6),
+            ("july", 7),
+            ("august", 8),
+            ("september", 9),
+            ("october", 10),
+            ("november", 11),
+            ("december", 12),
+            ("jan", 1),
+            ("feb", 2),
+            ("mar", 3),
+            ("apr", 4),
+            ("may", 5),
+            ("jun", 6),
+            ("jul", 7),
+            ("aug", 8),
+            ("sep", 9),
+            ("oct", 10),
+            ("nov", 11),
+            ("dec", 12),
+        ];
+        for (m_name, month) in en_months {
+            if let Some(pos) = find_ascii_ci_from(s, m_name, 0) {
+                let end = pos + m_name.len();
+                if s.is_char_boundary(pos)
+                    && s.is_char_boundary(end)
+                    && is_ascii_word_boundary(s, pos, end)
+                {
+                    let after = &s[end..];
+                    let trimmed = after.trim_start();
+                    let ws_len = after.len() - trimmed.len();
+                    let d_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+                    if d_len > 0 {
+                        if let Ok(day) = trimmed[..d_len].parse::<u32>() {
+                            if (1..=31).contains(&day) {
+                                let matched = &s[pos..end + ws_len + d_len];
+                                return Some((None, month, day, matched.to_string()));
+                            }
                         }
                     }
                 }
@@ -2189,14 +2486,17 @@ fn extract_time(
     work: &mut String,
     tokens: &mut Vec<NlToken>,
 ) -> (Option<TimeConstraint>, Option<u16>) {
+    let ascii = has_ascii_alpha(work);
     // 0. 特殊单点词汇：`正午` / `noon` / `midnight`
     for (kw, mins, word_bound) in [
         ("正午", 12 * 60_u16, false),
         ("noon", 12 * 60_u16, true),
         ("midnight", 0_u16, true),
     ] {
-        let lower = work.to_lowercase();
-        if let Some(pos) = lower.find(kw) {
+        if word_bound && !ascii {
+            continue;
+        }
+        if let Some(pos) = find_ascii_ci_from(work, kw, 0) {
             let end = pos + kw.len();
             if work.is_char_boundary(pos)
                 && work.is_char_boundary(end)
@@ -2241,6 +2541,9 @@ fn extract_time(
         ("朝", PeriodKind::EarlyMorning, false),
     ];
     for (kw, kind, word_bound) in period_table {
+        if word_bound && !ascii {
+            continue;
+        }
         if kw == "朝" {
             // 仅在后面紧跟数字/空白或处于句界时识别日语「朝」，避免误拆「朝食 / 朝ごはん」
             if let Some(pos) = work.find('朝') {
@@ -2591,9 +2894,8 @@ fn find_trailing_spoken_time(
     }
 
     // 情况 B：英文 `2pm` / `2:30pm` / `9am`
-    let low = trimmed.to_lowercase();
     for (suffix, pm) in [("pm", true), ("am", false)] {
-        if low.ends_with(suffix) {
+        if ends_with_ascii_ci(trimmed, suffix) {
             let raw_suf = &trimmed[trimmed.len() - 2..];
             let head = &trimmed[..trimmed.len() - 2];
             if let Some((hm, htxt)) = parse_trailing_en_ampm_head(head, pm) {
@@ -2692,9 +2994,8 @@ fn find_leading_spoken_time(
                     cursor = &after_c[2..];
                 }
             }
-            let clow = cursor.to_lowercase();
             for (suf, pm) in [("pm", true), ("am", false)] {
-                if clow.starts_with(suf)
+                if starts_with_ascii_ci(cursor, suf)
                     && cursor[2..]
                         .chars()
                         .next()
@@ -2799,9 +3100,8 @@ fn find_single_colon_time(s: &str, is_pm: bool, is_noon: bool) -> Option<(u16, S
                     let rest = &after[2..];
                     let rest_trim = rest.trim_start_matches(' ');
                     let ws_len = rest.len() - rest_trim.len();
-                    let rest_low = rest_trim.to_lowercase();
                     for (suf, pm) in [("pm", true), ("am", false)] {
-                        if rest_low.starts_with(suf)
+                        if starts_with_ascii_ci(rest_trim, suf)
                             && rest_trim[2..]
                                 .chars()
                                 .next()
@@ -2862,24 +3162,24 @@ fn find_spoken_time(s: &str, is_pm: bool, is_noon: bool) -> Option<(u16, String)
         }
     }
     // 英文 `3pm` / `3:30pm` / `9am`
-    let lower = s.to_lowercase();
-    for (suffix, pm) in [("pm", true), ("am", false)] {
-        let mut search_from = 0usize;
-        while let Some(rel) = lower[search_from..].find(suffix) {
-            let pos = search_from + rel;
-            let end = pos + 2;
-            let after_ok = s[end..]
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_ascii_alphanumeric());
-            if s.is_char_boundary(pos) && after_ok {
-                let before = &s[..pos];
-                if let Some((hm, htxt)) = parse_trailing_en_ampm_head(before, pm) {
-                    let raw_suffix = &s[pos..end];
-                    return Some((hm, format!("{htxt}{raw_suffix}")));
+    if has_ascii_alpha(s) {
+        for (suffix, pm) in [("pm", true), ("am", false)] {
+            let mut search_from = 0usize;
+            while let Some(pos) = find_ascii_ci_from(s, suffix, search_from) {
+                let end = pos + 2;
+                let after_ok = s[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+                if s.is_char_boundary(pos) && after_ok {
+                    let before = &s[..pos];
+                    if let Some((hm, htxt)) = parse_trailing_en_ampm_head(before, pm) {
+                        let raw_suffix = &s[pos..end];
+                        return Some((hm, format!("{htxt}{raw_suffix}")));
+                    }
                 }
+                search_from = end;
             }
-            search_from = end;
         }
     }
     None
@@ -2934,6 +3234,7 @@ fn parse_trailing_zh_hour(before: &str) -> (Option<u16>, String) {
 }
 
 fn extract_duration(work: &mut String, tokens: &mut Vec<NlToken>) -> Option<u16> {
+    let ascii = has_ascii_alpha(work);
     let presets: [(&str, u16, bool); 33] = [
         ("一个半小时", 90, false),
         ("1个半小时", 90, false),
@@ -2970,6 +3271,9 @@ fn extract_duration(work: &mut String, tokens: &mut Vec<NlToken>) -> Option<u16>
         ("an hour", 60, true),
     ];
     for (pat, mins, wb) in presets {
+        if wb && !ascii {
+            continue;
+        }
         if let Some(m) = replace_duration_span(work, pat, wb) {
             tokens.push(NlToken {
                 kind: NlTokenKind::Duration,
@@ -3007,6 +3311,9 @@ fn extract_duration(work: &mut String, tokens: &mut Vec<NlToken>) -> Option<u16>
         ("15 mins", 15, true),
         ("15m", 15, true),
     ] {
+        if wb && !ascii {
+            continue;
+        }
         if let Some(m) = replace_duration_span(work, pat, wb) {
             tokens.push(NlToken {
                 kind: NlTokenKind::Duration,
@@ -3034,10 +3341,11 @@ fn extract_duration(work: &mut String, tokens: &mut Vec<NlToken>) -> Option<u16>
         ("h", 60.0_f32, true),
         ("m", 1.0_f32, true),
     ] {
-        let lower = work.to_lowercase();
+        if word_bound && !ascii {
+            continue;
+        }
         let mut search_from = 0usize;
-        while let Some(rel) = lower[search_from..].find(unit) {
-            let pos = search_from + rel;
+        while let Some(pos) = find_ascii_ci_from(work, unit, search_from) {
             let end = pos + unit.len();
             if work.is_char_boundary(pos)
                 && work.is_char_boundary(end)
@@ -3048,22 +3356,18 @@ fn extract_duration(work: &mut String, tokens: &mut Vec<NlToken>) -> Option<u16>
                         .is_none_or(|c| !c.is_ascii_alphanumeric()))
             {
                 let before = &work[..pos];
-                let num_str: String = before
-                    .chars()
+                let num_bytes = before
+                    .bytes()
                     .rev()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.')
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                if !num_str.is_empty() {
+                    .take_while(|b| b.is_ascii_digit() || *b == b'.')
+                    .count();
+                if num_bytes > 0 {
+                    let num_str = &before[before.len() - num_bytes..];
                     if let Ok(v) = num_str.parse::<f32>() {
                         let mins = (v * mult).round() as u16;
                         if (10..=8 * 60).contains(&mins) {
                             let matched = format!("{num_str}{}", &work[pos..end]);
-                            if let Some(m) =
-                                replace_duration_span(work, &matched.to_lowercase(), word_bound)
-                            {
+                            if let Some(m) = replace_duration_span(work, &matched, word_bound) {
                                 tokens.push(NlToken {
                                     kind: NlTokenKind::Duration,
                                     text: m,
@@ -3178,59 +3482,61 @@ fn extract_location(work: &mut String, tokens: &mut Vec<NlToken>) -> Option<Stri
     }
 
     // 5. 英文 `at <Place>`（遇边界哨兵 `\u{001F}` / 标点 / 介词即停，彻底防止吞掉 `tomorrow at 3pm for 2 hours`！）
-    let lower = work.to_lowercase();
-    let mut en_from = 0usize;
-    while let Some(rel) = lower[en_from..].find("at ") {
-        let pos = en_from + rel;
-        let boundary_before = pos == 0
-            || work[..pos]
-                .chars()
-                .next_back()
-                .is_none_or(|c| c == '\u{001F}' || c.is_whitespace());
-        if work.is_char_boundary(pos) && boundary_before {
-            let after = work[pos + 3..].trim_start_matches(' ');
-            let ws_len = work[pos + 3..].len() - after.len();
-            let seg_end = after
-                .find(|c: char| c == '\u{001F}' || matches!(c, ',' | ';' | '.' | '\n'))
-                .unwrap_or(after.len());
-            let seg = after[..seg_end].trim_end();
-            // 遇到下一个英文介词或时间/重复引导词停止
-            const EN_STOP_WORDS: &[&str] = &[
-                "for", "from", "on", "by", "due", "with", "every", "tomorrow", "today", "next",
-                "in", "at",
-            ];
-            let mut words: Vec<&str> = Vec::new();
-            let mut taken_bytes = 0usize;
-            for part in seg.split(' ') {
-                if part.is_empty() {
-                    if taken_bytes > 0 {
+    if has_ascii_alpha(work) {
+        let mut en_from = 0usize;
+        while let Some(pos) = find_ascii_ci_from(work, "at ", en_from) {
+            let boundary_before = pos == 0
+                || work[..pos]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| c == '\u{001F}' || c.is_whitespace());
+            if work.is_char_boundary(pos) && boundary_before {
+                let after = work[pos + 3..].trim_start_matches(' ');
+                let ws_len = work[pos + 3..].len() - after.len();
+                let seg_end = after
+                    .find(|c: char| c == '\u{001F}' || matches!(c, ',' | ';' | '.' | '\n'))
+                    .unwrap_or(after.len());
+                let seg = after[..seg_end].trim_end();
+                // 遇到下一个英文介词或时间/重复引导词停止
+                const EN_STOP_WORDS: &[&str] = &[
+                    "for", "from", "on", "by", "due", "with", "every", "tomorrow", "today", "next",
+                    "in", "at",
+                ];
+                let mut words: Vec<&str> = Vec::new();
+                let mut taken_bytes = 0usize;
+                for part in seg.split(' ') {
+                    if part.is_empty() {
+                        if taken_bytes > 0 {
+                            taken_bytes += 1;
+                        }
+                        continue;
+                    }
+                    if EN_STOP_WORDS.iter().any(|sw| sw.eq_ignore_ascii_case(part))
+                        || words.len() >= 4
+                    {
+                        break;
+                    }
+                    if !words.is_empty() {
                         taken_bytes += 1;
                     }
-                    continue;
-                }
-                if EN_STOP_WORDS.contains(&part.to_lowercase().as_str()) || words.len() >= 4 {
-                    break;
+                    taken_bytes += part.len();
+                    words.push(part);
                 }
                 if !words.is_empty() {
-                    taken_bytes += 1;
-                }
-                taken_bytes += part.len();
-                words.push(part);
-            }
-            if !words.is_empty() {
-                let loc = words.join(" ");
-                let remove_end = (pos + 3 + ws_len + taken_bytes).min(work.len());
-                if work.is_char_boundary(remove_end) {
-                    work.replace_range(pos..remove_end, TOKEN_SEP);
-                    tokens.push(NlToken {
-                        kind: NlTokenKind::Location,
-                        text: format!("at {loc}"),
-                    });
-                    return Some(loc);
+                    let loc = words.join(" ");
+                    let remove_end = (pos + 3 + ws_len + taken_bytes).min(work.len());
+                    if work.is_char_boundary(remove_end) {
+                        work.replace_range(pos..remove_end, TOKEN_SEP);
+                        tokens.push(NlToken {
+                            kind: NlTokenKind::Location,
+                            text: format!("at {loc}"),
+                        });
+                        return Some(loc);
+                    }
                 }
             }
+            en_from = pos + 3;
         }
-        en_from = pos + 3;
     }
 
     None
@@ -3826,5 +4132,25 @@ mod tests {
         let p4 = parse_nl_schedule("明日14時に会議 電車で30分", today, AppLang::Ja);
         assert_eq!(p4.prep_mins, Some(30));
         assert_eq!(p4.prep_kind, PrepKind::Transit);
+
+        // 边界用例：15分钟不被拆成5分钟、带前缀、英文 `to` 与大小写不敏感
+        let p5 = parse_nl_schedule("周三上午10点汇报 提前15分钟准备", today, AppLang::Zh);
+        assert_eq!(p5.prep_mins, Some(15));
+        assert_eq!(p5.prep_kind, PrepKind::Prep);
+        assert_eq!(p5.title, "汇报");
+
+        let p6 = parse_nl_schedule("明天下午3点开车30分钟去机场", today, AppLang::Zh);
+        assert_eq!(p6.prep_mins, Some(30));
+        assert_eq!(p6.prep_kind, PrepKind::Drive);
+        assert_eq!(p6.title, "去机场");
+
+        let p7 = parse_nl_schedule("Client meeting tomorrow at 2pm 30M TO DRIVE", today, AppLang::Zh);
+        assert_eq!(p7.prep_mins, Some(30));
+        assert_eq!(p7.prep_kind, PrepKind::Drive);
+
+        let p8 = parse_nl_schedule("周四上午评审 1小时 提前1.5小时通勤 30 min follow-up", today, AppLang::Zh);
+        assert_eq!(p8.prep_mins, Some(90));
+        assert_eq!(p8.prep_kind, PrepKind::Transit);
+        assert_eq!(p8.followup_mins, Some(30));
     }
 }

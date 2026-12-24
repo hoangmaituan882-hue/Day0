@@ -3,8 +3,8 @@ use gpui::{
     AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use gpui_base::spring;
-use gpui_component::{
+use crate::kit::spring;
+use crate::kit::{
     Icon, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,
@@ -39,7 +39,7 @@ impl Day0App {
         let lang = self.prefs.lang;
         let txt = UiText::of(lang);
         let days = self.visible_days();
-        let visible_events = self.visible_events();
+        let visible_events = self.visible_events_rc();
         let show_lunar = self.prefs.show_lunar;
 
         // 议程 ↔ 网格切入轻盈淡入 + 切换天数时错峰柔入（仅过渡期内驱动帧）
@@ -74,9 +74,7 @@ impl Day0App {
 
         let peeked_event: Option<(CalendarEvent, NaiveDate)> =
             self.agenda_peek.as_ref().and_then(|(id, day)| {
-                self.events
-                    .iter()
-                    .find(|e| e.id == *id)
+                self.find_event_by_id(id)
                     .cloned()
                     .map(|ev| (ev, *day))
             });

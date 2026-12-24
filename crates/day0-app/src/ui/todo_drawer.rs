@@ -3,8 +3,8 @@ use gpui::{
     AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
-use gpui_base::spring;
-use gpui_component::{
+use crate::kit::spring;
+use crate::kit::{
     Icon, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,
@@ -43,7 +43,7 @@ impl Day0App {
         let is_glass = self.is_glass();
         let g = pal.glass(dark);
         let pending_count = self.todos.iter().filter(|t| !t.completed).count();
-        let filtered: Vec<TodoItem> = self
+        let filtered: Vec<&TodoItem> = self
             .todos
             .iter()
             .filter(|t| match self.todo_filter {
@@ -51,22 +51,19 @@ impl Day0App {
                 TodoFilter::Today => !t.completed && t.due_date.is_some_and(|d| d <= self.today),
                 TodoFilter::Done => t.completed,
             })
-            .cloned()
             .collect();
 
         let dragging_todo_id = self.drag.as_ref().and_then(|s| match &s.kind {
             DragKind::ScheduleTodo { todo, .. } if s.active => Some(todo.id.as_str()),
             _ => None,
         });
-        let hovering_ev: Option<CalendarEvent> = self
+        let hovering_ev: Option<&CalendarEvent> = self
             .drag
             .as_ref()
-            .and_then(DragSession::hovering_todo_event)
-            .cloned();
-        let return_target_todo_id: Option<String> = hovering_ev
-            .as_ref()
-            .and_then(|e| e.todo_id.clone())
-            .filter(|tid| filtered.iter().any(|t| &t.id == tid));
+            .and_then(DragSession::hovering_todo_event);
+        let return_target_todo_id: Option<&str> = hovering_ev
+            .and_then(|e| e.todo_id.as_deref())
+            .filter(|tid| filtered.iter().any(|t| t.id == *tid));
         let show_insert_slot = hovering_ev.is_some() && return_target_todo_id.is_none();
         let drop_slot_t = if reduce {
             if show_insert_slot { 1.0 } else { 0.0 }
@@ -271,7 +268,7 @@ impl Day0App {
                                     .w_full()
                                     .when(drop_slot_t > 0.005, |el| {
                                         let slot_card = if let Some(ev) =
-                                            hovering_ev.as_ref().filter(|_| show_insert_slot)
+                                            hovering_ev.filter(|_| show_insert_slot)
                                         {
                                             let ev_cc = pal.card(ev.color, dark);
                                             let is_from_todo = ev.todo_id.is_some();
@@ -394,9 +391,9 @@ impl Day0App {
                                                 for (idx, todo) in filtered.into_iter().enumerate() {
                                                     let is_dragging =
                                                         dragging_todo_id == Some(todo.id.as_str());
-                                                    let is_return_target = return_target_todo_id
-                                                        .as_deref()
-                                                        == Some(todo.id.as_str());
+                                                    let is_return_target =
+                                                        return_target_todo_id
+                                                            == Some(todo.id.as_str());
                                                     let arrival = todo_arrival
                                                         .as_ref()
                                                         .filter(|(tid, _, _)| tid == &todo.id)
@@ -467,7 +464,7 @@ impl Day0App {
     #[allow(clippy::too_many_arguments)]
     fn render_todo_card(
         &self,
-        todo: TodoItem,
+        todo: &TodoItem,
         idx: usize,
         is_dragging: bool,
         is_return_target: bool,
@@ -484,7 +481,7 @@ impl Day0App {
         let linked_event = todo
             .scheduled_event_id
             .as_deref()
-            .and_then(|eid| self.events.iter().find(|e| e.id == eid));
+            .and_then(|eid| self.find_event_by_id(eid));
         let is_scheduled = todo.scheduled_event_id.is_some();
         let can_drag = !todo.completed;
         let enable_drag = can_drag && !is_editing;
@@ -678,10 +675,7 @@ impl Day0App {
         }
 
         let id_toggle = todo.id.clone();
-        let id_sched = todo.id.clone();
-        let id_unsched = todo.id.clone();
         let id_del = todo.id.clone();
-        let todo_for_drag = todo.clone();
 
         let notes_preview = (!todo.notes.trim().is_empty() && !todo.completed)
             .then(|| todo.notes.trim().to_string());
@@ -739,6 +733,7 @@ impl Day0App {
                 el.hover(move |s| s.bg(card_hover_bg))
             })
             .when(enable_drag, |el| {
+                let todo_for_drag = todo.clone();
                 el.cursor(CursorStyle::OpenHand).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -828,6 +823,7 @@ impl Day0App {
                             .gap(px(2.0))
                             .flex_shrink_0()
                             .when(!todo.completed && !is_scheduled, |el| {
+                                let id_sched = todo.id.clone();
                                 el.child(
                                     div()
                                         .id(("todo-sched", idx))
@@ -856,6 +852,7 @@ impl Day0App {
                                 )
                             })
                             .when(!todo.completed && is_scheduled, |el| {
+                                let id_unsched = todo.id.clone();
                                 el.child(
                                     div()
                                         .id(("todo-unsched", idx))

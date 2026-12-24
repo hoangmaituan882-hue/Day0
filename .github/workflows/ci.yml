@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - v0.2-arch
+  pull_request:
+    branches:
+      - main
+      - v0.2-arch
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-build-and-test:
+    name: Windows Build & Test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --locked
+
+      - name: Build desktop app & backup server (dev check)
+        run: cargo check --workspace --locked
+
+      - name: Build release binary (day0)
+        if: github.event_name == 'push'
+        run: cargo build --release --bin day0 --locked

@@ -1,5 +1,13 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{Datelike, Duration, Local, NaiveDate, Timelike};
@@ -10,14 +18,13 @@ use gpui::{
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
     WindowBackgroundAppearance, div, img, point, prelude::FluentBuilder, px,
 };
-use gpui_base::spring;
-use gpui_component::{
+use crate::kit::{
     Icon, Sizable, StyledExt, Theme, ThemeMode, TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
     input::{InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState},
-    v_flex,
+    spring, v_flex,
 };
 use gpui_kit_assets::IconName;
 
@@ -29,10 +36,10 @@ use day0_core::google_cal::{GoogleCalendarConfig, IcsFeedConfig};
 use day0_core::history::{HistoryStack, UndoAction};
 use day0_core::icloud_cal::ICloudCalendarConfig;
 use day0_core::layout::{
-    YearCalendarIndex, build_year_index, clamp_move_range_max, compute_allday_span_resize,
-    compute_drag_create_range_max, compute_resize_bottom_max, compute_resize_top,
-    layout_day_timed, layout_day_timed_ext, month_grid_dates, x_to_day_index,
-    y_to_exact_minutes_max, y_to_minutes_max,
+    AllDaySpan, MonthWeekLayout, PlacedGridBlock, YearCalendarIndex, build_year_index,
+    clamp_move_range_max, compute_allday_span_resize, compute_drag_create_range_max,
+    compute_resize_bottom_max, compute_resize_top, layout_day_timed, layout_day_timed_ext,
+    month_grid_dates, x_to_day_index, y_to_exact_minutes_max, y_to_minutes_max,
 };
 use day0_core::model::{
     AppLang, AppPrefs, CalendarColor, CalendarEvent, CardStyle, ColorScheme, GridScrollStep,
@@ -74,6 +81,9 @@ use crate::ui::i18n::UiText;
 use crate::ui::liquid_pill::{CardFlowAnimator, LiquidPillState};
 use crate::ui::weather::{
     DayMarkerPopover, WeatherRuntime, fetch_xiaomi_cities, fetch_xiaomi_forecast,
+};
+use crate::ui::updater::{
+    CURRENT_VERSION, UPDATE_MODAL_SPRING, UpdateModalMode, UpdateRuntime,
 };
 use crate::ui::motion::{
     NumericRollBank, SPRING_CONTROL, SPRING_OVER, SPRING_PANEL, SPRING_REEL, estimate_pill_width,
@@ -195,19 +205,17 @@ pub(crate) fn win_supports_native_mica() -> bool {
 }
 
 fn apply_window_surface(dark: bool, ui_theme: UiTheme, window: &mut Window, cx: &mut App) {
-    Theme::change(
+    Theme::set_mode(
         if dark {
             ThemeMode::Dark
         } else {
             ThemeMode::Light
         },
-        Some(window),
         cx,
     );
     if ui_theme == UiTheme::Glass && win_supports_native_mica() {
         // 仅在 Windows 11 22H2+ 启用原生 MicaAlt 云母（零拖动卡顿、严格贴合系统圆角边框无溢出）；
         // Windows 10 坚决不启用会触发拖动卡顿与外框毛玻璃溢出的旧版 Acrylic，改走纯 GPU 柔光玻璃材质。
-        Theme::global_mut(cx).tokens.background = gpui::transparent_black().into();
         window.set_background_appearance(WindowBackgroundAppearance::MicaAltBackdrop);
         sync_win_dwm_surface(dark, true);
     } else {
@@ -233,10 +241,78 @@ pub(crate) struct RulerDrag {
     pub moved: bool,
 }
 
+/// 零额外线程、零轮询的异步唤醒原语：后台 `ScreenTimeWorker` 写入结果后立即唤醒 GPUI 前台协程。
+struct WakeSignal {
+    signaled: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl WakeSignal {
+    fn new() -> Self {
+        Self {
+            signaled: AtomicBool::new(false),
+            waker: Mutex::new(None),
+        }
+    }
+
+    fn notify(&self) {
+        self.signaled.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.waker.lock() {
+            if let Some(w) = guard.take() {
+                w.wake();
+            }
+        }
+    }
+
+    fn wait(self: &Arc<Self>) -> WakeWait {
+        WakeWait {
+            signal: Arc::clone(self),
+        }
+    }
+}
+
+struct WakeWait {
+    signal: Arc<WakeSignal>,
+}
+
+impl Future for WakeWait {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        if self.signal.signaled.swap(false, Ordering::AcqRel) {
+            return Poll::Ready(());
+        }
+        if let Ok(mut guard) = self.signal.waker.lock() {
+            *guard = Some(cx.waker().clone());
+        }
+        if self.signal.signaled.swap(false, Ordering::AcqRel) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+pub(crate) struct GridLayoutSnapshot {
+    pub all_day_spans: Vec<AllDaySpan>,
+    pub all_day_lanes: usize,
+    pub day_blocks: Vec<Vec<PlacedGridBlock>>,
+}
+
+pub(crate) type GridLayoutCacheKey = (NaiveDate, usize, u64, u16, bool, u16);
+pub(crate) type MonthLayoutCacheKey = (i32, u32, u64, u16, bool, u8, u8);
+pub(crate) type SidebarDotsCacheKey = (NaiveDate, u64, u16);
+
 pub struct Day0App {
     pub(crate) store: Day0Store,
     pub(crate) events: Vec<CalendarEvent>,
     pub(crate) todos: Vec<TodoItem>,
+    /// 单调递增数据版本号：任何增删改自动递增，供全视图 O(1) 布局快照缓存与自动备份脏检测复用
+    pub(crate) events_rev: u64,
+    pub(crate) todos_rev: u64,
+    pub(crate) last_backup_data_rev: u64,
+    pub(crate) nl_debounce_gen: u64,
+    pub(crate) month_drag_slot_cache: Option<(NaiveDate, u64, u16)>,
     pub(crate) prefs: AppPrefs,
     pub(crate) history: HistoryStack,
     pub(crate) anchor_date: NaiveDate,
@@ -306,6 +382,8 @@ pub struct Day0App {
     /// 现代化本地与自托管备份配置及运行时状态
     pub(crate) backup_cfg: BackupConfig,
     pub(crate) backup_runtime: BackupRuntime,
+    /// GitHub 自动更新与更新公告运行时状态
+    pub(crate) updater: UpdateRuntime,
     pub(crate) backup_server_url_input: Entity<InputState>,
     pub(crate) backup_server_token_input: Entity<InputState>,
     /// 左侧迷你月历翻月方向微滑状态：`(start_px, started_at)`
@@ -320,9 +398,22 @@ pub struct Day0App {
     pub(crate) icloud_connect_gen: u64,
     /// 最近推送回写的外部事件 ID 保护集合（避免在途旧拉取误删刚新建的日程）
     pub(crate) recent_pushed_ext_ids: HashSet<String>,
-    /// 年视图预聚合索引缓存（按 `(year, fingerprint, focus_mask, hidden_mask)` O(1) 命中）
+    /// 年视图预聚合索引缓存（按 `(year, events_rev, focus_mask, hidden_mask)` O(1) 零拷贝命中）
     pub(crate) year_index_cache:
-        RefCell<Option<((i32, u64, bool, u16), YearCalendarIndex)>>,
+        RefCell<Option<((i32, u64, bool, u16), Rc<YearCalendarIndex>)>>,
+    /// 过滤后可见日程切片缓存（按 `(events_rev, hidden_mask)` O(1) 命中，消除每帧全量克隆）
+    pub(crate) visible_events_cache: RefCell<Option<((u64, u16), Rc<[CalendarEvent]>)>>,
+    /// 事件 ID → `self.events` 下标哈希表缓存（按 `events_rev` O(1) 查找）
+    pub(crate) event_idx_cache: RefCell<Option<(u64, HashMap<String, usize>)>>,
+    /// 网格视图派生布局快照缓存（无拖拽/编辑草稿时 0 重算）
+    pub(crate) grid_layout_cache:
+        RefCell<Option<(GridLayoutCacheKey, Rc<GridLayoutSnapshot>)>>,
+    /// 月视图 5–6 周派生布局快照缓存
+    pub(crate) month_layout_cache:
+        RefCell<Option<(MonthLayoutCacheKey, Rc<Vec<MonthWeekLayout>>)>>,
+    /// 左侧迷你月历 42 天色点缓存
+    pub(crate) sidebar_dots_cache:
+        RefCell<Option<(SidebarDotsCacheKey, Rc<HashMap<NaiveDate, Vec<CalendarColor>>>)>>,
     pub(crate) drag: Option<DragSession>,
     /// 星期行左右拖移松手后的临界阻尼回弹偏移 `(initial_px, released_at)`（收敛后清零，静止 0% CPU）
     pub(crate) pan_settle: Option<(f32, Instant)>,
@@ -398,7 +489,6 @@ pub struct Day0App {
     pub(crate) nl_nudge_at: Option<Instant>,
     pub(crate) nl_flash_at: Option<Instant>,
     pub(crate) nl_flash_kind: Option<NlTokenKind>,
-    pub(crate) nl_last_programmatic_text: Option<String>,
     pub(crate) nl_day_soft_override: Option<bool>,
     pub(crate) nl_time_soft_override: Option<bool>,
     pub(crate) nl_duration_override: Option<u16>,
@@ -504,22 +594,21 @@ impl Day0App {
         let mut subscriptions = Vec::new();
 
         subscriptions.push(cx.subscribe(&zoom_slider, |this, _, event: &SliderEvent, cx| {
-            if let SliderEvent::Change(val) = event {
-                let next_h = val.start().clamp(MIN_HOUR_HEIGHT, MAX_HOUR_HEIGHT);
-                if (this.prefs.hour_height - next_h).abs() > 0.1 {
-                    this.zoom_anchor_y = None;
-                    this.prefs.hour_height = next_h;
-                    this.schedule_prefs_save(cx);
-                    let ratio = (next_h / DEFAULT_HOUR_HEIGHT).clamp(0.4, 2.0);
-                    this.flash_zoom_hud(
-                        true,
-                        format!("{ratio:.1}×"),
-                        (ratio * 10.0).round() as i32,
-                        0.0,
-                        cx,
-                    );
-                    cx.notify();
-                }
+            let SliderEvent::Change(val) = event;
+            let next_h = val.start().clamp(MIN_HOUR_HEIGHT, MAX_HOUR_HEIGHT);
+            if (this.prefs.hour_height - next_h).abs() > 0.1 {
+                this.zoom_anchor_y = None;
+                this.prefs.hour_height = next_h;
+                this.schedule_prefs_save(cx);
+                let ratio = (next_h / DEFAULT_HOUR_HEIGHT).clamp(0.4, 2.0);
+                this.flash_zoom_hud(
+                    true,
+                    format!("{ratio:.1}×"),
+                    (ratio * 10.0).round() as i32,
+                    0.0,
+                    cx,
+                );
+                cx.notify();
             }
         }));
 
@@ -575,14 +664,8 @@ impl Day0App {
         subscriptions.push(cx.subscribe_in(
             &nl_input,
             window,
-            |this, state, event: &InputEvent, window, cx| match event {
+            |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    let cur = state.read(cx).value().to_string();
-                    if this.nl_last_programmatic_text.as_deref() == Some(cur.as_str()) {
-                        this.nl_last_programmatic_text = None;
-                        return;
-                    }
-                    this.nl_last_programmatic_text = None;
                     this.nl_day_soft_override = None;
                     this.nl_time_soft_override = None;
                     this.nl_duration_override = None;
@@ -593,9 +676,24 @@ impl Day0App {
                     this.nl_recurrence_override = None;
                     this.nl_due_date_override = None;
                     this.nl_skip_schedule_override = false;
-                    this.refresh_nl_solver(cx);
+                    this.nl_debounce_gen = this.nl_debounce_gen.wrapping_add(1);
+                    let req_gen = this.nl_debounce_gen;
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(StdDuration::from_millis(55))
+                            .await;
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.nl_debounce_gen == req_gen && this.nl_mode == NlMode::Composing
+                            {
+                                this.refresh_nl_solver(cx);
+                            }
+                        });
+                    })
+                    .detach();
                 }
                 InputEvent::PressEnter { .. } => {
+                    this.nl_debounce_gen = this.nl_debounce_gen.wrapping_add(1);
+                    this.refresh_nl_solver(cx);
                     this.submit_nl_composer(window, cx);
                 }
                 _ => {}
@@ -674,27 +772,26 @@ impl Day0App {
                         let now = Local::now();
                         let next_today = now.date_naive();
                         let next_mins = (now.hour() * 60 + now.minute()) as u16;
-                        let mut changed = next_today != this.today || next_mins != this.now_mins;
+                        let changed = next_today != this.today || next_mins != this.now_mins;
                         this.today = next_today;
                         this.now_mins = next_mins;
-                        if this.prefs.screen_time_enabled {
+                        if this.prefs.screen_time_enabled
+                            && (this.prefs.view_mode == ViewMode::ScreenTime
+                                || this.prefs.grid_compare_screen_time)
+                        {
                             if !this.screen_time.is_connected() {
                                 if this.screen_time.try_auto_reconnect(
                                     this.prefs.clipflow_data_dir.as_deref(),
                                     this.prefs.lang,
                                 ) {
                                     this.st_pending_scroll = true;
-                                    changed = true;
                                 }
-                            } else if this.prefs.view_mode == ViewMode::ScreenTime
-                                || this.prefs.grid_compare_screen_time
-                            {
+                            } else {
                                 this.screen_time.maybe_poll_version(
                                     this.prefs.clipflow_data_dir.as_deref(),
                                     this.prefs.lang,
                                     false,
                                 );
-                                changed = true;
                             }
                         }
                         if this.prefs.weather_enabled
@@ -762,21 +859,76 @@ impl Day0App {
         let onboard_now = show_onboarding.then(Instant::now);
         let onboarding_preview_anim =
             crate::ui::onboarding::OnboardingPreviewAnim::from_prefs(&prefs);
-        let screen_time = if prefs.screen_time_enabled {
-            ScreenTimeRuntime::discover_and_open(prefs.clipflow_data_dir.as_deref(), prefs.lang)
+        let mut screen_time = if prefs.screen_time_enabled {
+            ScreenTimeRuntime::new_lazy(prefs.clipflow_data_dir.clone(), prefs.lang)
         } else {
             ScreenTimeRuntime::disabled()
         };
-        let mut backup_runtime = BackupRuntime::default();
-        backup_runtime.last_fingerprint = compute_data_fingerprint(&events, &todos);
-        backup_runtime.local_snapshots = list_local_backup_snapshots(&resolve_backups_dir_for_db(
-            store.db_path(),
-            &backup_cfg.local_dir,
-        ));
+        let st_wake = Arc::new(WakeSignal::new());
+        let st_wake_cb = Arc::clone(&st_wake);
+        screen_time.set_wake_callback(Arc::new(move || st_wake_cb.notify()));
+        cx.spawn(async move |weak, cx| {
+            loop {
+                st_wake.wait().await;
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        if this.screen_time.drain_replies() {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let backup_runtime = BackupRuntime::default();
+        let show_whats_new_on_boot = !show_onboarding
+            && prefs.last_seen_announcement_version != CURRENT_VERSION;
+        let auto_check_on_boot = prefs.auto_check_updates && !show_onboarding;
+        let mut updater = UpdateRuntime::default();
+        if show_whats_new_on_boot {
+            updater.modal_mode = UpdateModalMode::WhatsNew;
+            updater.modal_open = true;
+        }
+        if auto_check_on_boot {
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(StdDuration::from_millis(3500))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.prefs.auto_check_updates && !this.onboarding_open {
+                        this.check_for_updates(false, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        let init_backups_dir = resolve_backups_dir_for_db(store.db_path(), &backup_cfg.local_dir);
+        cx.spawn(async move |weak, cx| {
+            let snapshots = cx
+                .background_executor()
+                .spawn(async move { list_local_backup_snapshots(&init_backups_dir) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.backup_runtime.local_snapshots = snapshots;
+                if this.prefs_window_open && this.prefs_tab == SettingsTab::Data {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         Self {
             store,
             events,
             todos,
+            events_rev: 1,
+            todos_rev: 1,
+            last_backup_data_rev: 2,
+            nl_debounce_gen: 0,
+            month_drag_slot_cache: None,
             prefs,
             history: HistoryStack::new(),
             anchor_date: today,
@@ -834,6 +986,7 @@ impl Day0App {
             icloud_app_password_input,
             backup_cfg,
             backup_runtime,
+            updater,
             backup_server_url_input,
             backup_server_token_input,
             mini_month_slide: None,
@@ -844,6 +997,11 @@ impl Day0App {
             icloud_connect_gen: 0,
             recent_pushed_ext_ids: HashSet::new(),
             year_index_cache: RefCell::new(None),
+            visible_events_cache: RefCell::new(None),
+            event_idx_cache: RefCell::new(None),
+            grid_layout_cache: RefCell::new(None),
+            month_layout_cache: RefCell::new(None),
+            sidebar_dots_cache: RefCell::new(None),
             drag: None,
             pan_settle: None,
             wheel_pan_px: 0.0,
@@ -902,7 +1060,6 @@ impl Day0App {
             nl_nudge_at: None,
             nl_flash_at: None,
             nl_flash_kind: None,
-            nl_last_programmatic_text: None,
             nl_day_soft_override: None,
             nl_time_soft_override: None,
             nl_duration_override: None,
@@ -929,15 +1086,73 @@ impl Day0App {
             .collect()
     }
 
-    pub(crate) fn visible_events(&self) -> Vec<CalendarEvent> {
-        self.events
-            .iter()
-            .filter(|ev| !self.hidden_colors.contains(&ev.color))
-            .cloned()
-            .collect()
+    #[inline]
+    pub(crate) fn bump_events_rev(&mut self) {
+        self.events_rev = self.events_rev.wrapping_add(1);
+        self.month_drag_slot_cache = None;
     }
 
-    fn hidden_colors_bitmask(&self) -> u16 {
+    #[inline]
+    pub(crate) fn bump_todos_rev(&mut self) {
+        self.todos_rev = self.todos_rev.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn data_rev(&self) -> u64 {
+        self.events_rev.wrapping_add(self.todos_rev)
+    }
+
+    pub(crate) fn visible_events_rc(&self) -> Rc<[CalendarEvent]> {
+        let key = (self.events_rev, self.hidden_colors_bitmask());
+        if let Some((cached_key, slice)) = self.visible_events_cache.borrow().as_ref() {
+            if *cached_key == key {
+                return Rc::clone(slice);
+            }
+        }
+        let filtered: Rc<[CalendarEvent]> = if self.hidden_colors.is_empty() {
+            Rc::from(self.events.as_slice())
+        } else {
+            self.events
+                .iter()
+                .filter(|ev| !self.hidden_colors.contains(&ev.color))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into()
+        };
+        *self.visible_events_cache.borrow_mut() = Some((key, Rc::clone(&filtered)));
+        filtered
+    }
+
+    pub(crate) fn visible_events(&self) -> Vec<CalendarEvent> {
+        self.visible_events_rc().to_vec()
+    }
+
+    pub(crate) fn find_event_index_by_id(&self, id: &str) -> Option<usize> {
+        let rev = self.events_rev;
+        let needs_build = self
+            .event_idx_cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|(r, _)| *r != rev);
+        if needs_build {
+            let mut map = HashMap::with_capacity(self.events.len());
+            for (idx, ev) in self.events.iter().enumerate() {
+                map.insert(ev.id.clone(), idx);
+            }
+            *self.event_idx_cache.borrow_mut() = Some((rev, map));
+        }
+        self.event_idx_cache
+            .borrow()
+            .as_ref()
+            .and_then(|(_, map)| map.get(id).copied())
+    }
+
+    pub(crate) fn find_event_by_id(&self, id: &str) -> Option<&CalendarEvent> {
+        self.find_event_index_by_id(id)
+            .and_then(|idx| self.events.get(idx))
+    }
+
+    pub(crate) fn hidden_colors_bitmask(&self) -> u16 {
         let mut mask = 0u16;
         for (i, c) in CalendarColor::ALL.iter().enumerate() {
             if self.hidden_colors.contains(c) {
@@ -947,44 +1162,21 @@ impl Day0App {
         mask
     }
 
-    fn events_fingerprint(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.events.len().hash(&mut h);
-        for ev in &self.events {
-            ev.id.hash(&mut h);
-            ev.start_date.hash(&mut h);
-            ev.end_date.hash(&mut h);
-            ev.all_day.hash(&mut h);
-            ev.start_min.hash(&mut h);
-            ev.end_min.hash(&mut h);
-            ev.color.hash(&mut h);
-            ev.recurrence.as_str().hash(&mut h);
-            ev.secondary.hash(&mut h);
-            ev.completed.hash(&mut h);
-            ev.solid_accent.hash(&mut h);
-            ev.prep_mins.hash(&mut h);
-            ev.prep_kind.hash(&mut h);
-            ev.striped.hash(&mut h);
-        }
-        h.finish()
-    }
-
-    pub(crate) fn cached_year_index(&self, year: i32) -> YearCalendarIndex {
+    pub(crate) fn cached_year_index(&self, year: i32) -> Rc<YearCalendarIndex> {
         let key = (
             year,
-            self.events_fingerprint(),
+            self.events_rev,
             self.prefs.focus_mask,
             self.hidden_colors_bitmask(),
         );
         if let Some((cached_key, idx)) = self.year_index_cache.borrow().as_ref() {
             if *cached_key == key {
-                return idx.clone();
+                return Rc::clone(idx);
             }
         }
-        let visible = self.visible_events();
-        let idx = build_year_index(year, &visible, self.prefs.focus_mask);
-        *self.year_index_cache.borrow_mut() = Some((key, idx.clone()));
+        let visible = self.visible_events_rc();
+        let idx = Rc::new(build_year_index(year, &visible, self.prefs.focus_mask));
+        *self.year_index_cache.borrow_mut() = Some((key, Rc::clone(&idx)));
         idx
     }
 
@@ -1206,6 +1398,7 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) {
         if self.onboarding_open
+            || self.updater.modal_open
             || self.prefs_window_open
             || self.view_menu_open
             || self.draft.is_some()
@@ -1577,10 +1770,19 @@ impl Day0App {
         if mode == ViewMode::ScreenTime && !self.prefs.screen_time_enabled {
             return;
         }
-        if self.prefs.view_mode == mode {
+        let prev_mode = self.prefs.view_mode;
+        if prev_mode == mode {
             return;
         }
         self.prefs.view_mode = mode;
+        if prev_mode == ViewMode::Year {
+            self.year_index_cache.borrow_mut().take();
+        }
+        if prev_mode == ViewMode::ScreenTime && !self.prefs.grid_compare_screen_time {
+            self.screen_time.evict_inactive_caches();
+            self.store.shrink_memory();
+            crate::trim_process_memory();
+        }
         if mode != ViewMode::Grid {
             self.nl_mode = NlMode::Idle;
         }
@@ -1881,6 +2083,7 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) {
         if self.onboarding_open
+            || self.updater.modal_open
             || self.prefs_window_open
             || self.view_menu_open
             || self.draft.is_some()
@@ -2034,6 +2237,7 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) {
         if self.onboarding_open
+            || self.updater.modal_open
             || self.prefs_window_open
             || self.draft.is_some()
             || self.nl_mode == NlMode::Composing
@@ -2649,7 +2853,6 @@ impl Day0App {
     }
 
     fn reset_nl_composer_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.nl_last_programmatic_text = Some(String::new());
         self.nl_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.nl_day_soft_override = None;
@@ -2717,7 +2920,6 @@ impl Day0App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.nl_last_programmatic_text = Some(next_text.clone());
         self.nl_input
             .update(cx, |s, cx| s.set_value(next_text, window, cx));
         self.nl_flash_at = Some(Instant::now());
@@ -2914,6 +3116,7 @@ impl Day0App {
         }
         if self.store.upsert_todo(&todo).is_ok() {
             self.todos.insert(0, todo.clone());
+            self.bump_todos_rev();
             self.todo_arrival = Some((todo_id, Instant::now()));
             self.todo_filter = TodoFilter::Active;
             if !self.prefs.todo_open {
@@ -3142,11 +3345,17 @@ impl Day0App {
         if let Some(removed) = self.events.iter().find(|e| e.id == id).cloned() {
             if self.store.delete_event(id).is_ok() {
                 self.events.retain(|e| e.id != id);
+                self.bump_events_rev();
+                let mut todos_touched = false;
                 for todo in &mut self.todos {
                     if todo.scheduled_event_id.as_deref() == Some(id) {
                         todo.scheduled_event_id = None;
                         let _ = self.store.upsert_todo(todo);
+                        todos_touched = true;
                     }
+                }
+                if todos_touched {
+                    self.bump_todos_rev();
                 }
                 if self
                     .agenda_peek
@@ -3239,6 +3448,7 @@ impl Day0App {
         } else {
             self.events.push(ev.clone());
         }
+        self.bump_events_rev();
         // 双向同步：日历内修改已排期卡片的标题/备注/颜色/日期/完成状态，实时回写关联待办
         if let Some(todo_id) = ev.todo_id.as_deref() {
             if let Some(todo) = self.todos.iter_mut().find(|t| t.id == todo_id) {
@@ -3249,6 +3459,7 @@ impl Day0App {
                 todo.completed = ev.completed;
                 todo.scheduled_event_id = Some(ev.id.clone());
                 let _ = self.store.upsert_todo(todo);
+                self.bump_todos_rev();
             }
         }
     }
@@ -3822,11 +4033,17 @@ impl Day0App {
     fn remove_local_event_cleanup(&mut self, id: &str) {
         let _ = self.store.delete_event(id);
         self.events.retain(|e| e.id != id);
+        self.bump_events_rev();
+        let mut todos_touched = false;
         for todo in &mut self.todos {
             if todo.scheduled_event_id.as_deref() == Some(id) {
                 todo.scheduled_event_id = None;
                 let _ = self.store.upsert_todo(todo);
+                todos_touched = true;
             }
+        }
+        if todos_touched {
+            self.bump_todos_rev();
         }
         if self.agenda_peek.as_ref().is_some_and(|(pid, _)| pid == id) {
             self.agenda_peek = None;
@@ -3861,7 +4078,7 @@ impl Day0App {
         }
 
         let mut seen_ext: HashSet<String> = HashSet::with_capacity(incoming.len());
-        let mut count = 0usize;
+        let mut to_upsert: Vec<CalendarEvent> = Vec::with_capacity(incoming.len());
         for mut inc in incoming {
             let Some(ext_id) = inc.external_id.clone() else {
                 continue;
@@ -3878,16 +4095,12 @@ impl Day0App {
                 inc.todo_id = prev.todo_id.clone();
                 inc.completed = prev.completed;
             }
-            if self.store.upsert_event(&inc).is_ok() {
-                self.apply_event_upsert_in_mem(inc);
-                count += 1;
-            }
+            to_upsert.push(inc);
         }
 
         // 仅在拉取完整且落在时间窗内时，才清理远端已删除/取消的外部事件，并保护刚推送的新建事件
-        if allow_prune {
-            let to_remove: Vec<String> = self
-                .events
+        let to_remove: Vec<String> = if allow_prune {
+            self.events
                 .iter()
                 .filter(|ev| {
                     if ev.external_source.as_deref() != Some(source) {
@@ -3908,9 +4121,60 @@ impl Day0App {
                     }
                 })
                 .map(|ev| ev.id.clone())
-                .collect();
-            for id in to_remove {
-                self.remove_local_event_cleanup(&id);
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut count = 0usize;
+        if (!to_upsert.is_empty() || !to_remove.is_empty())
+            && self.store.apply_event_batch(&to_upsert, &to_remove).is_ok()
+        {
+            count = to_upsert.len();
+            for inc in to_upsert {
+                self.apply_event_upsert_in_mem(inc);
+            }
+            if !to_remove.is_empty() {
+                let remove_set: HashSet<&str> = to_remove.iter().map(String::as_str).collect();
+                self.events.retain(|e| !remove_set.contains(e.id.as_str()));
+                let mut todos_touched = false;
+                for todo in &mut self.todos {
+                    if todo
+                        .scheduled_event_id
+                        .as_deref()
+                        .is_some_and(|id| remove_set.contains(id))
+                    {
+                        todo.scheduled_event_id = None;
+                        let _ = self.store.upsert_todo(todo);
+                        todos_touched = true;
+                    }
+                }
+                if todos_touched {
+                    self.bump_todos_rev();
+                }
+                if self
+                    .agenda_peek
+                    .as_ref()
+                    .is_some_and(|(pid, _)| remove_set.contains(pid.as_str()))
+                {
+                    self.agenda_peek = None;
+                }
+                if self
+                    .draft
+                    .as_ref()
+                    .and_then(|d| d.id.as_deref())
+                    .is_some_and(|id| remove_set.contains(id))
+                {
+                    self.draft = None;
+                }
+                if self
+                    .focus_spotlight
+                    .as_ref()
+                    .is_some_and(|(sid, _, _)| remove_set.contains(sid.as_str()))
+                {
+                    self.focus_spotlight = None;
+                }
+                self.bump_events_rev();
             }
         }
 
@@ -4002,6 +4266,7 @@ impl Day0App {
                                 slot.external_source = Some(src);
                                 slot.external_id = Some(remote_id);
                                 let _ = this.store.upsert_event(slot);
+                                this.bump_events_rev();
                             }
                         }
                         this.google_sync.error = None;
@@ -4038,6 +4303,7 @@ impl Day0App {
                                 slot.external_source = Some(src);
                                 slot.external_id = Some(resource_href);
                                 let _ = this.store.upsert_event(slot);
+                                this.bump_events_rev();
                             }
                         }
                         this.icloud_sync.error = None;
@@ -4298,11 +4564,16 @@ impl Day0App {
         let next_color = c.color;
         self.store.save_icloud_config(&self.icloud_cfg);
         let source = format!("icloud:{cal_href}");
+        let mut updated = Vec::new();
         for ev in &mut self.events {
             if ev.external_source.as_deref() == Some(source.as_str()) {
                 ev.color = next_color;
-                let _ = self.store.upsert_event(ev);
+                updated.push(ev.clone());
             }
+        }
+        if !updated.is_empty() {
+            let _ = self.store.apply_event_batch(&updated, &[]);
+            self.bump_events_rev();
         }
         cx.notify();
     }
@@ -4396,11 +4667,16 @@ impl Day0App {
         let next_color = f.color;
         self.store.save_google_config(&self.google_cfg);
         let source = format!("ics:{feed_id}");
+        let mut updated = Vec::new();
         for ev in &mut self.events {
             if ev.external_source.as_deref() == Some(source.as_str()) {
                 ev.color = next_color;
-                let _ = self.store.upsert_event(ev);
+                updated.push(ev.clone());
             }
+        }
+        if !updated.is_empty() {
+            let _ = self.store.apply_event_batch(&updated, &[]);
+            self.bump_events_rev();
         }
         cx.notify();
     }
@@ -4610,6 +4886,9 @@ impl Day0App {
             let prev_lang = self.prefs.lang;
             self.events = self.store.load_events();
             self.todos = self.store.load_todos();
+            self.bump_events_rev();
+            self.bump_todos_rev();
+            self.last_backup_data_rev = self.data_rev();
             let mut next_prefs = self.store.load_prefs();
             if !next_prefs.screen_time_enabled {
                 if next_prefs.view_mode == ViewMode::ScreenTime {
@@ -4922,6 +5201,9 @@ impl Day0App {
                 self.backup_runtime.busy = false;
                 self.events = self.store.load_events();
                 self.todos = self.store.load_todos();
+                self.bump_events_rev();
+                self.bump_todos_rev();
+                self.last_backup_data_rev = self.data_rev();
                 if mode == RestoreMode::Replace {
                     let prev_lang = self.prefs.lang;
                     let mut next_prefs = self.store.load_prefs();
@@ -5150,16 +5432,21 @@ impl Day0App {
         }
         self.sync_backup_server_inputs(cx);
         let now_ts = chrono::Utc::now().timestamp();
-        let fp = compute_data_fingerprint(&self.events, &self.todos);
+        let cur_data_rev = self.data_rev();
         let is_first_baseline = self.backup_cfg.last_local_backup_ts <= 0
             && (!self.events.is_empty() || !self.todos.is_empty());
         if !is_first_baseline {
-            if fp == self.backup_runtime.last_fingerprint {
+            if cur_data_rev == self.last_backup_data_rev {
                 return;
             }
             if now_ts - self.backup_cfg.last_local_backup_ts < self.backup_cfg.interval.secs() {
                 return;
             }
+        }
+        let fp = compute_data_fingerprint(&self.events, &self.todos);
+        if !is_first_baseline && fp == self.backup_runtime.last_fingerprint {
+            self.last_backup_data_rev = cur_data_rev;
+            return;
         }
 
         self.backup_runtime.busy = true;
@@ -5206,6 +5493,7 @@ impl Day0App {
                 if let Ok((snapshots, done_ts, remote_res)) = res {
                     this.backup_runtime.local_snapshots = snapshots;
                     this.backup_runtime.last_fingerprint = fp;
+                    this.last_backup_data_rev = cur_data_rev;
                     this.backup_cfg.last_local_backup_ts = done_ts;
                     if let Some(rr) = remote_res {
                         match rr {
@@ -5466,6 +5754,8 @@ impl Day0App {
         }
         let txt = UiText::of(self.prefs.lang);
         let loc_label = UiText::localize_action(self.prefs.lang, label);
+        self.bump_events_rev();
+        self.bump_todos_rev();
         self.flash_hint(format!("{}{loc_label}", txt.hint_undone_prefix), cx);
     }
 
@@ -5566,6 +5856,8 @@ impl Day0App {
         }
         let txt = UiText::of(self.prefs.lang);
         let loc_label = UiText::localize_action(self.prefs.lang, label);
+        self.bump_events_rev();
+        self.bump_todos_rev();
         self.flash_hint(format!("{}{loc_label}", txt.hint_redone_prefix), cx);
     }
 
@@ -5577,11 +5869,13 @@ impl Day0App {
             if let Some(tid) = ev.todo_id.clone() {
                 linked_todo = Some((tid, ev.completed));
             }
+            self.bump_events_rev();
         }
         if let Some((tid, done)) = linked_todo {
             if let Some(todo) = self.todos.iter_mut().find(|t| t.id == tid) {
                 todo.completed = done;
                 let _ = self.store.upsert_todo(todo);
+                self.bump_todos_rev();
             }
         }
         cx.notify();
@@ -5604,6 +5898,7 @@ impl Day0App {
         if self.store.upsert_todo(&todo).is_ok() {
             let tid = todo.id.clone();
             self.todos.insert(0, todo);
+            self.bump_todos_rev();
             self.todo_arrival = Some((tid, Instant::now()));
             self.flash_hint(UiText::of(self.prefs.lang).hint_added_todo, cx);
         }
@@ -5675,9 +5970,11 @@ impl Day0App {
                 }
                 let _ = self.store.upsert_event(ev);
                 let pushed = ev.clone();
+                self.bump_events_rev();
                 self.push_event_to_google_if_connected(pushed, cx);
             }
         }
+        self.bump_todos_rev();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -5701,6 +5998,7 @@ impl Day0App {
             todo.color = color;
             let _ = self.store.upsert_todo(todo);
             linked_ev = todo.scheduled_event_id.clone();
+            self.bump_todos_rev();
         }
         if let Some(ev_id) = linked_ev {
             let mut pushed = None;
@@ -5708,6 +6006,7 @@ impl Day0App {
                 ev.color = color;
                 let _ = self.store.upsert_event(ev);
                 pushed = Some(ev.clone());
+                self.bump_events_rev();
             }
             if let Some(ev) = pushed {
                 self.push_event_to_google_if_connected(ev, cx);
@@ -5725,6 +6024,7 @@ impl Day0App {
         if let Some(todo) = self.todos.iter_mut().find(|t| t.id == todo_id) {
             todo.due_date = due_date;
             let _ = self.store.upsert_todo(todo);
+            self.bump_todos_rev();
         }
         cx.notify();
     }
@@ -5828,11 +6128,13 @@ impl Day0App {
             if let Some(ev_id) = todo.scheduled_event_id.clone() {
                 linked_ev = Some((ev_id, todo.completed));
             }
+            self.bump_todos_rev();
         }
         if let Some((ev_id, done)) = linked_ev {
             if let Some(ev) = self.events.iter_mut().find(|e| e.id == ev_id) {
                 ev.completed = done;
                 let _ = self.store.upsert_event(ev);
+                self.bump_events_rev();
             }
         }
         cx.notify();
@@ -5845,6 +6147,7 @@ impl Day0App {
         };
         if self.store.delete_todo(todo_id).is_ok() {
             self.todos.retain(|t| t.id != todo_id);
+            self.bump_todos_rev();
             if self.editing_todo_id.as_deref() == Some(todo_id) {
                 self.editing_todo_id = None;
             }
@@ -5853,6 +6156,7 @@ impl Day0App {
                 if let Some(ev) = self.events.iter().find(|e| e.id == ev_id).cloned() {
                     if self.store.delete_event(ev_id).is_ok() {
                         self.events.retain(|e| e.id != ev_id);
+                        self.bump_events_rev();
                         if self
                             .agenda_peek
                             .as_ref()
@@ -5895,12 +6199,14 @@ impl Day0App {
             if let Some(slot) = self.todos.iter_mut().find(|t| t.id == todo_id) {
                 slot.scheduled_event_id = None;
                 let _ = self.store.upsert_todo(slot);
+                self.bump_todos_rev();
             }
             cx.notify();
             return;
         };
         if self.store.delete_event(&ev_id).is_ok() {
             self.events.retain(|e| e.id != ev_id);
+            self.bump_events_rev();
             if self
                 .agenda_peek
                 .as_ref()
@@ -5921,6 +6227,7 @@ impl Day0App {
             let _ = self.store.upsert_todo(&todo_after);
             if let Some(slot) = self.todos.iter_mut().find(|t| t.id == todo_id) {
                 *slot = todo_after.clone();
+                self.bump_todos_rev();
             }
             self.delete_event_from_google_if_connected(&removed_event, cx);
             self.history.push(UndoAction::UnscheduleTodo {
@@ -5962,6 +6269,7 @@ impl Day0App {
             let mut removed_event = None;
             if !is_recurring && self.store.delete_event(&ev.id).is_ok() {
                 self.events.retain(|e| e.id != ev.id);
+                self.bump_events_rev();
                 if self
                     .agenda_peek
                     .as_ref()
@@ -5982,6 +6290,7 @@ impl Day0App {
             }
             let new_tid = created_todo.id.clone();
             self.todos.insert(0, created_todo.clone());
+            self.bump_todos_rev();
             self.todo_arrival = Some((new_tid, Instant::now()));
             self.history.push(UndoAction::ConvertEventToTodo {
                 label: if is_recurring { "复制为待办" } else { "转为待办" },
@@ -6099,6 +6408,8 @@ impl Day0App {
                 *slot = todo_after.clone();
             }
             self.events.push(ev.clone());
+            self.bump_events_rev();
+            self.bump_todos_rev();
             self.push_event_to_google_if_connected(ev.clone(), cx);
             self.history.push(UndoAction::ScheduleTodo {
                 label: "排入日程",
@@ -6137,8 +6448,11 @@ impl Day0App {
             self.wheel_pan_px = 0.0;
             self.pan_settle = None;
         }
+        let need_autoscroll = session.supports_edge_autoscroll();
         self.drag = Some(session);
-        self.ensure_autoscroll_loop(cx);
+        if need_autoscroll {
+            self.ensure_autoscroll_loop(cx);
+        }
         cx.notify();
     }
 
@@ -6516,24 +6830,38 @@ impl Day0App {
                 self.drag.as_ref().map(|s| &s.kind),
                 Some(DragKind::ScheduleTodo { .. })
             );
-        let events_snapshot_for_slot = if need_month_slot {
-            self.events.clone()
+        let events_rev = self.events_rev;
+        let cached_month_slot = self.month_drag_slot_cache;
+        let mut next_month_slot_cache: Option<(NaiveDate, u64, u16)> = None;
+        let precomputed_month_slot = if need_month_slot {
+            self.drag
+                .as_ref()
+                .filter(|s| s.active)
+                .and_then(|s| project_month_day(s.current_pos))
+                .map(|day| {
+                    if let Some((cd, cr, cslot)) = cached_month_slot {
+                        if cd == day && cr == events_rev {
+                            return (day, cslot);
+                        }
+                    }
+                    let existing = layout_day_timed(&self.events, day, false);
+                    let mut candidate = 9 * 60u16;
+                    let mut chosen = 9 * 60u16;
+                    while candidate + 60 <= 23 * 60 {
+                        let clash = existing
+                            .iter()
+                            .any(|b| b.start_min < candidate + 60 && b.end_min > candidate);
+                        if !clash {
+                            chosen = candidate;
+                            break;
+                        }
+                        candidate += 30;
+                    }
+                    next_month_slot_cache = Some((day, events_rev, chosen));
+                    (day, chosen)
+                })
         } else {
-            Vec::new()
-        };
-        let find_month_free_slot = |day: NaiveDate| -> u16 {
-            let existing = layout_day_timed(&events_snapshot_for_slot, day, false);
-            let mut candidate = 9 * 60u16;
-            while candidate + 60 <= 23 * 60 {
-                let clash = existing
-                    .iter()
-                    .any(|b| b.start_min < candidate + 60 && b.end_min > candidate);
-                if !clash {
-                    return candidate;
-                }
-                candidate += 30;
-            }
-            9 * 60
+            None
         };
 
         let day_end_mins = self.prefs.day_end_mins();
@@ -6654,7 +6982,7 @@ impl Day0App {
             }
             DragKind::ScheduleTodo { hover_slot, .. } => {
                 if self.prefs.view_mode == ViewMode::Month {
-                    *hover_slot = project_month_day(pos).map(|d| (d, find_month_free_slot(d)));
+                    *hover_slot = precomputed_month_slot;
                 } else {
                     let inside_grid = pos.x >= content.origin.x
                         && pos.x <= content.origin.x + content.size.width
@@ -6703,12 +7031,57 @@ impl Day0App {
                 }
             }
         }
+        if let Some(c) = next_month_slot_cache {
+            self.month_drag_slot_cache = Some(c);
+        }
         if let Some((next_anchor, next_sel)) = pan_anchor_update {
             self.anchor_date = next_anchor;
             self.selected_date = next_sel;
             self.mini_month =
                 NaiveDate::from_ymd_opt(next_anchor.year(), next_anchor.month(), 1)
                     .unwrap_or(next_anchor);
+        }
+    }
+
+    fn drag_snap_signature(session: &DragSession) -> Option<(i32, i32, i32, bool)> {
+        match &session.kind {
+            DragKind::MoveEvent {
+                target_date,
+                target_start_min,
+                target_end_min,
+                hover_todo_drawer,
+                ..
+            } if !*hover_todo_drawer => Some((
+                target_date.num_days_from_ce(),
+                *target_start_min as i32,
+                *target_end_min as i32,
+                false,
+            )),
+            DragKind::ResizeTop {
+                target_start_min, ..
+            } => Some((*target_start_min as i32, 0, 0, false)),
+            DragKind::ResizePrep {
+                target_prep_mins, ..
+            } => Some((*target_prep_mins as i32, 0, 0, false)),
+            DragKind::ResizeBottom { target_end_min, .. } => {
+                Some((*target_end_min as i32, 0, 0, false))
+            }
+            DragKind::CreateTimed { current_min, .. } => Some((*current_min as i32, 0, 0, false)),
+            DragKind::MoveAllDay {
+                target_start_date,
+                target_end_date,
+                hover_todo_drawer,
+                ..
+            } if !*hover_todo_drawer => Some((
+                target_start_date.num_days_from_ce(),
+                target_end_date.num_days_from_ce(),
+                0,
+                false,
+            )),
+            DragKind::ResizeAllDayRight {
+                target_end_date, ..
+            } => Some((target_end_date.num_days_from_ce(), 0, 0, false)),
+            _ => None,
         }
     }
 
@@ -6735,10 +7108,19 @@ impl Day0App {
             cx.notify();
             return;
         }
+        let was_active = session.active;
+        let prev_sig = if was_active {
+            Self::drag_snap_signature(session)
+        } else {
+            None
+        };
         session.update_pointer(ev.position, ev.modifiers.alt);
         if session.active {
             self.reproject_drag_target();
-            cx.notify();
+            let next_sig = self.drag.as_ref().and_then(Self::drag_snap_signature);
+            if !was_active || prev_sig.is_none() || next_sig.is_none() || prev_sig != next_sig {
+                cx.notify();
+            }
         }
     }
 
@@ -7005,6 +7387,10 @@ impl Day0App {
                 self.close_draft(window, cx);
                 return;
             }
+            if self.updater.modal_open {
+                self.close_update_modal(cx);
+                return;
+            }
             if self.prefs_window_open {
                 self.close_settings_window(window, cx);
                 return;
@@ -7077,7 +7463,8 @@ impl Day0App {
             return;
         }
 
-        let modal_blocking = self.prefs_window_open
+        let modal_blocking = self.updater.modal_open
+            || self.prefs_window_open
             || self.settings_open
             || self.view_menu_open
             || self.lang_reel_open
@@ -7928,6 +8315,7 @@ impl Day0App {
 
     fn render_sub_header(
         &self,
+        surface_x: f32,
         avail_w: f32,
         nav_kick: (f32, f32, f32, f32),
         pal: Day0Palette,
@@ -8145,7 +8533,6 @@ impl Day0App {
                     ),
             );
 
-        let sub_win_w = f32::from(window.viewport_size().width).max(600.0);
         let sub_reduce = cx.reduce_motion();
         let sub_dark = self.prefs.dark_mode;
         let title_order_val: i32 = match self.prefs.view_mode {
@@ -8185,9 +8572,9 @@ impl Day0App {
             .bg(if is_glass { g.chrome_bg } else { pal.bg_window })
             .when(is_glass, |el| {
                 el.child(render_glass_ambient_layer(
-                    0.0,
+                    surface_x,
                     34.0,
-                    sub_win_w,
+                    avail_w,
                     58.0,
                     0.0,
                     44.0,
@@ -8965,6 +9352,17 @@ impl Render for Day0App {
             window,
             cx,
         );
+        let update_open_t = spring(
+            "day0-update-modal-open",
+            if self.updater.modal_open {
+                1.0_f32
+            } else {
+                0.0_f32
+            },
+            UPDATE_MODAL_SPRING,
+            window,
+            cx,
+        );
         let st_popover_open_t = spring(
             "day0-st-popover-open",
             if self.screen_time.inspected.is_some() {
@@ -9062,6 +9460,21 @@ impl Render for Day0App {
 
         let avail_w = (win_w - left_w - right_w).max(320.0);
 
+        // 全屏不透明新手引导开启（且未进入收尾透出动画）时短路跳过背后隐藏主视图，消除 60–144 FPS 无用全量布局
+        if self.onboarding_open && self.onboarding_closing_at.is_none() {
+            let onboarding_overlay = self.render_onboarding_overlay(pal, window, cx);
+            return div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(pal.bg_window)
+                .text_color(pal.text_primary)
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(Self::on_key_down))
+                .when_some(onboarding_overlay, |el, ob| el.child(ob));
+        }
+
         // 先求值主画布，确保 glass_blobs 填充本帧精确卡片坐标，再构建侧栏与浮层（0 帧延迟）
         if is_glass {
             self.glass_blobs.borrow_mut().clear();
@@ -9137,7 +9550,7 @@ impl Render for Day0App {
             )
             .child(self.render_title_bar(settings_open_t, left_w, right_w, pal, window, cx))
             .when(!is_glass, |el| {
-                el.child(self.render_sub_header(win_w, nav_kick, pal, window, cx))
+                el.child(self.render_sub_header(0.0, win_w, nav_kick, pal, window, cx))
             })
             .child(
                 h_flex()
@@ -9152,7 +9565,7 @@ impl Render for Day0App {
                             .min_w_0()
                             .h_full()
                             .bg(pal.bg_window)
-                            .child(self.render_sub_header(avail_w, nav_kick, pal, window, cx))
+                            .child(self.render_sub_header(left_w, avail_w, nav_kick, pal, window, cx))
                             .child(
                                 div()
                                     .flex_1()
@@ -9225,6 +9638,9 @@ impl Render for Day0App {
             })
             .when(self.prefs_window_open || prefs_open_t > 0.03, |el| {
                 el.child(self.render_settings_window(prefs_open_t, pal, window, cx))
+            })
+            .when(self.updater.modal_open || update_open_t > 0.03, |el| {
+                el.child(self.render_update_modal(update_open_t, pal, window, cx))
             })
             .when_some(todo_ghost, |el, ghost| el.child(ghost))
             .when_some(month_drag_ghost, |el, ghost| el.child(ghost))

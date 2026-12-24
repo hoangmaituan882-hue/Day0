@@ -1,14 +1,51 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod kit;
 mod palette;
 mod ui;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use gpui::{AppContext, Bounds, QuitMode, WindowBounds, WindowOptions, px, size};
-use gpui_component::{Root, TitleBar};
 
 use crate::assets::Day0Assets;
+use crate::kit::TitleBar;
 use crate::ui::app::Day0App;
+
+/// 主动紧缩进程堆并向系统交还冷启动着色器编译期（如 NVIDIA `nvgpucomp64.dll`）遗留的一次性工作集页面。
+#[cfg(target_os = "windows")]
+pub fn trim_process_memory() {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessHeap() -> *mut c_void;
+        fn HeapCompact(h_heap: *mut c_void, dw_flags: u32) -> usize;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessWorkingSetSize(
+            h_process: *mut c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
+        }
+        let handle = GetCurrentProcess();
+        if !handle.is_null() {
+            let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn trim_process_memory() {}
 
 fn main() {
     #[cfg(target_os = "windows")]
@@ -16,13 +53,13 @@ fn main() {
         Some(guard) => guard,
         None => return,
     };
+    ui::updater::cleanup_stale_update_artifacts();
 
     let app = gpui_platform::application()
         .with_assets(Day0Assets)
         .with_quit_mode(QuitMode::LastWindowClosed);
 
     app.run(move |cx| {
-        gpui_component::init(cx);
         cx.activate(true);
 
         let bounds = Bounds::centered(None, size(px(1260.0), px(820.0)), cx);
@@ -34,14 +71,48 @@ fn main() {
 
         let opening = cx.open_window(options, |window, cx| {
             window.set_window_title("Day0");
-            let view = cx.new(|cx| Day0App::new(window, cx));
-            cx.new(|cx| Root::new(view, window, cx))
+            cx.new(|cx| Day0App::new(window, cx))
         });
 
         cx.spawn(async move |cx| {
-            if let Err(err) = opening.await {
-                eprintln!("Day0 打开窗口失败：{err}");
-                cx.update(|cx| cx.quit());
+            match opening.await {
+                Ok(window_handle) => {
+                    // 窗口失焦后延迟 5s 自动紧缩工作集（若 5s 内重新聚焦则借递增代次立即取消，零交互卡顿）
+                    let idle_trim_gen = Arc::new(AtomicU64::new(0));
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        cx.observe_window_activation(window, move |_, window, cx| {
+                            let ticket = idle_trim_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                            if !window.is_window_active() {
+                                let gen_ref = Arc::clone(&idle_trim_gen);
+                                cx.spawn(async move |_, cx| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_secs(5))
+                                        .await;
+                                    if gen_ref.load(Ordering::Acquire) != ticket {
+                                        return;
+                                    }
+                                    let still_inactive = window_handle
+                                        .update(cx, |_, window, _| !window.is_window_active())
+                                        .unwrap_or(false);
+                                    if still_inactive && gen_ref.load(Ordering::Acquire) == ticket {
+                                        trim_process_memory();
+                                    }
+                                })
+                                .detach();
+                            }
+                        })
+                        .detach();
+                    });
+
+                    cx.background_executor()
+                        .timer(Duration::from_millis(2500))
+                        .await;
+                    trim_process_memory();
+                }
+                Err(err) => {
+                    eprintln!("Day0 打开窗口失败：{err}");
+                    cx.update(|cx| cx.quit());
+                }
             }
         })
         .detach();

@@ -8,4 +8,5 @@ pub mod model;
 pub mod nlp;
 pub mod screen_time;
 pub mod storage;
+pub mod updater;
 pub mod weather;

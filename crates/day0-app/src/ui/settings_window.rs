@@ -3,8 +3,8 @@ use gpui::{
     MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, div, img,
     prelude::FluentBuilder, px, relative, rgb,
 };
-use gpui_base::spring;
-use gpui_component::{Icon, Sizable, StyledExt, h_flex, input::Input, scroll::ScrollableElement, v_flex};
+use crate::kit::spring;
+use crate::kit::{Icon, Sizable, StyledExt, h_flex, input::Input, scroll::ScrollableElement, v_flex};
 use gpui_kit_assets::IconName;
 
 use day0_core::backup::{BackupInterval, RestoreMode};
@@ -22,6 +22,7 @@ use crate::ui::glass::{
 };
 use crate::ui::i18n::UiText;
 use crate::ui::motion::{SPRING_CONTROL, SPRING_REEL, cascade_in, smoothstep};
+use crate::ui::updater::UpdateStatus;
 
 const WIN_W: f32 = 592.0;
 const LABEL_COL_W: f32 = 114.0;
@@ -118,116 +119,8 @@ impl Day0App {
             window,
             cx,
         );
-        let lang_slide = spring(
-            "day0-prefs-lang-slide",
-            if lang == AppLang::Ja { 1.0_f32 } else { 0.0_f32 },
-            SPRING_CONTROL,
-            window,
-            cx,
-        );
-        let view_slide = spring(
-            "day0-prefs-view-slide",
-            match self.prefs.view_mode {
-                ViewMode::Grid | ViewMode::Month | ViewMode::Year => 0.0_f32,
-                ViewMode::Agenda => 1.0_f32,
-                ViewMode::ScreenTime => 2.0_f32,
-            },
-            SPRING_CONTROL,
-            window,
-            cx,
-        );
-        let theme_slide = spring(
-            "day0-prefs-theme-slide",
-            if dark { 1.0_f32 } else { 0.0_f32 },
-            SPRING_CONTROL,
-            window,
-            cx,
-        );
         let is_glass = self.is_glass();
         let g = pal.glass(dark);
-        let ui_theme_slide = spring(
-            "day0-prefs-ui-theme-slide",
-            if is_glass { 1.0_f32 } else { 0.0_f32 },
-            SPRING_CONTROL,
-            window,
-            cx,
-        );
-        let density_slide = spring(
-            "day0-prefs-density-slide",
-            self.current_density_index() as f32,
-            SPRING_CONTROL,
-            window,
-            cx,
-        );
-        let corners_slide = spring(
-            "day0-prefs-corners-slide",
-            if self.prefs.sharp_card_corners {
-                1.0_f32
-            } else {
-                0.0_f32
-            },
-            SPRING_CONTROL,
-            window,
-            cx,
-        );
-        let card_time_slide = spring(
-            "day0-prefs-card-time-slide",
-            if self.prefs.card_time_at_bottom {
-                1.0_f32
-            } else {
-                0.0_f32
-            },
-            SPRING_CONTROL,
-            window,
-            cx,
-        );
-        let sync_provider_slide = spring(
-            "day0-prefs-sync-provider-slide",
-            if self.sync_provider_tab == 1 {
-                1.0_f32
-            } else {
-                0.0_f32
-            },
-            SPRING_CONTROL,
-            window,
-            cx,
-        );
-        let month_time_slide = spring(
-            "day0-prefs-month-time-slide",
-            if self.prefs.month_time_after_title {
-                1.0_f32
-            } else {
-                0.0_f32
-            },
-            SPRING_CONTROL,
-            window,
-            cx,
-        );
-        let grid_step_slide = spring(
-            "day0-prefs-grid-step-slide",
-            self.prefs.grid_scroll_step.index() as f32,
-            SPRING_CONTROL,
-            window,
-            cx,
-        );
-        let backup_interval_slide = spring(
-            "day0-prefs-backup-interval-slide",
-            self.backup_cfg.interval.index() as f32,
-            SPRING_CONTROL,
-            window,
-            cx,
-        );
-        let backup_server_slide = spring(
-            "day0-prefs-backup-server-slide",
-            if self.backup_cfg.server_enabled {
-                1.0_f32
-            } else {
-                0.0_f32
-            },
-            SPRING_CONTROL,
-            window,
-            cx,
-        );
 
         let is_open = self.prefs_window_open;
         let win_size = window.viewport_size();
@@ -339,60 +232,177 @@ impl Day0App {
         };
         let accent = pal.today_badge_bg;
 
+        // 仅按当前激活标签按需驱动对应分段弹簧，避免每帧空跑非活跃标签的 12 组弹簧状态机
         let body_content = match active_tab {
             SettingsTab::General => {
+                let lang_slide = spring(
+                    "day0-prefs-lang-slide",
+                    if lang == AppLang::Ja { 1.0_f32 } else { 0.0_f32 },
+                    SPRING_CONTROL,
+                    window,
+                    cx,
+                );
                 self.render_tab_general(lang_slide, pill_bg, thumb_bg, tab_elapsed, txt, pal, cx)
             }
-            SettingsTab::Calendar => self.render_tab_calendar(
-                view_slide,
-                month_time_slide,
-                grid_step_slide,
-                pill_bg,
-                thumb_bg,
-                accent,
-                tab_elapsed,
-                txt,
-                pal,
-                cx,
-            ),
+            SettingsTab::Calendar => {
+                let view_slide = spring(
+                    "day0-prefs-view-slide",
+                    match self.prefs.view_mode {
+                        ViewMode::Grid | ViewMode::Month | ViewMode::Year => 0.0_f32,
+                        ViewMode::Agenda => 1.0_f32,
+                        ViewMode::ScreenTime => 2.0_f32,
+                    },
+                    SPRING_CONTROL,
+                    window,
+                    cx,
+                );
+                let month_time_slide = spring(
+                    "day0-prefs-month-time-slide",
+                    if self.prefs.month_time_after_title {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    },
+                    SPRING_CONTROL,
+                    window,
+                    cx,
+                );
+                let grid_step_slide = spring(
+                    "day0-prefs-grid-step-slide",
+                    self.prefs.grid_scroll_step.index() as f32,
+                    SPRING_CONTROL,
+                    window,
+                    cx,
+                );
+                self.render_tab_calendar(
+                    view_slide,
+                    month_time_slide,
+                    grid_step_slide,
+                    pill_bg,
+                    thumb_bg,
+                    accent,
+                    tab_elapsed,
+                    txt,
+                    pal,
+                    cx,
+                )
+            }
             SettingsTab::Privacy => {
                 self.render_tab_privacy(accent, tab_elapsed, txt, pal, cx)
             }
-            SettingsTab::Appearance => self.render_tab_appearance(
-                theme_slide,
-                ui_theme_slide,
-                density_slide,
-                corners_slide,
-                card_time_slide,
-                pill_bg,
-                thumb_bg,
-                accent,
-                tab_elapsed,
-                txt,
-                pal,
-                cx,
-            ),
-            SettingsTab::Sync => self.render_tab_sync(
-                sync_provider_slide,
-                pill_bg,
-                thumb_bg,
-                accent,
-                tab_elapsed,
-                txt,
-                pal,
-                cx,
-            ),
-            SettingsTab::Data => self.render_tab_data(
-                backup_interval_slide,
-                backup_server_slide,
-                pill_bg,
-                thumb_bg,
-                accent,
-                tab_elapsed,
-                txt,
-                pal,
-                cx,
-            ),
+            SettingsTab::Appearance => {
+                let theme_slide = spring(
+                    "day0-prefs-theme-slide",
+                    if dark { 1.0_f32 } else { 0.0_f32 },
+                    SPRING_CONTROL,
+                    window,
+                    cx,
+                );
+                let ui_theme_slide = spring(
+                    "day0-prefs-ui-theme-slide",
+                    if is_glass { 1.0_f32 } else { 0.0_f32 },
+                    SPRING_CONTROL,
+                    window,
+                    cx,
+                );
+                let density_slide = spring(
+                    "day0-prefs-density-slide",
+                    self.current_density_index() as f32,
+                    SPRING_CONTROL,
+                    window,
+                    cx,
+                );
+                let corners_slide = spring(
+                    "day0-prefs-corners-slide",
+                    if self.prefs.sharp_card_corners {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    },
+                    SPRING_CONTROL,
+                    window,
+                    cx,
+                );
+                let card_time_slide = spring(
+                    "day0-prefs-card-time-slide",
+                    if self.prefs.card_time_at_bottom {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    },
+                    SPRING_CONTROL,
+                    window,
+                    cx,
+                );
+                self.render_tab_appearance(
+                    theme_slide,
+                    ui_theme_slide,
+                    density_slide,
+                    corners_slide,
+                    card_time_slide,
+                    pill_bg,
+                    thumb_bg,
+                    accent,
+                    tab_elapsed,
+                    txt,
+                    pal,
+                    cx,
+                )
+            }
+            SettingsTab::Sync => {
+                let sync_provider_slide = spring(
+                    "day0-prefs-sync-provider-slide",
+                    if self.sync_provider_tab == 1 {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    },
+                    SPRING_CONTROL,
+                    window,
+                    cx,
+                );
+                self.render_tab_sync(
+                    sync_provider_slide,
+                    pill_bg,
+                    thumb_bg,
+                    accent,
+                    tab_elapsed,
+                    txt,
+                    pal,
+                    cx,
+                )
+            }
+            SettingsTab::Data => {
+                let backup_interval_slide = spring(
+                    "day0-prefs-backup-interval-slide",
+                    self.backup_cfg.interval.index() as f32,
+                    SPRING_CONTROL,
+                    window,
+                    cx,
+                );
+                let backup_server_slide = spring(
+                    "day0-prefs-backup-server-slide",
+                    if self.backup_cfg.server_enabled {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    },
+                    SPRING_CONTROL,
+                    window,
+                    cx,
+                );
+                self.render_tab_data(
+                    backup_interval_slide,
+                    backup_server_slide,
+                    pill_bg,
+                    thumb_bg,
+                    accent,
+                    tab_elapsed,
+                    txt,
+                    pal,
+                    cx,
+                )
+            }
             SettingsTab::About => self.render_tab_about(pill_bg, accent, tab_elapsed, txt, pal, cx),
         };
 
@@ -581,6 +591,10 @@ impl Day0App {
                                         })
                                         .children(SettingsTab::ALL.into_iter().map(|tab| {
                                             let selected = tab == active_tab;
+                                            let has_update_dot = tab == SettingsTab::About
+                                                && self.updater.has_unskipped_update(
+                                                    &self.prefs.skipped_update_version,
+                                                );
                                             let fg = if selected {
                                                 accent
                                             } else {
@@ -602,9 +616,28 @@ impl Day0App {
                                                     this.select_settings_tab(tab, cx);
                                                 }))
                                                 .child(
-                                                    Icon::new(tab.icon())
-                                                        .size(px(20.0))
-                                                        .text_color(fg),
+                                                    div()
+                                                        .relative()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            Icon::new(tab.icon())
+                                                                .size(px(20.0))
+                                                                .text_color(fg),
+                                                        )
+                                                        .when(has_update_dot, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .top(px(-2.0))
+                                                                    .right(px(-3.0))
+                                                                    .w(px(6.5))
+                                                                    .h(px(6.5))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(accent),
+                                                            )
+                                                        }),
                                                 )
                                                 .child(
                                                     div()
@@ -3723,14 +3756,49 @@ impl Day0App {
         let dark = self.prefs.dark_mode;
         let reduce = cx.reduce_motion();
         let (h_y, h_o) = cascade_in(elapsed, 0, 0.032, 8.0, reduce);
-        let (g_y, g_o) = cascade_in(elapsed, 1, 0.040, 10.0, reduce);
-        let (f_y, f_o) = cascade_in(elapsed, 2, 0.044, 8.0, reduce);
+        let (u_y, u_o) = cascade_in(elapsed, 1, 0.036, 9.0, reduce);
+        let (g_y, g_o) = cascade_in(elapsed, 2, 0.040, 10.0, reduce);
+        let (f_y, f_o) = cascade_in(elapsed, 3, 0.044, 8.0, reduce);
 
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));
         let card_border = if dark {
             gpui::white().alpha(0.08)
         } else {
             pal.border.alpha(0.85)
+        };
+
+        let (update_status_text, update_has_new, update_is_err) = match &self.updater.status {
+            UpdateStatus::Idle | UpdateStatus::UpToDate => (txt.update_up_to_date.to_string(), false, false),
+            UpdateStatus::Checking => (txt.update_checking.to_string(), false, false),
+            UpdateStatus::Available(info) => (
+                format!("{} v{}", txt.update_available_prefix, info.version),
+                true,
+                false,
+            ),
+            UpdateStatus::Downloading {
+                downloaded, total, ..
+            } => {
+                let s = if *total > 0 {
+                    let pct = ((*downloaded as f64 / *total as f64) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u32;
+                    format!("{} {pct}%", txt.update_downloading)
+                } else {
+                    format!("{}…", txt.update_downloading)
+                };
+                (s, true, false)
+            }
+            UpdateStatus::Installing { .. } => (txt.update_installing.to_string(), true, false),
+            UpdateStatus::Error(err) => (err.clone(), false, true),
+        };
+        let update_busy = self.updater.is_busy();
+        let auto_update_on = self.prefs.auto_check_updates;
+        let toggle_track_bg = if auto_update_on {
+            accent
+        } else if dark {
+            gpui::white().alpha(0.16)
+        } else {
+            gpui::black().alpha(0.14)
         };
 
         let feat_tile = |icon: IconName,
@@ -3845,6 +3913,191 @@ impl Day0App {
                             ),
                     ),
             )
+            // 1.5 软件更新与更新公告卡片
+            .child(
+                v_flex()
+                    .relative()
+                    .top(px(u_y))
+                    .opacity(u_o)
+                    .w_full()
+                    .px_3p5()
+                    .py_2p5()
+                    .rounded(px(11.0))
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(if update_has_new {
+                        accent.alpha(0.45)
+                    } else {
+                        card_border
+                    })
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded(px(999.0))
+                                            .flex_shrink_0()
+                                            .bg(if update_is_err {
+                                                rgb(0xEF4444).into()
+                                            } else if update_has_new {
+                                                accent
+                                            } else {
+                                                rgb(0x10B981).into()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(pal.text_primary)
+                                            .child(txt.update_section),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(11.5))
+                                            .text_color(if update_is_err {
+                                                rgb(if dark { 0xFCA5A5 } else { 0xDC2626 }).into()
+                                            } else if update_has_new {
+                                                accent
+                                            } else {
+                                                pal.text_secondary
+                                            })
+                                            .truncate()
+                                            .child(update_status_text),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id("prefs-about-release-notes")
+                                            .h(px(25.0))
+                                            .px_2p5()
+                                            .rounded(px(7.0))
+                                            .bg(if dark {
+                                                gpui::white().alpha(0.07)
+                                            } else {
+                                                gpui::black().alpha(0.045)
+                                            })
+                                            .hover(|s| s.bg(pal.bg_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .font_medium()
+                                            .text_color(pal.text_primary)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_update_modal(true, cx);
+                                            }))
+                                            .child(txt.update_notes_btn),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("prefs-about-check-update")
+                                            .h(px(25.0))
+                                            .px_2p5()
+                                            .rounded(px(7.0))
+                                            .bg(if update_has_new {
+                                                accent
+                                            } else {
+                                                accent.alpha(if dark { 0.18 } else { 0.11 })
+                                            })
+                                            .when(update_has_new || !update_busy, |el| {
+                                                el.hover(|s| {
+                                                    s.bg(if update_has_new {
+                                                        rgb(0xDC4F06).into()
+                                                    } else {
+                                                        accent.alpha(if dark { 0.26 } else { 0.17 })
+                                                    })
+                                                })
+                                                .cursor_pointer()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .font_semibold()
+                                            .text_color(if update_has_new {
+                                                gpui::white()
+                                            } else {
+                                                accent
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if update_has_new {
+                                                    this.open_update_modal(false, cx);
+                                                } else if !this.updater.is_busy() {
+                                                    this.check_for_updates(true, cx);
+                                                }
+                                            }))
+                                            .child(if update_has_new {
+                                                txt.update_now
+                                            } else if update_busy {
+                                                txt.update_checking
+                                            } else {
+                                                txt.update_check_btn
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pt_1p5()
+                            .border_t_1()
+                            .border_color(pal.grid_line)
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.text_secondary)
+                                    .child(txt.update_auto_check),
+                            )
+                            .child(
+                                div()
+                                    .id("prefs-about-auto-update-toggle")
+                                    .w(px(34.0))
+                                    .h(px(19.0))
+                                    .rounded(px(999.0))
+                                    .bg(toggle_track_bg)
+                                    .cursor_pointer()
+                                    .p(px(2.0))
+                                    .flex()
+                                    .items_center()
+                                    .when(auto_update_on, |el| el.justify_end())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.prefs.auto_check_updates =
+                                            !this.prefs.auto_check_updates;
+                                        this.store.save_prefs(&this.prefs);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(15.0))
+                                            .h(px(15.0))
+                                            .rounded(px(999.0))
+                                            .bg(gpui::white())
+                                            .shadow_xs(),
+                                    ),
+                            ),
+                    ),
+            )
             // 2. 2×2 核心特性速览卡片
             .child(
                 v_flex()
@@ -3939,4 +4192,4 @@ impl Day0App {
 }
 
 /// 暴露给 `Day0App::render()` 的统一设置窗口打开弹簧配置。
-pub(crate) const PREFS_OPEN_SPRING: gpui_base::Spring = SPRING_REEL;
+pub(crate) const PREFS_OPEN_SPRING: crate::kit::Spring = SPRING_REEL;

@@ -1,6 +1,6 @@
 [package]
 name = "day0"
-description = "Day0 — Minimalist pure-Rust GPU calendar & todo desktop workspace (GPUI + gpui-component)"
+description = "Day0 — Minimalist pure-Rust GPU calendar & todo desktop workspace (native GPUI)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,11 +9,9 @@ license.workspace = true
 day0-core = { path = "../day0-core" }
 chrono.workspace = true
 uuid.workspace = true
-gpui = "=0.3.0"
-gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
-gpui-base = { version = "1.1.0", default-features = false, features = ["gpui-pre"] }
-gpui-component = "1.1.0"
-gpui-kit-assets = { version = "1.1.0", default-features = false, features = ["bundled"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "windows-manifest"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+gpui-kit-assets = { version = "1.1.0", default-features = false, features = ["bundled", "gpui-pre"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"

@@ -5,8 +5,8 @@ use gpui::{
     PathBuilder, Pixels, StatefulInteractiveElement, Styled, Window, canvas, div, point,
     prelude::FluentBuilder, px, rgb,
 };
-use gpui_base::spring;
-use gpui_component::{Icon, StyledExt, h_flex, v_flex};
+use crate::kit::spring;
+use crate::kit::{Icon, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use day0_core::model::AppLang;

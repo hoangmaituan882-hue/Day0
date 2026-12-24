@@ -3,10 +3,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, FontWeight, Hsla, IntoElement, ParentElement, Styled, Window, div, px,
+    AnyElement, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div,
+    px,
 };
-use gpui_base::Spring;
-use gpui_component::h_flex;
+use crate::kit::Spring;
+use crate::kit::h_flex;
 
 /// Day0 统一物理弹簧与时序规范（复刻自 UI Library `CountryMenu` + Apple iOS 曲线）：
 /// - `SPRING_CONTROL` (320ms, damping 1.0)：对齐 `cubic-bezier(.32, .72, 0, 1)`，用于分段胶囊滑块、开关、小按钮变形、胶囊尺寸
@@ -140,11 +141,41 @@ struct NumericRollTrack {
 
 const ROLL_SLOT_SECS: f32 = 0.21;
 const ROLL_STAGGER_SECS: f32 = 0.015;
+const ASCII_PRINTABLE: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+/// 将常见单字符零分配映射为静态 `SharedString`，消除 `NumericRollBank` 逐字槽位每帧大量短字符串堆分配。
+#[inline]
+fn char_shared_str(ch: char) -> SharedString {
+    if ch.is_ascii() {
+        let b = ch as u8;
+        if (0x20..=0x7e).contains(&b) {
+            let i = (b - 0x20) as usize;
+            return SharedString::new_static(&ASCII_PRINTABLE[i..i + 1]);
+        }
+    }
+    match ch {
+        '–' => SharedString::new_static("–"),
+        '—' => SharedString::new_static("—"),
+        '·' => SharedString::new_static("·"),
+        '×' => SharedString::new_static("×"),
+        '年' => SharedString::new_static("年"),
+        '月' => SharedString::new_static("月"),
+        '日' => SharedString::new_static("日"),
+        '周' => SharedString::new_static("周"),
+        '天' => SharedString::new_static("天"),
+        '时' => SharedString::new_static("时"),
+        '分' => SharedString::new_static("分"),
+        '秒' => SharedString::new_static("秒"),
+        '時' => SharedString::new_static("時"),
+        '週' => SharedString::new_static("週"),
+        _ => SharedString::from(ch.to_string()),
+    }
+}
 
 /// 复刻 Apple SwiftUI `.contentTransition(.numericText())` 的逐位数字滚动引擎：
 /// - 相同位保持纹丝不动，仅发生变化的数字沿增减方向（上/下）错峰顺滑滚动；
 /// - 长度变化（如 `2h ↔ 2h 15m`）保留公共前缀不动，仅滚入/滚出差异尾段，配合外层弹簧宽幅丝滑伸缩；
-/// - 仅在 220ms 滚动期内请求动画帧，静止后自动收敛为单节点零 CPU 开销，严格遵守 `reduce_motion`。
+/// - 滚动态与静止态统一复用零分配 `char_cell` 逐字符槽位，保证停手 0px 位移、静止 0% CPU 开销，严格遵守 `reduce_motion`。
 #[derive(Default)]
 pub struct NumericRollBank {
     tracks: RefCell<HashMap<&'static str, NumericRollTrack>>,
@@ -170,7 +201,7 @@ impl NumericRollBank {
         window: &mut Window,
     ) -> AnyElement {
         let now = Instant::now();
-        let (prev_text, curr_text, elapsed_opt, dir) = {
+        let active_roll = {
             let mut map = self.tracks.borrow_mut();
             match map.get_mut(key) {
                 None => {
@@ -184,27 +215,38 @@ impl NumericRollBank {
                             direction: 1.0,
                         },
                     );
-                    (String::new(), text.to_string(), None, 1.0_f32)
+                    None
                 }
                 Some(tr) => {
                     if tr.curr_text != text {
-                        tr.prev_text = std::mem::replace(&mut tr.curr_text, text.to_string());
+                        tr.prev_text.clear();
+                        tr.prev_text.push_str(&tr.curr_text);
+                        tr.curr_text.clear();
+                        tr.curr_text.push_str(text);
                         tr.direction = if numeric_val >= tr.curr_val { 1.0 } else { -1.0 };
                         tr.curr_val = numeric_val;
                         tr.changed_at = if reduce_motion { None } else { Some(now) };
                     }
-                    let elapsed = tr.changed_at.map(|t| now.duration_since(t).as_secs_f32());
-                    (tr.prev_text.clone(), tr.curr_text.clone(), elapsed, tr.direction)
+                    if reduce_motion {
+                        tr.changed_at = None;
+                        None
+                    } else {
+                        tr.changed_at.map(|t| {
+                            (
+                                tr.prev_text.clone(),
+                                tr.curr_text.clone(),
+                                now.duration_since(t).as_secs_f32(),
+                                tr.direction,
+                            )
+                        })
+                    }
                 }
             }
         };
 
-        let Some(elapsed) = elapsed_opt else {
-            return Self::plain_node(&curr_text, font_size, line_height, weight, color);
+        let Some((prev_text, curr_text, elapsed, dir)) = active_roll else {
+            return Self::plain_node(text, font_size, line_height, weight, color);
         };
-        if reduce_motion {
-            return Self::plain_node(&curr_text, font_size, line_height, weight, color);
-        }
 
         let prev_chars: Vec<char> = prev_text.chars().collect();
         let curr_chars: Vec<char> = curr_text.chars().collect();
@@ -393,7 +435,7 @@ impl NumericRollBank {
             .line_height(px(line_height))
             .font_weight(weight)
             .text_color(color)
-            .child(ch.to_string())
+            .child(char_shared_str(ch))
             .into_any_element()
     }
 

@@ -713,6 +713,15 @@ pub struct AppPrefs {
     /// 按日期保存的用户右键标记图标（如出行日放 `"plane"`）
     #[serde(default)]
     pub day_icons: BTreeMap<NaiveDate, String>,
+    /// 启动后自动从 GitHub 检查新版本（默认开启，静默后台检查不阻塞启动）
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// 用户主动跳过的新版本号（如 `"1.1.0"`），自动检查时不再主动弹窗打扰
+    #[serde(default)]
+    pub skipped_update_version: String,
+    /// 用户最近一次已阅读的更新公告版本号（升级至新版本首次启动时自动弹出一次）
+    #[serde(default)]
+    pub last_seen_announcement_version: String,
 }
 
 impl AppPrefs {
@@ -779,6 +788,9 @@ impl Default for AppPrefs {
             weather_lat: default_weather_lat(),
             weather_lon: default_weather_lon(),
             day_icons: BTreeMap::new(),
+            auto_check_updates: true,
+            skipped_update_version: String::new(),
+            last_seen_announcement_version: String::new(),
         }
     }
 }

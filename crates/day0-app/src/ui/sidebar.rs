@@ -1,11 +1,12 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use chrono::{Datelike, Duration, NaiveDate};
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
-use gpui_component::{
+use crate::kit::{
     Icon, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,
@@ -42,28 +43,44 @@ impl Day0App {
         let first_of_month = self.mini_month;
         let first_wd = first_of_month.weekday().num_days_from_monday() as i64;
         let grid_start = first_of_month - Duration::days(first_wd);
-        // 收集迷你月历 42 天内每天最多 3 颗按日程色系排列的多色圆点（Calico 同款）
-        let mut day_dots: HashMap<NaiveDate, Vec<CalendarColor>> = HashMap::with_capacity(42);
-        for offset in 0..42 {
-            let d = grid_start + Duration::days(offset);
-            let mut cols: Vec<CalendarColor> = Vec::new();
-            for ev in &self.events {
-                if self.hidden_colors.contains(&ev.color) {
-                    continue;
+        // 收集迷你月历 42 天内每天最多 3 颗按日程色系排列的多色圆点（按月/版本/筛选掩码 O(1) 缓存命中）
+        let cache_key = (first_of_month, self.events_rev, self.hidden_colors_bitmask());
+        let cached_dots = self
+            .sidebar_dots_cache
+            .borrow()
+            .as_ref()
+            .filter(|(k, _)| *k == cache_key)
+            .map(|(_, map)| Rc::clone(map));
+        let day_dots = match cached_dots {
+            Some(map) => map,
+            None => {
+                let visible_events = self.visible_events_rc();
+                let mut map: HashMap<NaiveDate, Vec<CalendarColor>> = HashMap::with_capacity(42);
+                for offset in 0..42 {
+                    let d = grid_start + Duration::days(offset);
+                    let mut cols: Vec<CalendarColor> = Vec::new();
+                    for ev in visible_events.iter() {
+                        let hit = if ev.recurrence.is_recurring() {
+                            ev.recurrence.matches_day(ev.start_date, d)
+                        } else {
+                            d >= ev.start_date && d <= ev.end_date.max(ev.start_date)
+                        };
+                        if hit {
+                            cols.push(ev.color);
+                            if cols.len() >= 3 {
+                                break;
+                            }
+                        }
+                    }
+                    if !cols.is_empty() {
+                        map.insert(d, cols);
+                    }
                 }
-                let hit = if ev.recurrence.is_recurring() {
-                    ev.recurrence.matches_day(ev.start_date, d)
-                } else {
-                    d >= ev.start_date && d <= ev.end_date.max(ev.start_date)
-                };
-                if hit && cols.len() < 3 {
-                    cols.push(ev.color);
-                }
+                let rc = Rc::new(map);
+                *self.sidebar_dots_cache.borrow_mut() = Some((cache_key, Rc::clone(&rc)));
+                rc
             }
-            if !cols.is_empty() {
-                day_dots.insert(d, cols);
-            }
-        }
+        };
 
         let inner_w = 228.0;
         let compact_h = body_h < 460.0;
@@ -149,7 +166,8 @@ impl Day0App {
                             let in_month = day.month() == first_of_month.month();
                             let is_today = day == self.today;
                             let is_sel = day == self.selected_date;
-                            let dots = day_dots.get(&day).cloned().unwrap_or_default();
+                            let dots: &[CalendarColor] =
+                                day_dots.get(&day).map(Vec::as_slice).unwrap_or(&[]);
                             let has_st_record = self.prefs.screen_time_enabled
                                 && (self.prefs.view_mode == ViewMode::ScreenTime
                                     || self.prefs.grid_compare_screen_time)
@@ -187,7 +205,7 @@ impl Day0App {
                                     .when(
                                         self.prefs.view_mode != ViewMode::ScreenTime,
                                         |row| {
-                                            row.children(dots.into_iter().map(|col| {
+                                            row.children(dots.iter().copied().map(|col| {
                                                 let dot_c = if is_today {
                                                     pal.today_badge_fg.alpha(0.88)
                                                 } else {

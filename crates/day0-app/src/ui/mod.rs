@@ -19,6 +19,7 @@ pub mod settings_menu;
 pub mod settings_window;
 pub mod sidebar;
 pub mod todo_drawer;
+pub mod updater;
 pub mod view_menu;
 pub mod weather;
 pub mod year;

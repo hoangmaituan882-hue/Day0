@@ -2,7 +2,7 @@ use gpui::{
     AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use gpui_component::{Icon, StyledExt, h_flex, scroll::ScrollableElement, v_flex};
+use crate::kit::{Icon, StyledExt, h_flex, scroll::ScrollableElement, v_flex};
 use gpui_kit_assets::IconName;
 
 use day0_core::model::{

@@ -110,6 +110,7 @@ pub struct CardSpringGeom {
     pub top_vel: f32,
     pub height: f32,
     pub height_vel: f32,
+    last_seen_gen: u64,
 }
 
 impl CardSpringGeom {
@@ -123,7 +124,16 @@ impl CardSpringGeom {
             top_vel: 0.0,
             height,
             height_vel: 0.0,
+            last_seen_gen: 0,
         }
+    }
+
+    #[inline]
+    fn is_animating(&self) -> bool {
+        self.left_vel.abs() >= 0.001
+            || self.width_vel.abs() >= 0.001
+            || self.top_vel.abs() >= 0.001
+            || self.height_vel.abs() >= 0.001
     }
 }
 
@@ -151,11 +161,14 @@ pub fn step_critically_damped(
     next_x.abs() >= 0.0005 || next_v.abs() >= 0.001
 }
 
-/// 网格卡片弹簧流布局缓存：仅在产生位移动画时请求帧刷新，静止时零 CPU 开销。
+/// 网格卡片弹簧流布局缓存：仅在产生位移动画时请求帧刷新，静止时零 CPU 开销；
+/// 内置帧代龄清理与日期窗口裁剪，杜绝长周期翻周/翻月导致缓存无限膨胀。
 #[derive(Default)]
 pub struct CardFlowAnimator {
     pub map: HashMap<(String, NaiveDate), CardSpringGeom>,
     pub last_tick: Option<Instant>,
+    frame_gen: u64,
+    last_sweep_gen: u64,
 }
 
 impl CardFlowAnimator {
@@ -171,12 +184,14 @@ impl CardFlowAnimator {
         is_dragged: bool,
         snap_vertical: bool,
     ) -> (f32, f32, f32, f32, bool) {
+        let cur_gen = self.frame_gen;
         let entry = self
             .map
             .entry(key)
             .or_insert_with(|| {
                 CardSpringGeom::snapped(target_left, target_width, target_top, target_height)
             });
+        entry.last_seen_gen = cur_gen;
 
         let moving_l = step_critically_damped(
             &mut entry.left_pct,
@@ -230,6 +245,10 @@ impl CardFlowAnimator {
     }
 
     pub fn next_dt(&mut self) -> f32 {
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+        if self.map.len() > 256 && self.frame_gen.wrapping_sub(self.last_sweep_gen) >= 16 {
+            self.sweep_stale(64);
+        }
         let now = Instant::now();
         let dt = self
             .last_tick
@@ -241,6 +260,32 @@ impl CardFlowAnimator {
 
     pub fn clear_idle_clock(&mut self) {
         self.last_tick = None;
+        if self.map.len() > 128 {
+            self.sweep_stale(64);
+        }
+    }
+
+    /// 裁剪可见日期窗口 `[min_day, max_day]` 之外的卡片弹簧缓存，并在静止或多余桶容量过大时自动缩容。
+    #[allow(dead_code)]
+    pub fn prune_outside(&mut self, min_day: NaiveDate, max_day: NaiveDate) {
+        self.map
+            .retain(|(_, day), _| *day >= min_day && *day <= max_day);
+        let any_animating = self.map.values().any(CardSpringGeom::is_animating);
+        if !any_animating && self.map.capacity() > 128 {
+            self.map.shrink_to(self.map.len().max(64));
+        } else if self.map.capacity() > 256 && self.map.len() * 2 < self.map.capacity() {
+            self.map.shrink_to(128.max(self.map.len() * 2));
+        }
+    }
+
+    fn sweep_stale(&mut self, max_age_frames: u64) {
+        let cur_gen = self.frame_gen;
+        self.last_sweep_gen = cur_gen;
+        self.map
+            .retain(|_, geom| cur_gen.wrapping_sub(geom.last_seen_gen) <= max_age_frames);
+        if self.map.capacity() > 256 && self.map.len() * 2 < self.map.capacity() {
+            self.map.shrink_to(128.max(self.map.len() * 2));
+        }
     }
 }
 

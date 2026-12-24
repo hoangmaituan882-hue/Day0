@@ -5,8 +5,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
     relative,
 };
-use gpui_base::spring;
-use gpui_component::{
+use crate::kit::spring;
+use crate::kit::{
     Icon, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,

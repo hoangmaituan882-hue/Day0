@@ -196,6 +196,88 @@ pub fn layout_day_timed_ext(
         }
     }
 
+    finalize_day_blocks(day_events, focus_mask)
+}
+
+/// 单遍 O(N) 批量计算多日 `days` 的全部定时日程块：
+/// - 当 `days` 连续时，非重复事件直接 O(1) 映射到目标日（含跨午夜次日尾段），仅重复事件按日匹配；
+/// - 与逐日调用 `layout_day_timed_ext` 保持 100% 字节级一致的输出。
+pub fn layout_days_timed_batch(
+    events: &[CalendarEvent],
+    days: &[NaiveDate],
+    focus_mask: bool,
+    day_end_mins: u16,
+) -> Vec<Vec<PlacedGridBlock>> {
+    if days.is_empty() {
+        return Vec::new();
+    }
+    let limit = day_end_mins.clamp(DAY_MINUTES, MAX_DAY_END_MINS);
+    let first_day = days[0];
+    let last_day = days[days.len() - 1];
+    let is_contiguous = days
+        .iter()
+        .enumerate()
+        .all(|(i, &d)| d == first_day + Duration::days(i as i64));
+
+    let mut per_day: Vec<Vec<(CalendarEvent, u16, u16)>> = vec![Vec::new(); days.len()];
+    let day_len_i64 = days.len() as i64;
+
+    for ev in events {
+        if ev.all_day {
+            continue;
+        }
+        let eff_end = ev.effective_end_min();
+        let disp_end = if eff_end <= limit {
+            eff_end
+        } else {
+            DAY_MINUTES.max(ev.start_min.saturating_add(15))
+        };
+        let has_tail = eff_end > limit;
+        let tail_end = if has_tail {
+            eff_end.saturating_sub(DAY_MINUTES).clamp(15, DAY_MINUTES)
+        } else {
+            0
+        };
+
+        if !ev.recurrence.is_recurring() && is_contiguous {
+            let offset = (ev.start_date - first_day).num_days();
+            if offset >= 0 && offset < day_len_i64 {
+                per_day[offset as usize].push((ev.clone(), ev.start_min, disp_end));
+            }
+            if has_tail {
+                let tail_offset = offset + 1;
+                if tail_offset >= 0 && tail_offset < day_len_i64 {
+                    per_day[tail_offset as usize].push((ev.clone(), 0, tail_end));
+                }
+            }
+        } else {
+            if is_contiguous && ev.start_date > last_day {
+                continue;
+            }
+            for (idx, &day) in days.iter().enumerate() {
+                if ev.recurrence.matches_day(ev.start_date, day) {
+                    per_day[idx].push((ev.clone(), ev.start_min, disp_end));
+                }
+                if has_tail {
+                    let prev_day = day - Duration::days(1);
+                    if ev.recurrence.matches_day(ev.start_date, prev_day) {
+                        per_day[idx].push((ev.clone(), 0, tail_end));
+                    }
+                }
+            }
+        }
+    }
+
+    per_day
+        .into_iter()
+        .map(|day_events| finalize_day_blocks(day_events, focus_mask))
+        .collect()
+}
+
+fn finalize_day_blocks(
+    mut day_events: Vec<(CalendarEvent, u16, u16)>,
+    focus_mask: bool,
+) -> Vec<PlacedGridBlock> {
     day_events.sort_by(|a, b| {
         a.1.cmp(&b.1)
             .then_with(|| b.2.cmp(&a.2))
@@ -1018,6 +1100,75 @@ mod tests {
         assert_eq!(sorted[1].id, "a");
         assert_eq!(sorted[2].id, "b");
     }
+
+    #[test]
+    fn layout_days_timed_batch_matches_single_day_ext_byte_for_byte() {
+        let d0 = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let days: Vec<NaiveDate> = (0..7).map(|i| d0 + Duration::days(i)).collect();
+        let prev = d0 - Duration::days(1);
+
+        let mut sec1 = sample_event("sec1", days[2], days[2], false, 9 * 60, 10 * 60, Recurrence::None);
+        sec1.secondary = true;
+        let mut sec2 = sample_event("sec2", days[2], days[2], false, 11 * 60, 12 * 60, Recurrence::None);
+        sec2.secondary = true;
+        sec2.prep_mins = 45;
+        sec2.prep_kind = crate::model::PrepKind::Drive;
+
+        let mut prep_ev = sample_event("prep", days[1], days[1], false, 10 * 60, 11 * 60, Recurrence::None);
+        prep_ev.prep_mins = 30;
+        prep_ev.prep_kind = crate::model::PrepKind::Transit;
+
+        let events = vec![
+            // Overnight starting the day BEFORE days[0] (tail lands on days[0] when limit == 24h)
+            sample_event("prev_night", prev, prev, false, 23 * 60, 26 * 60, Recurrence::None),
+            // Overnight inside window
+            sample_event("mid_night", days[3], days[3], false, 22 * 60 + 30, 25 * 60 + 30, Recurrence::None),
+            // Overnight on last day (tail outside window)
+            sample_event("last_night", days[6], days[6], false, 23 * 60, 25 * 60, Recurrence::None),
+            // Recurring daily overnight
+            sample_event("rec_night", days[0], days[0], false, 23 * 60 + 15, 25 * 60, Recurrence::Daily),
+            // Recurring weekdays
+            sample_event("standup", days[0], days[0], false, 9 * 60 + 30, 10 * 60, Recurrence::Weekdays),
+            // Overlapping regular events
+            sample_event("ov1", days[1], days[1], false, 9 * 60 + 45, 11 * 60 + 30, Recurrence::None),
+            prep_ev,
+            sec1,
+            sec2,
+            // All-day event (must be ignored)
+            sample_event("allday", days[0], days[3], true, 0, 0, Recurrence::None),
+            // Out-of-range future event
+            sample_event("future", d0 + Duration::days(20), d0 + Duration::days(20), false, 8 * 60, 9 * 60, Recurrence::Daily),
+        ];
+
+        for &focus_mask in &[false, true] {
+            for &day_end_mins in &[24 * 60, 25 * 60, 26 * 60] {
+                let batch = layout_days_timed_batch(&events, &days, focus_mask, day_end_mins);
+                assert_eq!(batch.len(), days.len());
+                for (i, &day) in days.iter().enumerate() {
+                    let single = layout_day_timed_ext(&events, day, focus_mask, day_end_mins);
+                    assert_eq!(
+                        serde_json::to_vec(&batch[i]).unwrap(),
+                        serde_json::to_vec(&single).unwrap(),
+                        "mismatch on day {day} focus_mask={focus_mask} day_end_mins={day_end_mins}"
+                    );
+                }
+            }
+        }
+
+        // Non-contiguous days fallback also matches identically
+        let sparse_days = vec![days[5], days[0], days[3]];
+        let sparse_batch = layout_days_timed_batch(&events, &sparse_days, true, 24 * 60);
+        for (i, &day) in sparse_days.iter().enumerate() {
+            let single = layout_day_timed_ext(&events, day, true, 24 * 60);
+            assert_eq!(
+                serde_json::to_vec(&sparse_batch[i]).unwrap(),
+                serde_json::to_vec(&single).unwrap()
+            );
+        }
+
+        // Empty days slice
+        assert!(layout_days_timed_batch(&events, &[], false, 24 * 60).is_empty());
+    }
 }
 
 // ───────────────────────── 月视图与年视图核心布局与预聚合 ─────────────────────────
@@ -1158,6 +1309,18 @@ fn calendar_source_sort_key(ev: &CalendarEvent) -> (u8, &str) {
     }
 }
 
+fn cmp_str_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
 fn compare_month_timed_events(
     a: &CalendarEvent,
     b: &CalendarEvent,
@@ -1174,11 +1337,7 @@ fn compare_month_timed_events(
         MonthSortOrder::Color => color_sort_rank(a.color)
             .cmp(&color_sort_rank(b.color))
             .then_with(time_cmp),
-        MonthSortOrder::Title => a
-            .title
-            .to_lowercase()
-            .cmp(&b.title.to_lowercase())
-            .then_with(time_cmp),
+        MonthSortOrder::Title => cmp_str_ci(&a.title, &b.title).then_with(time_cmp),
         MonthSortOrder::Calendar => calendar_source_sort_key(a)
             .cmp(&calendar_source_sort_key(b))
             .then_with(|| color_sort_rank(a.color).cmp(&color_sort_rank(b.color)))
