@@ -975,6 +975,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "day0-server"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "day0-core",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

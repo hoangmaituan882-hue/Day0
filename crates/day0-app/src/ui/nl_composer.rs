@@ -12,12 +12,16 @@ use gpui_kit_assets::IconName;
 
 use day0_core::layout::{GridBlockKind, layout_day_timed};
 use day0_core::model::{
-    AppLang, CalendarColor, CalendarEvent, format_duration_short, format_minutes, weekday_short,
+    AppLang, CalendarColor, CalendarEvent, Recurrence, format_duration_short, format_minutes,
+    weekday_short,
 };
-use day0_core::nlp::{CandidateTier, SlotCandidate, TimeConstraint};
+use day0_core::nlp::{CandidateTier, NlTargetKind, NlTokenKind, SlotCandidate, TimeConstraint};
 
 use crate::palette::Day0Palette;
 use crate::ui::app::Day0App;
+use crate::ui::glass::{
+    glass_capsule_shadows, glass_panel_shadows, render_glass_ambient_layer, render_glass_top_rim,
+};
 use crate::ui::i18n::UiText;
 use crate::ui::motion::{SPRING_CONTROL, card_nudge_y, cascade_in, smoothstep};
 
@@ -334,6 +338,17 @@ impl Day0App {
         let txt = UiText::of(lang);
         let dark = self.prefs.dark_mode;
         let reduce = cx.reduce_motion();
+        let is_glass = self.is_glass();
+        let g = pal.glass(dark);
+        let is_open = self.nl_mode == NlMode::Composing;
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let modal_w = COMPOSER_W.min((vp_w - 32.0).max(360.0));
+        let est_modal_h = 376.0_f32;
+        let modal_left = ((vp_w - modal_w) * 0.5).max(16.0);
+        let modal_top = ((vp_h - est_modal_h) * 0.46)
+            .clamp(44.0, (vp_h - est_modal_h - 14.0).max(44.0));
 
         let open_elapsed = self.nl_opened_at.map(|t| t.elapsed().as_secs_f32());
         let nudge_elapsed = self.nl_nudge_at.map(|t| t.elapsed().as_secs_f32());
@@ -361,6 +376,19 @@ impl Day0App {
             window,
             cx,
         );
+        let is_todo_mode = self.nl_spec.target == NlTargetKind::Todo;
+        let target_slide = if reduce {
+            if is_todo_mode { 1.0 } else { 0.0 }
+        } else {
+            spring(
+                "day0-nl-target-slide",
+                if is_todo_mode { 1.0_f32 } else { 0.0_f32 },
+                SPRING_CONTROL,
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0)
+        };
 
         let slide_y = if reduce {
             0.0
@@ -369,22 +397,32 @@ impl Day0App {
         };
         let nudge_y = card_nudge_y(nudge_elapsed, 0.42, reduce);
         let card_opacity = if reduce {
-            1.0
+            if is_open { 1.0 } else { 0.0 }
         } else {
-            open_t.clamp(0.05, 1.0)
+            smoothstep(0.0, 0.82, open_t.clamp(0.0, 1.0))
         };
 
         let raw_text = self.nl_input.read(cx).value().trim().to_string();
         let has_input = !raw_text.is_empty();
         let cand_count = self.nl_candidates.len();
+        let is_all_day = !is_todo_mode && self.nl_spec.all_day;
+        let todo_unscheduled = is_todo_mode && self.nl_spec.time.is_none();
         let exact_instant = has_input
             && self.nl_spec.is_exact_single()
             && cand_count == 1
             && self.nl_candidates[0].tier == CandidateTier::Perfect;
 
-        let cta_enabled = has_input && cand_count > 0;
+        let cta_enabled = has_input && (todo_unscheduled || cand_count > 0);
         let cta_label = if !has_input {
-            txt.nl_cta_idle.to_string()
+            if is_todo_mode {
+                txt.nl_create_todo.to_string()
+            } else {
+                txt.nl_cta_idle.to_string()
+            }
+        } else if todo_unscheduled {
+            txt.nl_create_todo.to_string()
+        } else if is_todo_mode && exact_instant {
+            txt.nl_create_todo_sched.to_string()
         } else if exact_instant {
             txt.nl_create_now.to_string()
         } else {
@@ -407,8 +445,12 @@ impl Day0App {
         let heatmap_days = self.heatmap_days();
         let heatmap_header_days = heatmap_days.clone();
         let visible_events = self.visible_events();
-        let cands_snapshot = self.nl_candidates.clone();
-        let top_cand_preview = if has_input {
+        let cands_snapshot = if is_all_day || todo_unscheduled {
+            Vec::new()
+        } else {
+            self.nl_candidates.clone()
+        };
+        let top_cand_preview = if has_input && !todo_unscheduled {
             self.nl_candidates.first().cloned()
         } else {
             None
@@ -418,25 +460,60 @@ impl Day0App {
         let has_time = self.nl_spec.time.is_some();
         let target_day = self.nl_spec.date;
         let today = self.today;
+        let tomorrow = today + Duration::days(1);
         let now_mins = self.now_mins;
+        let location = self.nl_spec.location.clone();
+        let recurrence = self.nl_spec.recurrence;
+        let priority = self.nl_spec.priority.unwrap_or(0);
+        let notes_preview = self.nl_spec.notes.trim().to_string();
+        let relative_offset = self.nl_spec.relative_offset_mins;
 
         let day_val = match self.nl_spec.date {
+            Some(d) if d == today => txt.today.to_string(),
+            Some(d) if d == tomorrow => txt.tomorrow.to_string(),
             Some(d) => format!("{} {}/{}", weekday_short(d, lang), d.month(), d.day()),
-            None => txt.nl_any_day.to_string(),
+            None => {
+                if is_todo_mode {
+                    txt.todo_no_date.to_string()
+                } else {
+                    txt.nl_any_day.to_string()
+                }
+            }
         };
-        let time_val = match self.nl_spec.time {
-            Some(TimeConstraint::Exact(m)) => format_minutes(m),
-            Some(TimeConstraint::Window { kind, .. }) => kind.label(lang).to_string(),
-            None => txt.nl_any_time.to_string(),
+        let time_val = if is_all_day {
+            txt.all_day.to_string()
+        } else {
+            match self.nl_spec.time {
+                Some(TimeConstraint::Exact(m)) => {
+                    let end_m =
+                        (m + self.nl_spec.duration_mins).min(day0_core::model::MAX_DAY_END_MINS);
+                    format!("{}–{}", format_minutes(m), format_minutes(end_m))
+                }
+                Some(TimeConstraint::Window { kind, .. }) => kind.label(lang).to_string(),
+                None => {
+                    if is_todo_mode {
+                        txt.nl_unscheduled.to_string()
+                    } else {
+                        txt.nl_any_time.to_string()
+                    }
+                }
+            }
         };
         let dur_val = format_duration_short(self.nl_spec.duration_mins);
         let prep_mins = self.nl_spec.prep_mins;
+        let prep_kind = self.nl_spec.prep_kind;
         let followup_mins = self.nl_spec.followup_mins;
         let selected_color = self.nl_spec.color;
         let cc_sel = pal.card_styled(selected_color, dark, self.prefs.card_style);
 
         let tokens = self.nl_spec.tokens.clone();
         let flash_kind = self.nl_flash_kind;
+        let seg_track_bg = if is_glass { g.pill_track } else { pal.bg_pill };
+        let seg_thumb_bg = if is_glass {
+            g.pill_thumb
+        } else {
+            pal.bg_elevated
+        };
 
         let (left_y, left_op) = cascade_in(open_elapsed, 0, 0.035, 4.0, reduce);
         let (right_y, right_op) = cascade_in(open_elapsed, 1, 0.035, 4.0, reduce);
@@ -452,32 +529,52 @@ impl Day0App {
             .absolute()
             .inset_0()
             .bg(scrim)
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.close_nl_composer(window, cx);
-                }),
-            )
+            .when(is_open, |el| {
+                el.occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_nl_composer(window, cx);
+                    }),
+                )
+            })
             .child(
                 div()
                     .id("nl-composer-card")
-                    .relative()
-                    .w(px(COMPOSER_W))
-                    .mt(px(slide_y + nudge_y - 24.0))
+                    .absolute()
+                    .left(px(modal_left))
+                    .top(px(modal_top + slide_y + nudge_y))
+                    .w(px(modal_w))
                     .px(px(24.0))
                     .py(px(22.0))
                     .rounded(px(20.0))
-                    .bg(pal.bg_elevated)
+                    .bg(if is_glass {
+                        g.popover_bg
+                    } else {
+                        pal.bg_elevated
+                    })
                     .border_1()
-                    .border_color(pal.border)
-                    .shadow_2xl()
+                    .border_color(if is_glass { g.border } else { pal.border })
+                    .when(is_glass, |el| {
+                        el.shadow(glass_panel_shadows(&g))
+                            .child(render_glass_ambient_layer(
+                                modal_left,
+                                modal_top + slide_y + nudge_y,
+                                modal_w,
+                                est_modal_h,
+                                20.0,
+                                44.0,
+                                if dark { 0.30 } else { 0.36 },
+                                &self.glass_blobs.borrow(),
+                                reduce,
+                            ))
+                            .child(render_glass_top_rim(16.0, g.rim_light))
+                    })
+                    .when(!is_glass, |el| el.shadow_2xl())
                     .opacity(card_opacity)
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(is_open, |el| {
+                        el.occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    })
                     // 右上角极简关闭按钮
                     .child(
                         div()
@@ -523,6 +620,97 @@ impl Day0App {
                                     .child(
                                         v_flex()
                                             .gap(px(10.0))
+                                            // 顶部轻量「日程 | 待办」弹簧分段开关（自然语言自动联动，也可手动切换）
+                                            .child(
+                                                h_flex().items_center().child(
+                                                    div()
+                                                        .relative()
+                                                        .w(px(116.0))
+                                                        .h(px(26.0))
+                                                        .p(px(2.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(seg_track_bg)
+                                                        .when(is_glass, |el| {
+                                                            el.border_1().border_color(g.border)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(2.0))
+                                                                .bottom(px(2.0))
+                                                                .left(px(
+                                                                    2.0 + target_slide * 56.0,
+                                                                ))
+                                                                .w(px(56.0))
+                                                                .rounded(px(999.0))
+                                                                .bg(seg_thumb_bg)
+                                                                .when(is_glass, |el| {
+                                                                    el.shadow(
+                                                                        glass_capsule_shadows(&g),
+                                                                    )
+                                                                })
+                                                                .when(!is_glass, |el| {
+                                                                    el.shadow_xs()
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("nl-tab-event")
+                                                                .relative()
+                                                                .flex_1()
+                                                                .h_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .font_medium()
+                                                                .text_color(if !is_todo_mode {
+                                                                    pal.text_primary
+                                                                } else {
+                                                                    pal.text_secondary
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.set_nl_target(
+                                                                            NlTargetKind::Event,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(txt.nl_tab_event),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("nl-tab-todo")
+                                                                .relative()
+                                                                .flex_1()
+                                                                .h_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .font_medium()
+                                                                .text_color(if is_todo_mode {
+                                                                    pal.text_primary
+                                                                } else {
+                                                                    pal.text_secondary
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.set_nl_target(
+                                                                            NlTargetKind::Todo,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(txt.nl_tab_todo),
+                                                        ),
+                                                ),
+                                            )
                                             // Calico 同源竖向色条 + 无边框大字自然语言输入
                                             .child(
                                                 h_flex()
@@ -568,7 +756,26 @@ impl Day0App {
                                                                 let dot_col = if is_flashing {
                                                                     Hsla::from(rgb(0x16a34a))
                                                                 } else {
-                                                                    pal.text_muted.alpha(0.65)
+                                                                    match tok.kind {
+                                                                        NlTokenKind::Location => {
+                                                                            pal.today_badge_bg
+                                                                                .alpha(0.8)
+                                                                        }
+                                                                        NlTokenKind::Recurrence
+                                                                        | NlTokenKind::AllDay => {
+                                                                            Hsla::from(rgb(0x0ea5e9))
+                                                                                .alpha(0.8)
+                                                                        }
+                                                                        NlTokenKind::Priority => {
+                                                                            pal.now_red.alpha(0.85)
+                                                                        }
+                                                                        NlTokenKind::Todo => {
+                                                                            cc_sel.bar.alpha(0.85)
+                                                                        }
+                                                                        _ => pal
+                                                                            .text_muted
+                                                                            .alpha(0.65),
+                                                                    }
                                                                 };
                                                                 let glow_bg: Hsla = if is_flashing {
                                                                     Hsla::from(rgb(0x86efac))
@@ -605,40 +812,245 @@ impl Day0App {
                                                         )),
                                                 )
                                             })
-                                            // 有求解结果时展示首位最佳推荐时段微胶囊
-                                            .when_some(top_cand_preview, |el, best| {
-                                                let (dot_col, _) =
-                                                    candidate_tier_colors(best.tier, dark);
-                                                let slot_str = format!(
-                                                    "{} {}/{} · {}–{}",
-                                                    weekday_short(best.date, lang),
-                                                    best.date.month(),
-                                                    best.date.day(),
-                                                    format_minutes(best.start_min),
-                                                    format_minutes(best.end_min),
-                                                );
-                                                el.child(
-                                                    h_flex().pl(px(13.0)).child(
-                                                        h_flex()
-                                                            .h(px(24.0))
-                                                            .px_2p5()
-                                                            .rounded(px(999.0))
-                                                            .bg(pal.bg_pill.alpha(0.85))
-                                                            .items_center()
-                                                            .gap(px(6.0))
-                                                            .child(
-                                                                div()
-                                                                    .w(px(7.0))
-                                                                    .h(px(7.0))
-                                                                    .rounded(px(999.0))
-                                                                    .bg(dot_col),
+                                            // 实时结构化结果预览卡：清晰呈现提取后的纯净标题 + 时间/时长/地点/重复/优先级（零 `·` 拼接）
+                                            .when(has_input && (top_cand_preview.is_some() || todo_unscheduled), |el| {
+                                                let clean_title = if self.nl_spec.title.is_empty() {
+                                                    txt.untitled_event.to_string()
+                                                } else {
+                                                    self.nl_spec.title.clone()
+                                                };
+                                                let loc_chip = location.clone();
+                                                let rec_label = recurrence
+                                                    .is_recurring()
+                                                    .then(|| recurrence.label_for(lang));
+                                                let prio_chip: Option<(&'static str, Hsla)> =
+                                                    if is_todo_mode && priority >= 2 {
+                                                        Some((txt.nl_prio_urgent, pal.now_red))
+                                                    } else if is_todo_mode && priority == 1 {
+                                                        Some((
+                                                            txt.nl_prio_important,
+                                                            pal.today_badge_bg,
+                                                        ))
+                                                    } else {
+                                                        None
+                                                    };
+                                                let rel_chip = relative_offset
+                                                    .map(|m| UiText::nl_relative_from_now(lang, m));
+
+                                                let (dot_col, date_part, time_part, dur_chip) =
+                                                    if let Some(best) = top_cand_preview {
+                                                        let (dc, _) =
+                                                            candidate_tier_colors(best.tier, dark);
+                                                        let dp = format!(
+                                                            "{} {}/{}",
+                                                            weekday_short(best.date, lang),
+                                                            best.date.month(),
+                                                            best.date.day(),
+                                                        );
+                                                        let tp = if is_all_day {
+                                                            txt.all_day.to_string()
+                                                        } else {
+                                                            format!(
+                                                                "{}–{}",
+                                                                format_minutes(best.start_min),
+                                                                format_minutes(best.end_min),
                                                             )
+                                                        };
+                                                        let dc_lbl = (!is_all_day).then(|| {
+                                                            format_duration_short(
+                                                                best.end_min
+                                                                    .saturating_sub(best.start_min)
+                                                                    .max(15),
+                                                            )
+                                                        });
+                                                        (dc, dp, tp, dc_lbl)
+                                                    } else {
+                                                        (
+                                                            cc_sel.bar,
+                                                            txt.nl_tab_todo.to_string(),
+                                                            day_val.clone(),
+                                                            None,
+                                                        )
+                                                    };
+
+                                                el.child(
+                                                    div().w_full().pl(px(13.0)).child(
+                                                        v_flex()
+                                                            .w_full()
+                                                            .px_3()
+                                                            .py_2()
+                                                            .rounded(px(10.0))
+                                                            .bg(pal.bg_pill.alpha(if dark {
+                                                                0.72
+                                                            } else {
+                                                                0.82
+                                                            }))
+                                                            .gap(px(4.0))
+                                                            // 第一行：提取后的纯净标题
                                                             .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .font_medium()
-                                                                    .text_color(pal.text_primary)
-                                                                    .child(slot_str),
+                                                                h_flex()
+                                                                    .w_full()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        h_flex()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .items_center()
+                                                                            .gap(px(7.0))
+                                                                            .child(if is_todo_mode {
+                                                                                div()
+                                                                                    .w(px(12.0))
+                                                                                    .h(px(12.0))
+                                                                                    .rounded(px(999.0))
+                                                                                    .border_1()
+                                                                                    .border_color(
+                                                                                        cc_sel.bar,
+                                                                                    )
+                                                                                    .flex_shrink_0()
+                                                                            } else {
+                                                                                div()
+                                                                                    .w(px(7.0))
+                                                                                    .h(px(7.0))
+                                                                                    .rounded(px(999.0))
+                                                                                    .flex_shrink_0()
+                                                                                    .bg(dot_col)
+                                                                            })
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .text_size(px(
+                                                                                        13.0,
+                                                                                    ))
+                                                                                    .font_semibold()
+                                                                                    .text_color(
+                                                                                        pal.text_primary,
+                                                                                    )
+                                                                                    .truncate()
+                                                                                    .child(
+                                                                                        clean_title,
+                                                                                    ),
+                                                                            ),
+                                                                    )
+                                                                    .when_some(
+                                                                        prio_chip,
+                                                                        |row, (pl, pc)| {
+                                                                            row.child(
+                                                                                div()
+                                                                                    .px_1p5()
+                                                                                    .py(px(0.5))
+                                                                                    .rounded(px(5.0))
+                                                                                    .bg(pc.alpha(
+                                                                                        if dark {
+                                                                                            0.22
+                                                                                        } else {
+                                                                                            0.12
+                                                                                        },
+                                                                                    ))
+                                                                                    .text_size(px(
+                                                                                        10.5,
+                                                                                    ))
+                                                                                    .font_medium()
+                                                                                    .text_color(pc)
+                                                                                    .child(pl),
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            )
+                                                            // 第二行：时间、时长、地点、重复
+                                                            .child(
+                                                                h_flex()
+                                                                    .w_full()
+                                                                    .items_center()
+                                                                    .flex_wrap()
+                                                                    .gap_x(px(9.0))
+                                                                    .gap_y(px(3.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(11.5))
+                                                                            .font_medium()
+                                                                            .text_color(
+                                                                                pal.text_secondary,
+                                                                            )
+                                                                            .child(date_part),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(11.5))
+                                                                            .font_medium()
+                                                                            .text_color(
+                                                                                pal.text_primary,
+                                                                            )
+                                                                            .child(time_part),
+                                                                    )
+                                                                    .when_some(
+                                                                        dur_chip,
+                                                                        |row, d_str| {
+                                                                            row.child(
+                                                                                div()
+                                                                                    .text_size(px(
+                                                                                        11.0,
+                                                                                    ))
+                                                                                    .text_color(
+                                                                                        pal.text_muted,
+                                                                                    )
+                                                                                    .child(d_str),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .when_some(rel_chip, |row, rc| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .text_size(px(11.0))
+                                                                                .text_color(
+                                                                                    pal.today_badge_bg,
+                                                                                )
+                                                                                .child(rc),
+                                                                        )
+                                                                    })
+                                                                    .when_some(loc_chip, |row, loc| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .text_size(px(11.0))
+                                                                                .text_color(
+                                                                                    pal.text_secondary,
+                                                                                )
+                                                                                .child(loc),
+                                                                        )
+                                                                    })
+                                                                    .when_some(
+                                                                        rec_label,
+                                                                        |row, rl| {
+                                                                            row.child(
+                                                                                h_flex()
+                                                                                    .items_center()
+                                                                                    .gap(px(3.0))
+                                                                                    .child(
+                                                                                        Icon::new(
+                                                                                            IconName::Repeat2,
+                                                                                        )
+                                                                                        .size(px(
+                                                                                            11.0,
+                                                                                        ))
+                                                                                        .text_color(
+                                                                                            pal.text_muted,
+                                                                                        ),
+                                                                                    )
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .text_size(
+                                                                                                px(11.0),
+                                                                                            )
+                                                                                            .text_color(
+                                                                                                pal.text_secondary,
+                                                                                            )
+                                                                                            .child(rl),
+                                                                                    ),
+                                                                            )
+                                                                        },
+                                                                    ),
                                                             ),
                                                     ),
                                                 )
@@ -721,7 +1133,7 @@ impl Day0App {
                                             ),
                                     ),
                             )
-                            // 右栏：结构化约束表（日期 / 时段 / 时长 / 颜色 / 准备 / 收尾）+ 主 CTA
+                            // 右栏：自适应属性表（日程：日期/时段/时长/地点/重复/颜色/准备收尾；待办：截止/排期/优先级/地点/备注/颜色）+ 主 CTA
                             .child(
                                 v_flex()
                                     .w(px(258.0))
@@ -734,77 +1146,611 @@ impl Day0App {
                                     .child(
                                         v_flex()
                                             .gap(px(2.0))
-                                            // 日期约束行
-                                            .child(self.render_constraint_row(
-                                                "nl-row-day",
-                                                txt.nl_row_day,
-                                                day_val,
-                                                has_date,
-                                                has_date.then_some((day_soft_t, true)),
-                                                pal,
-                                                cx,
-                                            ))
-                                            // 时段约束行
-                                            .child(self.render_constraint_row(
-                                                "nl-row-time",
-                                                txt.nl_row_time,
-                                                time_val,
-                                                has_time,
-                                                has_time.then_some((time_soft_t, false)),
-                                                pal,
-                                                cx,
-                                            ))
-                                            // 时长行（点击循环 30m/45m/1h/1.5h/2h）
-                                            .child(
-                                                div()
-                                                    .id("nl-row-dur")
-                                                    .w_full()
-                                                    .h(px(30.0))
-                                                    .px_2()
-                                                    .rounded(px(8.0))
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(pal.bg_hover))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.cycle_nl_duration(window, cx);
-                                                    }))
-                                                    .child(
-                                                        h_flex()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .child(
+                                            // ── 日程模式属性行 ──
+                                            .when(!is_todo_mode, |col| {
+                                                col.child(self.render_constraint_row(
+                                                    "nl-row-day",
+                                                    txt.nl_row_day,
+                                                    day_val.clone(),
+                                                    has_date,
+                                                    has_date.then_some((day_soft_t, true)),
+                                                    pal,
+                                                    cx,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .id("nl-row-time")
+                                                        .w_full()
+                                                        .h(px(30.0))
+                                                        .px_2()
+                                                        .rounded(px(8.0))
+                                                        .hover(|s| s.bg(pal.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if this.nl_spec.all_day
+                                                                    || this.nl_spec.time.is_none()
+                                                                {
+                                                                    this.toggle_nl_all_day(cx);
+                                                                } else {
+                                                                    this.toggle_nl_time_soft(
+                                                                        window, cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(42.0))
+                                                                        .text_xs()
+                                                                        .text_color(pal.text_muted)
+                                                                        .child(txt.nl_row_time),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_sm()
+                                                                        .when(
+                                                                            has_time || is_all_day,
+                                                                            |t| {
+                                                                                t.font_semibold()
+                                                                                    .text_color(
+                                                                                        pal.text_primary,
+                                                                                    )
+                                                                            },
+                                                                        )
+                                                                        .when(
+                                                                            !has_time
+                                                                                && !is_all_day,
+                                                                            |t| {
+                                                                                t.text_color(
+                                                                                    pal.text_muted,
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                        .child(time_val.clone()),
+                                                                ),
+                                                        )
+                                                        .when(has_time && !is_all_day, |el| {
+                                                            el.child(
+                                                                canvas(
+                                                                    |_, _, _| {},
+                                                                    move |b, _, w, _| {
+                                                                        paint_constraint_dot(
+                                                                            b,
+                                                                            time_soft_t,
+                                                                            pal.text_primary,
+                                                                            w,
+                                                                        );
+                                                                    },
+                                                                )
+                                                                .w(px(22.0))
+                                                                .h(px(22.0)),
+                                                            )
+                                                        })
+                                                        .when(!has_time || is_all_day, |el| {
+                                                            el.child(
                                                                 div()
-                                                                    .w(px(42.0))
-                                                                    .text_xs()
-                                                                    .text_color(pal.text_muted)
-                                                                    .child(txt.nl_row_length),
+                                                                    .px_1p5()
+                                                                    .h(px(20.0))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(if is_all_day {
+                                                                        pal.today_badge_bg.alpha(
+                                                                            if dark {
+                                                                                0.22
+                                                                            } else {
+                                                                                0.12
+                                                                            },
+                                                                        )
+                                                                    } else {
+                                                                        pal.bg_pill
+                                                                    })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .text_size(px(10.5))
+                                                                    .font_medium()
+                                                                    .text_color(if is_all_day {
+                                                                        pal.today_badge_bg
+                                                                    } else {
+                                                                        pal.text_secondary
+                                                                    })
+                                                                    .child(txt.all_day),
+                                                            )
+                                                        }),
+                                                )
+                                                // 时长行（全天模式隐藏）
+                                                .when(!is_all_day, |col| {
+                                                    col.child(
+                                                        div()
+                                                            .id("nl-row-dur")
+                                                            .w_full()
+                                                            .h(px(30.0))
+                                                            .px_2()
+                                                            .rounded(px(8.0))
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(pal.bg_hover))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.cycle_nl_duration(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .w(px(42.0))
+                                                                            .text_xs()
+                                                                            .text_color(
+                                                                                pal.text_muted,
+                                                                            )
+                                                                            .child(
+                                                                                txt.nl_row_length,
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_sm()
+                                                                            .font_semibold()
+                                                                            .text_color(
+                                                                                pal.text_primary,
+                                                                            )
+                                                                            .child(dur_val.clone()),
+                                                                    ),
                                                             )
                                                             .child(
-                                                                div()
-                                                                    .text_sm()
-                                                                    .font_semibold()
-                                                                    .text_color(pal.text_primary)
-                                                                    .child(dur_val),
+                                                                canvas(
+                                                                    |_, _, _| {},
+                                                                    move |b, _, w, _| {
+                                                                        paint_constraint_dot(
+                                                                            b,
+                                                                            0.0,
+                                                                            pal.text_primary,
+                                                                            w,
+                                                                        );
+                                                                    },
+                                                                )
+                                                                .w(px(22.0))
+                                                                .h(px(22.0)),
                                                             ),
                                                     )
-                                                    .child(
-                                                        canvas(
-                                                            |_, _, _| {},
-                                                            move |b, _, w, _| {
-                                                                paint_constraint_dot(
-                                                                    b,
-                                                                    0.0,
-                                                                    pal.text_primary,
-                                                                    w,
-                                                                );
-                                                            },
+                                                })
+                                                // 重复行（仅在有重复规则时出现，点击循环）
+                                                .when(recurrence != Recurrence::None, |col| {
+                                                    col.child(
+                                                        div()
+                                                            .id("nl-row-repeat")
+                                                            .w_full()
+                                                            .h(px(30.0))
+                                                            .px_2()
+                                                            .rounded(px(8.0))
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(pal.bg_hover))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.cycle_nl_recurrence(cx);
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .w(px(42.0))
+                                                                            .text_xs()
+                                                                            .text_color(
+                                                                                pal.text_muted,
+                                                                            )
+                                                                            .child(
+                                                                                txt.nl_row_repeat,
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_sm()
+                                                                            .font_semibold()
+                                                                            .text_color(
+                                                                                pal.text_primary,
+                                                                            )
+                                                                            .child(
+                                                                                recurrence
+                                                                                    .label_for(
+                                                                                        lang,
+                                                                                    ),
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                Icon::new(IconName::Repeat2)
+                                                                    .size(px(13.0))
+                                                                    .text_color(pal.text_muted),
+                                                            ),
+                                                    )
+                                                })
+                                            })
+                                            // ── 待办模式属性行 ──
+                                            .when(is_todo_mode, |col| {
+                                                let due_is_today = target_day == Some(today);
+                                                let due_is_tomorrow = target_day == Some(tomorrow);
+                                                let due_is_none = target_day.is_none();
+                                                let due_is_custom = target_day.is_some()
+                                                    && !due_is_today
+                                                    && !due_is_tomorrow;
+                                                let chip_active_bg = pal.today_badge_bg.alpha(
+                                                    if dark { 0.22 } else { 0.12 },
+                                                );
+                                                let chip_idle_bg = pal.bg_pill;
+
+                                                col.child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .min_h(px(30.0))
+                                                        .px_2()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .w(px(42.0))
+                                                                .flex_shrink_0()
+                                                                .text_xs()
+                                                                .text_color(pal.text_muted)
+                                                                .child(txt.nl_row_due),
                                                         )
-                                                        .w(px(22.0))
-                                                        .h(px(22.0)),
-                                                    ),
-                                            )
+                                                        .child(
+                                                            h_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .items_center()
+                                                                .flex_wrap()
+                                                                .gap(px(4.0))
+                                                                .when(due_is_custom, |row| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .px_2()
+                                                                            .h(px(22.0))
+                                                                            .rounded(px(6.0))
+                                                                            .bg(chip_active_bg)
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .text_size(px(11.0))
+                                                                            .font_medium()
+                                                                            .text_color(
+                                                                                pal.today_badge_bg,
+                                                                            )
+                                                                            .child(day_val.clone()),
+                                                                    )
+                                                                })
+                                                                .child(
+                                                                    div()
+                                                                        .id("nl-due-today")
+                                                                        .px_2()
+                                                                        .h(px(22.0))
+                                                                        .rounded(px(6.0))
+                                                                        .bg(if due_is_today {
+                                                                            chip_active_bg
+                                                                        } else {
+                                                                            chip_idle_bg
+                                                                        })
+                                                                        .cursor_pointer()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .text_size(px(11.0))
+                                                                        .font_medium()
+                                                                        .text_color(
+                                                                            if due_is_today {
+                                                                                pal.today_badge_bg
+                                                                            } else {
+                                                                                pal.text_secondary
+                                                                            },
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.set_nl_due_date(
+                                                                                    Some(today),
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child(txt.today),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("nl-due-tomorrow")
+                                                                        .px_2()
+                                                                        .h(px(22.0))
+                                                                        .rounded(px(6.0))
+                                                                        .bg(if due_is_tomorrow {
+                                                                            chip_active_bg
+                                                                        } else {
+                                                                            chip_idle_bg
+                                                                        })
+                                                                        .cursor_pointer()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .text_size(px(11.0))
+                                                                        .font_medium()
+                                                                        .text_color(
+                                                                            if due_is_tomorrow {
+                                                                                pal.today_badge_bg
+                                                                            } else {
+                                                                                pal.text_secondary
+                                                                            },
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.set_nl_due_date(
+                                                                                    Some(tomorrow),
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child(txt.tomorrow),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("nl-due-none")
+                                                                        .px_2()
+                                                                        .h(px(22.0))
+                                                                        .rounded(px(6.0))
+                                                                        .bg(if due_is_none {
+                                                                            chip_active_bg
+                                                                        } else {
+                                                                            chip_idle_bg
+                                                                        })
+                                                                        .cursor_pointer()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .text_size(px(11.0))
+                                                                        .font_medium()
+                                                                        .text_color(
+                                                                            if due_is_none {
+                                                                                pal.today_badge_bg
+                                                                            } else {
+                                                                                pal.text_secondary
+                                                                            },
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.set_nl_due_date(
+                                                                                    None, cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child(txt.todo_no_date),
+                                                                ),
+                                                        ),
+                                                )
+                                                // 待办排期行（当输入含时间或可切换不排期时展示）
+                                                .when(
+                                                    has_time || self.nl_skip_schedule_override,
+                                                    |col| {
+                                                        col.child(
+                                                            div()
+                                                                .id("nl-todo-sched-row")
+                                                                .w_full()
+                                                                .h(px(30.0))
+                                                                .px_2()
+                                                                .rounded(px(8.0))
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.bg(pal.bg_hover))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.toggle_nl_todo_schedule(
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    h_flex()
+                                                                        .items_center()
+                                                                        .gap_2()
+                                                                        .child(
+                                                                            div()
+                                                                                .w(px(42.0))
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    pal.text_muted,
+                                                                                )
+                                                                                .child(
+                                                                                    txt.nl_row_schedule,
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_sm()
+                                                                                .when(
+                                                                                    has_time,
+                                                                                    |t| {
+                                                                                        t.font_semibold()
+                                                                                            .text_color(
+                                                                                                pal.text_primary,
+                                                                                            )
+                                                                                    },
+                                                                                )
+                                                                                .when(
+                                                                                    !has_time,
+                                                                                    |t| {
+                                                                                        t.text_color(
+                                                                                            pal.text_muted,
+                                                                                        )
+                                                                                    },
+                                                                                )
+                                                                                .child(
+                                                                                    time_val.clone(),
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    Icon::new(if has_time {
+                                                                        IconName::X
+                                                                    } else {
+                                                                        IconName::CalendarPlus
+                                                                    })
+                                                                    .size(px(12.0))
+                                                                    .text_color(pal.text_muted),
+                                                                ),
+                                                        )
+                                                    },
+                                                )
+                                                // 待办优先级行（普通 / 重要 / 紧急）
+                                                .child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .h(px(30.0))
+                                                        .px_2()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .w(px(42.0))
+                                                                .flex_shrink_0()
+                                                                .text_xs()
+                                                                .text_color(pal.text_muted)
+                                                                .child(txt.nl_row_priority),
+                                                        )
+                                                        .child(
+                                                            h_flex().items_center().gap(px(4.0)).children(
+                                                                [
+                                                                    (0_u8, txt.nl_prio_normal),
+                                                                    (1_u8, txt.nl_prio_important),
+                                                                    (2_u8, txt.nl_prio_urgent),
+                                                                ]
+                                                                .into_iter()
+                                                                .map(|(p, label)| {
+                                                                    let active = priority == p;
+                                                                    let (bg, fg) = if !active {
+                                                                        (
+                                                                            pal.bg_pill,
+                                                                            pal.text_secondary,
+                                                                        )
+                                                                    } else if p == 2 {
+                                                                        (
+                                                                            pal.now_red.alpha(
+                                                                                if dark {
+                                                                                    0.24
+                                                                                } else {
+                                                                                    0.14
+                                                                                },
+                                                                            ),
+                                                                            pal.now_red,
+                                                                        )
+                                                                    } else if p == 1 {
+                                                                        (
+                                                                            pal.today_badge_bg
+                                                                                .alpha(if dark {
+                                                                                    0.24
+                                                                                } else {
+                                                                                    0.14
+                                                                                }),
+                                                                            pal.today_badge_bg,
+                                                                        )
+                                                                    } else {
+                                                                        (
+                                                                            pal.bg_hover,
+                                                                            pal.text_primary,
+                                                                        )
+                                                                    };
+                                                                    div()
+                                                                        .id(("nl-prio", p as usize))
+                                                                        .px_2()
+                                                                        .h(px(22.0))
+                                                                        .rounded(px(6.0))
+                                                                        .bg(bg)
+                                                                        .cursor_pointer()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .text_size(px(11.0))
+                                                                        .font_medium()
+                                                                        .text_color(fg)
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.set_nl_priority(
+                                                                                    p, cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child(label)
+                                                                }),
+                                                            ),
+                                                        ),
+                                                )
+                                            })
+                                            // ── 通用：地点行（仅识别出地点时显示）──
+                                            .when_some(location, |col, loc| {
+                                                col.child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .h(px(28.0))
+                                                        .px_2()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .w(px(42.0))
+                                                                .flex_shrink_0()
+                                                                .text_xs()
+                                                                .text_color(pal.text_muted)
+                                                                .child(txt.nl_row_location),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_sm()
+                                                                .font_semibold()
+                                                                .text_color(pal.text_primary)
+                                                                .truncate()
+                                                                .child(loc),
+                                                        ),
+                                                )
+                                            })
+                                            // ── 通用：备注行（仅识别出备注时显示）──
+                                            .when(!notes_preview.is_empty(), |col| {
+                                                col.child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .h(px(26.0))
+                                                        .px_2()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .w(px(42.0))
+                                                                .flex_shrink_0()
+                                                                .text_xs()
+                                                                .text_color(pal.text_muted)
+                                                                .child(txt.nl_row_notes),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .text_color(pal.text_secondary)
+                                                                .truncate()
+                                                                .child(notes_preview),
+                                                        ),
+                                                )
+                                            })
                                             // 颜色行（与上方属性行对齐同一标签轴，整齐克制）
                                             .child(
                                                 h_flex()
@@ -820,7 +1766,7 @@ impl Day0App {
                                                             .text_color(pal.text_muted)
                                                             .child(txt.color_label),
                                                     )
-                                                    .child(h_flex().items_center().gap(px(7.0)).children(
+                                                    .child(h_flex().items_center().gap(px(4.5)).children(
                                                         CalendarColor::ALL.into_iter().enumerate().map(
                                                             |(idx, color)| {
                                                                 let cc = pal.card_styled(
@@ -859,105 +1805,130 @@ impl Day0App {
                                                         ),
                                                     )),
                                             )
-                                            // 可选：会前准备块展开条
-                                            .when_some(prep_mins, |el, pm| {
-                                                el.child(self.render_buffer_row(
-                                                    "nl-prep-row",
-                                                    txt.nl_row_prep,
-                                                    UiText::nl_prep_value(lang, pm),
-                                                    pm,
-                                                    true,
-                                                    pal,
-                                                    cx,
-                                                ))
-                                            })
-                                            // 可选：会后收尾块展开条
-                                            .when_some(followup_mins, |el, fm| {
-                                                el.child(self.render_buffer_row(
-                                                    "nl-fu-row",
-                                                    txt.nl_row_followup,
-                                                    UiText::nl_followup_value(lang, fm),
-                                                    fm,
-                                                    false,
-                                                    pal,
-                                                    cx,
-                                                ))
-                                            })
-                                            // 快捷补充胶囊（+ 30m 准备 / + 30m 收尾）
-                                            .when(
-                                                prep_mins.is_none() || followup_mins.is_none(),
-                                                |el| {
-                                                    el.child(
-                                                        h_flex()
-                                                            .pt(px(8.0))
-                                                            .px_1()
-                                                            .gap(px(6.0))
-                                                            .flex_wrap()
-                                                            .when(prep_mins.is_none(), |c| {
-                                                                c.child(
-                                                                    div()
-                                                                        .id("nl-add-prep")
-                                                                        .h(px(26.0))
-                                                                        .px_2p5()
-                                                                        .rounded(px(999.0))
-                                                                        .bg(pal.bg_pill)
-                                                                        .border_1()
-                                                                        .border_color(
-                                                                            pal.border.alpha(0.75),
-                                                                        )
-                                                                        .hover(|s| s.bg(pal.bg_hover))
-                                                                        .cursor_pointer()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .text_xs()
-                                                                        .font_medium()
-                                                                        .text_color(pal.text_secondary)
-                                                                        .on_click(cx.listener(
-                                                                            |this, _, window, cx| {
-                                                                                this.set_nl_prep(
-                                                                                    Some(30),
-                                                                                    window,
-                                                                                    cx,
-                                                                                );
-                                                                            },
-                                                                        ))
-                                                                        .child(txt.nl_chip_prep),
-                                                                )
-                                                            })
-                                                            .when(followup_mins.is_none(), |c| {
-                                                                c.child(
-                                                                    div()
-                                                                        .id("nl-add-fu")
-                                                                        .h(px(26.0))
-                                                                        .px_2p5()
-                                                                        .rounded(px(999.0))
-                                                                        .bg(pal.bg_pill)
-                                                                        .border_1()
-                                                                        .border_color(
-                                                                            pal.border.alpha(0.75),
-                                                                        )
-                                                                        .hover(|s| s.bg(pal.bg_hover))
-                                                                        .cursor_pointer()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .text_xs()
-                                                                        .font_medium()
-                                                                        .text_color(pal.text_secondary)
-                                                                        .on_click(cx.listener(
-                                                                            |this, _, window, cx| {
-                                                                                this.set_nl_followup(
-                                                                                    Some(30),
-                                                                                    window,
-                                                                                    cx,
-                                                                                );
-                                                                            },
-                                                                        ))
-                                                                        .child(txt.nl_chip_followup),
-                                                                )
-                                                            }),
-                                                    )
-                                                },
-                                            ),
+                                            // 可选：会前准备块展开条（仅日程非全天显示）
+                                            .when(!is_todo_mode && !is_all_day, |col| {
+                                                col.when_some(prep_mins, |el, pm| {
+                                                    let kind_lbl = prep_kind
+                                                        .or_default_prep()
+                                                        .label_for(lang);
+                                                    let val_str = format!(
+                                                        "{kind_lbl} {}",
+                                                        format_duration_short(pm)
+                                                    );
+                                                    el.child(self.render_buffer_row(
+                                                        "nl-prep-row",
+                                                        txt.nl_row_prep,
+                                                        val_str,
+                                                        pm,
+                                                        true,
+                                                        pal,
+                                                        cx,
+                                                    ))
+                                                })
+                                                .when_some(followup_mins, |el, fm| {
+                                                    el.child(self.render_buffer_row(
+                                                        "nl-fu-row",
+                                                        txt.nl_row_followup,
+                                                        UiText::nl_followup_value(lang, fm),
+                                                        fm,
+                                                        false,
+                                                        pal,
+                                                        cx,
+                                                    ))
+                                                })
+                                                .when(
+                                                    prep_mins.is_none() || followup_mins.is_none(),
+                                                    |el| {
+                                                        el.child(
+                                                            h_flex()
+                                                                .pt(px(8.0))
+                                                                .px_1()
+                                                                .gap(px(6.0))
+                                                                .flex_wrap()
+                                                                .when(prep_mins.is_none(), |c| {
+                                                                    c.child(
+                                                                        div()
+                                                                            .id("nl-add-prep")
+                                                                            .h(px(26.0))
+                                                                            .px_2p5()
+                                                                            .rounded(px(999.0))
+                                                                            .bg(pal.bg_pill)
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                pal.border
+                                                                                    .alpha(0.75),
+                                                                            )
+                                                                            .hover(|s| {
+                                                                                s.bg(pal.bg_hover)
+                                                                            })
+                                                                            .cursor_pointer()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .text_xs()
+                                                                            .font_medium()
+                                                                            .text_color(
+                                                                                pal.text_secondary,
+                                                                            )
+                                                                            .on_click(cx.listener(
+                                                                                |this,
+                                                                                 _,
+                                                                                 window,
+                                                                                 cx| {
+                                                                                    this.set_nl_prep(
+                                                                                        Some(30),
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                            .child(txt.nl_chip_prep),
+                                                                    )
+                                                                })
+                                                                .when(followup_mins.is_none(), |c| {
+                                                                    c.child(
+                                                                        div()
+                                                                            .id("nl-add-fu")
+                                                                            .h(px(26.0))
+                                                                            .px_2p5()
+                                                                            .rounded(px(999.0))
+                                                                            .bg(pal.bg_pill)
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                pal.border
+                                                                                    .alpha(0.75),
+                                                                            )
+                                                                            .hover(|s| {
+                                                                                s.bg(pal.bg_hover)
+                                                                            })
+                                                                            .cursor_pointer()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .text_xs()
+                                                                            .font_medium()
+                                                                            .text_color(
+                                                                                pal.text_secondary,
+                                                                            )
+                                                                            .on_click(cx.listener(
+                                                                                |this,
+                                                                                 _,
+                                                                                 window,
+                                                                                 cx| {
+                                                                                    this.set_nl_followup(
+                                                                                        Some(30),
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                            .child(
+                                                                                txt.nl_chip_followup,
+                                                                            ),
+                                                                    )
+                                                                }),
+                                                        )
+                                                    },
+                                                )
+                                            }),
                                     )
                                     // 右下角深色主按钮（紧贴底部，零悬空留白）
                                     .child(
@@ -1237,6 +2208,9 @@ impl Day0App {
     ) -> AnyElement {
         let lang = self.prefs.lang;
         let txt = UiText::of(lang);
+        let dark = self.prefs.dark_mode;
+        let is_glass = self.is_glass();
+        let g = pal.glass(dark);
         let query = self.nl_input.read(cx).value().trim().to_string();
         let count_badge = UiText::nl_times_badge(lang, self.nl_candidates.len());
 
@@ -1251,10 +2225,18 @@ impl Day0App {
             .pl_3p5()
             .pr_2()
             .rounded(px(999.0))
-            .bg(pal.bg_elevated)
+            .bg(if is_glass {
+                g.popover_bg
+            } else {
+                pal.bg_elevated
+            })
             .border_1()
-            .border_color(pal.border)
-            .shadow_xl()
+            .border_color(if is_glass { g.border } else { pal.border })
+            .when(is_glass, |el| {
+                el.shadow(glass_panel_shadows(&g))
+                    .child(render_glass_top_rim(18.0, g.rim_light))
+            })
+            .when(!is_glass, |el| el.shadow_xl())
             .occlude()
             .flex()
             .items_center()

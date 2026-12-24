@@ -362,6 +362,8 @@ pub struct LiquidPillFrame {
     pub bridge_blend: f32,
     pub minutes: u16,
     pub color: CalendarColor,
+    /// 当前附着卡片是否以饱和色块样式渲染（用于混合模式下按单卡匹配液态胶囊配色）
+    pub solid: bool,
     pub still_animating: bool,
 }
 
@@ -676,6 +678,7 @@ impl LiquidPillState {
                     bridge_blend: *bridge_blend,
                     minutes: *minutes,
                     color: *color,
+                    solid: edge.solid,
                     still_animating,
                 })
             }
@@ -782,6 +785,7 @@ impl LiquidPillState {
                     bridge_blend: *bridge_blend,
                     minutes: *minutes,
                     color: *color,
+                    solid: edge.solid,
                     still_animating: true,
                 })
             }

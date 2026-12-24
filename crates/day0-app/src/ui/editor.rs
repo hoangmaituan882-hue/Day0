@@ -1,7 +1,7 @@
 use chrono::{Duration, NaiveDate};
 use gpui::{Pixels, Point};
 
-use day0_core::model::{CalendarColor, CalendarEvent, Recurrence};
+use day0_core::model::{CalendarColor, CalendarEvent, MAX_DAY_END_MINS, PrepKind, Recurrence};
 
 /// 正在新建或编辑中的日程草稿状态（支持贴靠卡片旁的轻浮层定位）。
 #[derive(Clone, Debug)]
@@ -19,6 +19,18 @@ pub struct EventDraft {
     pub secondary: bool,
     /// 可选自定义图标标识：`None`=自动匹配，`Some("")`=隐藏，`Some(key)`=手动图标
     pub icon: Option<String>,
+    /// 混合卡片模式下的单卡饱和色块标记
+    pub solid_accent: bool,
+    /// 开始前行程/准备时间（分钟，0 表示无）
+    pub prep_mins: u16,
+    /// 开始前行程/准备类型
+    pub prep_kind: PrepKind,
+    /// 单卡斜纹虚线背景样式
+    pub striped: bool,
+    /// 外部同步来源标识（如 `"gcal:primary"` / `"ics:<feed_id>"`）
+    pub external_source: Option<String>,
+    /// 外部事件唯一标识
+    pub external_id: Option<String>,
     /// 轻浮层锚点（窗口坐标）；None 表示居中弹出（例如顶栏 `+` 或快捷键 `N`）
     pub anchor: Option<Point<Pixels>>,
 }
@@ -28,10 +40,12 @@ impl EventDraft {
         date: NaiveDate,
         start_min: u16,
         end_min: u16,
+        max_end_min: u16,
         anchor: Option<Point<Pixels>>,
     ) -> Self {
+        let hi = max_end_min.clamp(24 * 60, MAX_DAY_END_MINS);
         let clamped_start = start_min.min(24 * 60 - 15);
-        let clamped_end = end_min.max(clamped_start + 15).min(24 * 60);
+        let clamped_end = end_min.max(clamped_start + 15).min(hi);
         Self {
             id: None,
             start_date: date,
@@ -45,6 +59,12 @@ impl EventDraft {
             completed: false,
             secondary: false,
             icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
             anchor,
         }
     }
@@ -56,13 +76,19 @@ impl EventDraft {
             end_date: ev.end_date.max(ev.start_date),
             all_day: ev.all_day,
             start_min: ev.start_min,
-            end_min: ev.end_min.max(ev.start_min + 15),
+            end_min: ev.effective_end_min(),
             color: ev.color,
             recurrence: ev.recurrence,
             todo_id: ev.todo_id.clone(),
             completed: ev.completed,
             secondary: ev.secondary,
             icon: ev.icon.clone(),
+            solid_accent: ev.solid_accent,
+            prep_mins: ev.prep_mins,
+            prep_kind: ev.prep_kind,
+            striped: ev.striped,
+            external_source: ev.external_source.clone(),
+            external_id: ev.external_id.clone(),
             anchor,
         }
     }
@@ -84,32 +110,37 @@ impl EventDraft {
         self.end_min.saturating_sub(self.start_min).max(15)
     }
 
-    pub fn set_duration(&mut self, mins: u16) {
-        let max_dur = (24 * 60_u16).saturating_sub(self.start_min).max(15);
+    pub fn set_duration(&mut self, mins: u16, max_end_min: u16) {
+        let hi = max_end_min.clamp(24 * 60, MAX_DAY_END_MINS);
+        let max_dur = hi.saturating_sub(self.start_min).max(15);
         let next = mins.clamp(15, max_dur);
-        self.end_min = (self.start_min + next).min(24 * 60);
+        self.end_min = (self.start_min + next).min(hi);
     }
 
-    pub fn shift_end_min(&mut self, delta: i32) {
+    pub fn shift_end_min(&mut self, delta: i32, max_end_min: u16) {
+        let hi = max_end_min.clamp(24 * 60, MAX_DAY_END_MINS);
         let next_end = (self.end_min as i32 + delta)
-            .clamp((self.start_min + 15) as i32, (24 * 60) as i32) as u16;
+            .clamp((self.start_min + 15) as i32, hi as i32) as u16;
         self.end_min = next_end;
     }
 
-    pub fn shift_start_min(&mut self, delta: i32) {
+    pub fn shift_start_min(&mut self, delta: i32, max_end_min: u16) {
+        let hi = max_end_min.clamp(24 * 60, MAX_DAY_END_MINS);
         let duration = self.duration_mins();
         let next_start = (self.start_min as i32 + delta).clamp(0, (24 * 60 - 15) as i32) as u16;
         self.start_min = next_start;
-        self.end_min = (next_start + duration).min(24 * 60);
+        self.end_min = (next_start + duration).min(hi);
     }
 
-    pub fn adjust_duration(&mut self, delta: i32) {
+    pub fn adjust_duration(&mut self, delta: i32, max_end_min: u16) {
+        let hi = max_end_min.clamp(24 * 60, MAX_DAY_END_MINS);
         let cur = self.end_min.saturating_sub(self.start_min).max(15) as i32;
-        let next_dur = (cur + delta).clamp(15, (24 * 60 - self.start_min) as i32) as u16;
-        self.end_min = (self.start_min + next_dur).min(24 * 60);
+        let next_dur = (cur + delta).clamp(15, (hi - self.start_min) as i32) as u16;
+        self.end_min = (self.start_min + next_dur).min(hi);
     }
 
-    pub fn into_event(self, title: String, notes: String) -> CalendarEvent {
+    pub fn into_event(self, title: String, notes: String, max_end_min: u16) -> CalendarEvent {
+        let hi = max_end_min.clamp(24 * 60, MAX_DAY_END_MINS).max(self.end_min.min(MAX_DAY_END_MINS));
         let id = self
             .id
             .unwrap_or_else(|| format!("ev-{}", uuid::Uuid::new_v4().simple()));
@@ -126,13 +157,23 @@ impl EventDraft {
             end_date,
             all_day: self.all_day,
             start_min: self.start_min,
-            end_min: self.end_min.max(self.start_min + 15).min(24 * 60),
+            end_min: self.end_min.max(self.start_min + 15).min(hi),
             color: self.color,
             recurrence: self.recurrence,
             todo_id: self.todo_id,
             completed: self.completed,
             secondary: self.secondary,
             icon: self.icon,
+            solid_accent: self.solid_accent,
+            prep_mins: if self.all_day { 0 } else { self.prep_mins },
+            prep_kind: if self.all_day || self.prep_mins == 0 {
+                PrepKind::None
+            } else {
+                self.prep_kind.or_default_prep()
+            },
+            striped: self.striped,
+            external_source: self.external_source,
+            external_id: self.external_id,
         }
     }
 }

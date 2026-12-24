@@ -24,6 +24,27 @@ pub enum UndoAction {
         todo_after: TodoItem,
         event: CalendarEvent,
     },
+    DeleteTodo {
+        label: &'static str,
+        removed_todo: TodoItem,
+        linked_event: Option<CalendarEvent>,
+    },
+    UnscheduleTodo {
+        label: &'static str,
+        todo_before: TodoItem,
+        todo_after: TodoItem,
+        removed_event: CalendarEvent,
+    },
+    ConvertEventToTodo {
+        label: &'static str,
+        removed_event: Option<CalendarEvent>,
+        created_todo: TodoItem,
+    },
+    CreateTodo {
+        label: &'static str,
+        created_todo: TodoItem,
+        linked_event: Option<CalendarEvent>,
+    },
 }
 
 impl UndoAction {
@@ -32,7 +53,11 @@ impl UndoAction {
             Self::UpsertEvent { label, .. }
             | Self::DeleteEvent { label, .. }
             | Self::CreateBatch { label, .. }
-            | Self::ScheduleTodo { label, .. } => label,
+            | Self::ScheduleTodo { label, .. }
+            | Self::DeleteTodo { label, .. }
+            | Self::UnscheduleTodo { label, .. }
+            | Self::ConvertEventToTodo { label, .. }
+            | Self::CreateTodo { label, .. } => label,
         }
     }
 }
@@ -103,6 +128,12 @@ mod tests {
             completed: false,
             secondary: false,
             icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: crate::model::PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
         }
     }
 
@@ -154,5 +185,47 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, MAX_HISTORY);
+    }
+
+    #[test]
+    fn todo_cascade_and_unschedule_actions_roundtrip() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let ev = dummy_event("ev-todo-1", 600);
+        let todo_sched = TodoItem {
+            id: "t-1".into(),
+            title: "交付整理".into(),
+            notes: String::new(),
+            due_date: Some(d),
+            priority: 1,
+            color: CalendarColor::Amber,
+            completed: false,
+            scheduled_event_id: Some(ev.id.clone()),
+            created_at_ms: 1,
+        };
+        let mut todo_unsched = todo_sched.clone();
+        todo_unsched.scheduled_event_id = None;
+
+        let mut h = HistoryStack::new();
+        h.push(UndoAction::DeleteTodo {
+            label: "删除待办",
+            removed_todo: todo_sched.clone(),
+            linked_event: Some(ev.clone()),
+        });
+        h.push(UndoAction::UnscheduleTodo {
+            label: "退回待办",
+            todo_before: todo_sched,
+            todo_after: todo_unsched.clone(),
+            removed_event: ev,
+        });
+        h.push(UndoAction::ConvertEventToTodo {
+            label: "转为待办",
+            removed_event: None,
+            created_todo: todo_unsched,
+        });
+
+        assert_eq!(h.pop_undo().unwrap().label(), "转为待办");
+        assert_eq!(h.pop_undo().unwrap().label(), "退回待办");
+        assert_eq!(h.pop_undo().unwrap().label(), "删除待办");
+        assert_eq!(h.pop_redo().unwrap().label(), "删除待办");
     }
 }

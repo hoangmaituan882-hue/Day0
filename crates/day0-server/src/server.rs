@@ -1,0 +1,1107 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+
+use crate::store::{BackupStore, StoreError};
+
+pub const SERVICE_NAME: &str = "day0-server";
+pub const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 64;
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(15);
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(5 * 60);
+const RATE_LIMIT_MAX_FAILURES: usize = 10;
+
+/// 恒定时间字节比较，避免时序侧信道泄露令牌。
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+struct RateLimiter {
+    failures: HashMap<IpAddr, Vec<Instant>>,
+}
+
+impl RateLimiter {
+    fn new() -> Self {
+        Self {
+            failures: HashMap::new(),
+        }
+    }
+
+    fn is_limited(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let Some(entries) = self.failures.get_mut(&ip) else {
+            return false;
+        };
+        entries.retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
+        if entries.is_empty() {
+            self.failures.remove(&ip);
+            return false;
+        }
+        entries.len() >= RATE_LIMIT_MAX_FAILURES
+    }
+
+    fn record_failure(&mut self, ip: IpAddr, now: Instant) {
+        if self.failures.len() > 4096 {
+            self.failures.retain(|_, v| {
+                v.retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
+                !v.is_empty()
+            });
+        }
+        let entries = self.failures.entry(ip).or_default();
+        entries.retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
+        entries.push(now);
+    }
+}
+
+pub struct ServerState {
+    pub store: Mutex<BackupStore>,
+    token: String,
+    ics_token: String,
+    web_dir: Option<PathBuf>,
+    rate_limiter: Mutex<RateLimiter>,
+}
+
+impl ServerState {
+    pub fn new(
+        store: BackupStore,
+        token: String,
+        ics_token: String,
+        web_dir: Option<PathBuf>,
+    ) -> Self {
+        let canonical_web_dir = web_dir.and_then(|dir| {
+            let canon = fs::canonicalize(&dir).ok()?;
+            if canon.is_dir() { Some(canon) } else { None }
+        });
+        Self {
+            store: Mutex::new(store),
+            token,
+            ics_token,
+            web_dir: canonical_web_dir,
+            rate_limiter: Mutex::new(RateLimiter::new()),
+        }
+    }
+
+    pub fn has_web_dir(&self) -> bool {
+        self.web_dir.is_some()
+    }
+
+    fn is_rate_limited(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        self.rate_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_limited(ip, now)
+    }
+
+    fn record_auth_failure(&self, ip: IpAddr) {
+        let now = Instant::now();
+        self.rate_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_failure(ip, now);
+    }
+}
+
+pub fn run_server(addr: &str, state: Arc<ServerState>) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    serve_listener(listener, state)
+}
+
+pub fn serve_listener(listener: TcpListener, state: Arc<ServerState>) -> std::io::Result<()> {
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    for incoming in listener.incoming() {
+        let mut stream = match incoming {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("accept error: {e}");
+                continue;
+            }
+        };
+        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_CONNS {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = write_http_response(
+                &mut stream,
+                &HttpResponse::error(503, "server busy"),
+                false,
+            );
+            continue;
+        }
+        let peer_ip = stream
+            .peer_addr()
+            .map(|a| a.ip())
+            .unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        let state = Arc::clone(&state);
+        let counter = Arc::clone(&active_conns);
+        thread::spawn(move || {
+            struct ConnGuard(Arc<AtomicUsize>);
+            impl Drop for ConnGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _guard = ConnGuard(counter);
+            handle_connection(stream, peer_ip, &state);
+        });
+    }
+    Ok(())
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct HttpResponse {
+    status: u16,
+    reason: &'static str,
+    content_type: &'static str,
+    extra_headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn json(status: u16, value: serde_json::Value) -> Self {
+        let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+        Self {
+            status,
+            reason: status_reason(status),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: Vec::new(),
+            body,
+        }
+    }
+
+    fn raw_json(status: u16, body: String) -> Self {
+        Self {
+            status,
+            reason: status_reason(status),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: Vec::new(),
+            body: body.into_bytes(),
+        }
+    }
+
+    fn error(status: u16, message: impl Into<String>) -> Self {
+        Self::json(status, json!({ "error": message.into() }))
+    }
+
+    fn rate_limited() -> Self {
+        let mut resp = Self::error(429, "too many authentication failures");
+        resp.extra_headers.push(("Retry-After", "300".to_string()));
+        resp
+    }
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+pub fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: &ServerState) {
+    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+
+    let (resp, head_only) = match read_http_request(&mut stream) {
+        Ok(req) => {
+            let client_ip = resolve_client_ip(peer_ip, &req.headers);
+            let head_only = req.method == "HEAD";
+            (route_request(&req, client_ip, state), head_only)
+        }
+        Err(resp) => (resp, false),
+    };
+
+    let _ = write_http_response(&mut stream, &resp, head_only);
+}
+
+/// 仅当直连来源为本机回环（反代 Caddy / Nginx / Cloudflare Tunnel）时解析代理客户端 IP，
+/// 避免单互联网来源触发限流误伤其他客户端，同时防止公网直连伪造 `X-Forwarded-For`。
+fn resolve_client_ip(peer_ip: IpAddr, headers: &HashMap<String, String>) -> IpAddr {
+    if !peer_ip.is_loopback() {
+        return peer_ip;
+    }
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    {
+        return real_ip;
+    }
+    if let Some(xff) = headers.get("x-forwarded-for") {
+        if let Some(first) = xff.split(',').next().and_then(|s| s.trim().parse::<IpAddr>().ok()) {
+            return first;
+        }
+    }
+    peer_ip
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpResponse> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err(HttpResponse::error(400, "request headers too large"));
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => return Err(HttpResponse::error(400, "empty request")),
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.len() > MAX_HEADER_BYTES && find_header_end(&buf).is_none() {
+                    return Err(HttpResponse::error(400, "request headers too large"));
+                }
+            }
+            Err(_) => return Err(HttpResponse::error(400, "failed reading request headers")),
+        }
+    };
+
+    let header_bytes = &buf[..header_end];
+    if header_bytes.len() > MAX_HEADER_BYTES {
+        return Err(HttpResponse::error(400, "request headers too large"));
+    }
+
+    let header_str = std::str::from_utf8(header_bytes)
+        .map_err(|_| HttpResponse::error(400, "invalid header encoding"))?;
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| HttpResponse::error(400, "missing request line"))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| HttpResponse::error(400, "missing method"))?
+        .to_string();
+    let raw_target = parts
+        .next()
+        .ok_or_else(|| HttpResponse::error(400, "missing target"))?;
+    let _version = parts
+        .next()
+        .ok_or_else(|| HttpResponse::error(400, "missing http version"))?;
+    let path = raw_target
+        .split_once('?')
+        .map(|(p, _)| p)
+        .unwrap_or(raw_target)
+        .to_string();
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    let mut content_length: Option<usize> = None;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(HttpResponse::error(400, "malformed header"));
+        };
+        let key = name.trim().to_ascii_lowercase();
+        let value = val.trim().to_string();
+        if key == "content-length" {
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| HttpResponse::error(400, "invalid Content-Length"))?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(HttpResponse::error(400, "conflicting Content-Length"));
+            }
+            if parsed > MAX_BODY_BYTES {
+                return Err(HttpResponse::error(413, "payload too large"));
+            }
+            content_length = Some(parsed);
+        }
+        if key == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+            return Err(HttpResponse::error(
+                411,
+                "chunked transfer-encoding is not supported; send Content-Length",
+            ));
+        }
+        headers.insert(key, value);
+    }
+
+    let body_start = header_end + 4;
+    let body = if let Some(expected_len) = content_length {
+        let mut body = Vec::with_capacity(expected_len.min(64 * 1024));
+        if buf.len() > body_start {
+            let take = (buf.len() - body_start).min(expected_len);
+            body.extend_from_slice(&buf[body_start..body_start + take]);
+        }
+        while body.len() < expected_len {
+            let remaining = expected_len - body.len();
+            let to_read = remaining.min(tmp.len());
+            match stream.read(&mut tmp[..to_read]) {
+                Ok(0) => return Err(HttpResponse::error(400, "unexpected EOF in request body")),
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+                Err(_) => return Err(HttpResponse::error(400, "failed reading request body")),
+            }
+        }
+        body
+    } else {
+        Vec::new()
+    };
+
+    Ok(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    resp: &HttpResponse,
+    head_only: bool,
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n\
+         Content-Type: {}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Cache-Control: no-store\r\n",
+        resp.status,
+        resp.reason,
+        resp.content_type,
+        resp.body.len()
+    );
+    for (k, v) in &resp.extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+
+    stream.write_all(head.as_bytes())?;
+    if !head_only {
+        stream.write_all(&resp.body)?;
+    }
+    stream.flush()
+}
+
+fn require_bearer(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Result<(), HttpResponse> {
+    if state.is_rate_limited(peer_ip) {
+        return Err(HttpResponse::rate_limited());
+    }
+
+    let provided = req
+        .headers
+        .get("authorization")
+        .and_then(|raw| {
+            let (scheme, token) = raw.split_once(' ')?;
+            if scheme.eq_ignore_ascii_case("bearer") {
+                Some(token.trim())
+            } else {
+                None
+            }
+        })
+        .unwrap_or("");
+
+    if !provided.is_empty() && constant_time_eq(provided.as_bytes(), state.token.as_bytes()) {
+        return Ok(());
+    }
+
+    state.record_auth_failure(peer_ip);
+    Err(HttpResponse::error(401, "unauthorized"))
+}
+
+fn route_request(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> HttpResponse {
+    let path = req.path.as_str();
+
+    if path == "/" {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(405, "method not allowed");
+        }
+        if let Some(ref web_dir) = state.web_dir {
+            return serve_static_file(web_dir, "/index.html");
+        }
+        return HttpResponse::json(
+            200,
+            json!({
+                "service": SERVICE_NAME,
+                "version": SERVICE_VERSION,
+                "endpoints": [
+                    "GET /api/health",
+                    "POST /api/backups",
+                    "GET /api/backups",
+                    "GET /api/backups/latest",
+                    "GET /api/backups/{rev}",
+                    "POST /api/backups/{rev}/promote",
+                    "GET /api/ics/{ics_token}/day0.ics"
+                ]
+            }),
+        );
+    }
+
+    if path == "/api/health" {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(405, "method not allowed");
+        }
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        return HttpResponse::json(
+            200,
+            json!({
+                "ok": true,
+                "service": SERVICE_NAME,
+                "version": SERVICE_VERSION,
+                "head_rev": store.head_rev(),
+                "revisions": store.revision_count(),
+            }),
+        );
+    }
+
+    if path == "/api/backups" {
+        if let Err(resp) = require_bearer(req, peer_ip, state) {
+            return resp;
+        }
+        return match req.method.as_str() {
+            "POST" => {
+                let raw = match std::str::from_utf8(&req.body) {
+                    Ok(s) => s,
+                    Err(_) => return HttpResponse::error(400, "request body must be valid UTF-8"),
+                };
+                let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+                match store.save_backup(raw) {
+                    Ok(saved) => HttpResponse::json(
+                        201,
+                        json!({
+                            "ok": true,
+                            "rev": saved.rev,
+                            "checksum": saved.checksum,
+                            "events_count": saved.events_count,
+                            "todos_count": saved.todos_count,
+                            "exported_at": saved.exported_at,
+                        }),
+                    ),
+                    Err(StoreError::InvalidPayload(msg)) => HttpResponse::error(400, msg),
+                    Err(StoreError::Internal(msg)) => HttpResponse::error(500, msg),
+                }
+            }
+            "GET" => {
+                let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+                let (head_rev, revisions) = store.list_revisions();
+                HttpResponse::json(
+                    200,
+                    json!({
+                        "head_rev": head_rev,
+                        "revisions": revisions,
+                    }),
+                )
+            }
+            _ => HttpResponse::error(405, "method not allowed"),
+        };
+    }
+
+    if path == "/api/backups/latest" {
+        if let Err(resp) = require_bearer(req, peer_ip, state) {
+            return resp;
+        }
+        if req.method != "GET" {
+            return HttpResponse::error(405, "method not allowed");
+        }
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        return match store.get_latest_raw() {
+            Ok(Some(raw)) => HttpResponse::raw_json(200, raw),
+            Ok(None) => HttpResponse::error(404, "no backups stored"),
+            Err(StoreError::Internal(msg)) => HttpResponse::error(500, msg),
+            Err(StoreError::InvalidPayload(msg)) => HttpResponse::error(400, msg),
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/backups/") {
+        if let Some(rev_str) = rest.strip_suffix("/promote") {
+            if let Err(resp) = require_bearer(req, peer_ip, state) {
+                return resp;
+            }
+            if req.method != "POST" {
+                return HttpResponse::error(405, "method not allowed");
+            }
+            let Ok(rev) = rev_str.parse::<u64>() else {
+                return HttpResponse::error(404, "revision not found");
+            };
+            let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+            return match store.promote_revision(rev) {
+                Ok(Some(head_rev)) => HttpResponse::json(
+                    200,
+                    json!({
+                        "ok": true,
+                        "head_rev": head_rev,
+                    }),
+                ),
+                Ok(None) => HttpResponse::error(404, "revision not found"),
+                Err(StoreError::Internal(msg)) => HttpResponse::error(500, msg),
+                Err(StoreError::InvalidPayload(msg)) => HttpResponse::error(400, msg),
+            };
+        }
+
+        if !rest.contains('/') {
+            if let Err(resp) = require_bearer(req, peer_ip, state) {
+                return resp;
+            }
+            if req.method != "GET" {
+                return HttpResponse::error(405, "method not allowed");
+            }
+            let Ok(rev) = rest.parse::<u64>() else {
+                return HttpResponse::error(404, "revision not found");
+            };
+            let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+            return match store.get_revision_raw(rev) {
+                Ok(Some(raw)) => HttpResponse::raw_json(200, raw),
+                Ok(None) => HttpResponse::error(404, "revision not found"),
+                Err(StoreError::Internal(msg)) => HttpResponse::error(500, msg),
+                Err(StoreError::InvalidPayload(msg)) => HttpResponse::error(400, msg),
+            };
+        }
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/ics/")
+        && let Some(provided_token) = rest.strip_suffix("/day0.ics")
+        && !provided_token.contains('/')
+    {
+        if req.method != "GET" {
+            return HttpResponse::error(405, "method not allowed");
+        }
+        if state.is_rate_limited(peer_ip) {
+            return HttpResponse::rate_limited();
+        }
+        if provided_token.is_empty()
+            || !constant_time_eq(provided_token.as_bytes(), state.ics_token.as_bytes())
+        {
+            state.record_auth_failure(peer_ip);
+            return HttpResponse::error(401, "unauthorized");
+        }
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        return match store.export_head_ics() {
+            Ok(ics) => HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "text/calendar; charset=utf-8",
+                extra_headers: vec![(
+                    "Content-Disposition",
+                    "inline; filename=\"day0.ics\"".to_string(),
+                )],
+                body: ics.into_bytes(),
+            },
+            Err(StoreError::Internal(msg)) => HttpResponse::error(500, msg),
+            Err(StoreError::InvalidPayload(msg)) => HttpResponse::error(400, msg),
+        };
+    }
+
+    if !path.starts_with("/api/")
+        && let Some(ref web_dir) = state.web_dir
+    {
+        if req.method != "GET" {
+            return HttpResponse::error(405, "method not allowed");
+        }
+        return serve_static_file(web_dir, path);
+    }
+
+    HttpResponse::error(404, "not found")
+}
+
+fn serve_static_file(canonical_root: &Path, raw_path: &str) -> HttpResponse {
+    let Some(decoded) = percent_decode(raw_path) else {
+        return HttpResponse::error(400, "invalid path encoding");
+    };
+    if decoded.contains('\0') || decoded.contains('\\') {
+        return HttpResponse::error(403, "forbidden");
+    }
+
+    let trimmed = decoded.trim_start_matches('/');
+    let rel = Path::new(trimmed);
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return HttpResponse::error(403, "forbidden");
+            }
+            Component::CurDir => {}
+        }
+    }
+
+    let candidate = canonical_root.join(rel);
+    let canon = match fs::canonicalize(&candidate) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return HttpResponse::error(404, "not found");
+        }
+        Err(_) => return HttpResponse::error(403, "forbidden"),
+    };
+
+    if !canon.starts_with(canonical_root) {
+        return HttpResponse::error(403, "forbidden");
+    }
+    if !canon.is_file() {
+        return HttpResponse::error(404, "not found");
+    }
+
+    let body = match fs::read(&canon) {
+        Ok(b) => b,
+        Err(_) => return HttpResponse::error(500, "failed reading static file"),
+    };
+
+    HttpResponse {
+        status: 200,
+        reason: "OK",
+        content_type: mime_type_for(&canon),
+        extra_headers: Vec::new(),
+        body,
+    }
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn mime_type_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("json") => "application/json; charset=utf-8",
+        Some("ico") => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use day0_core::backup::{build_backup_envelope, serialize_backup_envelope};
+    use day0_core::model::{AppPrefs, CalendarColor, CalendarEvent, PrepKind, Recurrence};
+    use std::net::SocketAddr;
+    use uuid::Uuid;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("day0-server-test-{label}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn make_backup(title: &str) -> String {
+        let ev = CalendarEvent {
+            id: format!("ev-{title}"),
+            title: title.to_string(),
+            notes: "test note".to_string(),
+            start_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            end_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            all_day: false,
+            start_min: 10 * 60,
+            end_min: 11 * 60,
+            color: CalendarColor::Sky,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+        };
+        let env = build_backup_envelope(&[ev], &[], &AppPrefs::default(), "TestPC").unwrap();
+        serialize_backup_envelope(&env).unwrap()
+    }
+
+    struct RawResp {
+        status: u16,
+        headers: HashMap<String, String>,
+        body: String,
+    }
+
+    fn spawn_test_server(state: Arc<ServerState>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let _ = serve_listener(listener, state);
+        });
+        addr
+    }
+
+    fn send_http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> RawResp {
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !body.is_empty() {
+            req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        if !body.is_empty() {
+            // Split body into two writes to verify partial TCP read handling
+            let mid = body.len() / 2;
+            stream.write_all(&body.as_bytes()[..mid]).unwrap();
+            stream.flush().unwrap();
+            stream.write_all(&body.as_bytes()[mid..]).unwrap();
+        }
+        stream.flush().unwrap();
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let sep = find_header_end(&raw).expect("valid HTTP response");
+        let head = std::str::from_utf8(&raw[..sep]).unwrap();
+        let body_str = String::from_utf8_lossy(&raw[sep + 4..]).to_string();
+
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap();
+        let status = status_line.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        let mut resp_headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        RawResp {
+            status,
+            headers: resp_headers,
+            body: body_str,
+        }
+    }
+
+    #[test]
+    fn constant_time_eq_works() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreu"));
+        assert!(!constant_time_eq(b"secret", b"secret2"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn auth_and_rate_limit_enforced() {
+        let dir = TempDir::new("ratelimit");
+        let store = BackupStore::open(dir.path.clone()).unwrap();
+        let state = Arc::new(ServerState::new(
+            store,
+            "good-token".to_string(),
+            "good-ics".to_string(),
+            None,
+        ));
+        let addr = spawn_test_server(state);
+
+        // Missing auth -> 401
+        let r = send_http(addr, "GET", "/api/backups", &[], "");
+        assert_eq!(r.status, 401);
+        assert_eq!(r.headers.get("x-content-type-options").map(String::as_str), Some("nosniff"));
+        assert_eq!(r.headers.get("x-frame-options").map(String::as_str), Some("DENY"));
+        assert_eq!(r.headers.get("cache-control").map(String::as_str), Some("no-store"));
+
+        // Exhaust 10 failures (1 already done above, do 9 more)
+        for _ in 0..9 {
+            let r = send_http(addr, "GET", "/api/backups", &[("Authorization", "Bearer wrong")], "");
+            assert_eq!(r.status, 401);
+        }
+
+        // 11th request (even with valid token!) -> 429
+        let r = send_http(addr, "GET", "/api/backups", &[("Authorization", "Bearer good-token")], "");
+        assert_eq!(r.status, 429);
+        assert_eq!(r.headers.get("retry-after").map(String::as_str), Some("300"));
+    }
+
+    #[test]
+    fn backup_lifecycle_promote_and_ics_feed() {
+        let dir = TempDir::new("lifecycle");
+        let store = BackupStore::open(dir.path.clone()).unwrap();
+        let state = Arc::new(ServerState::new(
+            store,
+            "tok-123".to_string(),
+            "ics-456".to_string(),
+            None,
+        ));
+        let addr = spawn_test_server(state);
+        let auth = [("Authorization", "Bearer tok-123")];
+
+        // Health without auth
+        let h = send_http(addr, "GET", "/api/health", &[], "");
+        assert_eq!(h.status, 200);
+        let hj: serde_json::Value = serde_json::from_str(&h.body).unwrap();
+        assert_eq!(hj["ok"], true);
+        assert!(hj["head_rev"].is_null());
+
+        // Root returns service JSON when web_dir unset
+        let root = send_http(addr, "GET", "/", &[], "");
+        assert_eq!(root.status, 200);
+        let rj: serde_json::Value = serde_json::from_str(&root.body).unwrap();
+        assert_eq!(rj["service"], "day0-server");
+
+        // Empty ICS before any uploads is still valid VCALENDAR
+        let empty_ics = send_http(addr, "GET", "/api/ics/ics-456/day0.ics", &[], "");
+        assert_eq!(empty_ics.status, 200);
+        assert!(empty_ics.body.contains("BEGIN:VCALENDAR"));
+        assert!(empty_ics.body.contains("END:VCALENDAR"));
+
+        // Wrong ICS token -> 401
+        let bad_ics = send_http(addr, "GET", "/api/ics/wrong/day0.ics", &[], "");
+        assert_eq!(bad_ics.status, 401);
+
+        // Upload valid backup rev 1
+        let b1 = make_backup("Rev One Meeting");
+        let u1 = send_http(addr, "POST", "/api/backups", &auth, &b1);
+        assert_eq!(u1.status, 201);
+        let u1j: serde_json::Value = serde_json::from_str(&u1.body).unwrap();
+        assert_eq!(u1j["ok"], true);
+        assert_eq!(u1j["rev"], 1);
+        assert_eq!(u1j["events_count"], 1);
+
+        // Upload tampered backup -> 400
+        let tampered = b1.replace("Rev One Meeting", "Hacked Meeting");
+        let ubad = send_http(addr, "POST", "/api/backups", &auth, &tampered);
+        assert_eq!(ubad.status, 400);
+
+        // Upload valid backup rev 2
+        let b2 = make_backup("Rev Two Meeting");
+        let u2 = send_http(addr, "POST", "/api/backups", &auth, &b2);
+        assert_eq!(u2.status, 201);
+        let u2j: serde_json::Value = serde_json::from_str(&u2.body).unwrap();
+        assert_eq!(u2j["rev"], 2);
+
+        // List revisions newest-first
+        let list = send_http(addr, "GET", "/api/backups", &auth, "");
+        assert_eq!(list.status, 200);
+        let lj: serde_json::Value = serde_json::from_str(&list.body).unwrap();
+        assert_eq!(lj["head_rev"], 2);
+        assert_eq!(lj["revisions"][0]["rev"], 2);
+        assert_eq!(lj["revisions"][1]["rev"], 1);
+
+        // Latest returns rev 2
+        let latest = send_http(addr, "GET", "/api/backups/latest", &auth, "");
+        assert_eq!(latest.status, 200);
+        assert!(latest.body.contains("Rev Two Meeting"));
+
+        // Fetch specific rev 1
+        let r1 = send_http(addr, "GET", "/api/backups/1", &auth, "");
+        assert_eq!(r1.status, 200);
+        assert!(r1.body.contains("Rev One Meeting"));
+
+        // ICS feed contains rev 2 event title
+        let ics = send_http(addr, "GET", "/api/ics/ics-456/day0.ics", &[], "");
+        assert_eq!(ics.status, 200);
+        assert!(ics.headers.get("content-type").unwrap().contains("text/calendar"));
+        assert!(ics.body.contains("BEGIN:VCALENDAR"));
+        assert!(ics.body.contains("Rev Two Meeting"));
+
+        // Promote rev 1 -> latest & ICS switch to rev 1
+        let prom = send_http(addr, "POST", "/api/backups/1/promote", &auth, "");
+        assert_eq!(prom.status, 200);
+        let pj: serde_json::Value = serde_json::from_str(&prom.body).unwrap();
+        assert_eq!(pj["head_rev"], 1);
+
+        let latest_after = send_http(addr, "GET", "/api/backups/latest", &auth, "");
+        assert_eq!(latest_after.status, 200);
+        assert!(latest_after.body.contains("Rev One Meeting"));
+
+        let ics_after = send_http(addr, "GET", "/api/ics/ics-456/day0.ics", &[], "");
+        assert_eq!(ics_after.status, 200);
+        assert!(ics_after.body.contains("Rev One Meeting"));
+    }
+
+    #[test]
+    fn web_dir_serves_static_and_blocks_traversal() {
+        let dir = TempDir::new("webdir");
+        let data_dir = dir.path.join("data");
+        let web_dir = dir.path.join("web");
+        fs::create_dir_all(&web_dir).unwrap();
+        fs::write(web_dir.join("index.html"), "<h1>Day0</h1>").unwrap();
+        fs::write(dir.path.join("secret.txt"), "top-secret").unwrap();
+
+        let store = BackupStore::open(data_dir).unwrap();
+        let state = Arc::new(ServerState::new(
+            store,
+            "tok".to_string(),
+            "ics".to_string(),
+            Some(web_dir),
+        ));
+        let addr = spawn_test_server(state);
+
+        let index = send_http(addr, "GET", "/", &[], "");
+        assert_eq!(index.status, 200);
+        assert_eq!(index.body, "<h1>Day0</h1>");
+        assert!(index.headers.get("content-type").unwrap().contains("text/html"));
+
+        let t1 = send_http(addr, "GET", "/../../etc/passwd", &[], "");
+        assert!(t1.status == 403 || t1.status == 404);
+
+        let t2 = send_http(addr, "GET", "/%2e%2e/secret.txt", &[], "");
+        assert!(t2.status == 403 || t2.status == 404);
+
+        let missing = send_http(addr, "GET", "/missing.js", &[], "");
+        assert_eq!(missing.status, 404);
+    }
+
+    #[test]
+    fn secrets_persist_across_restarts() {
+        let dir = TempDir::new("secrets");
+        let s1 = crate::store::resolve_secrets(dir.path.as_path(), None, None).unwrap();
+        assert!(s1.token_generated);
+        assert!(s1.ics_token_generated);
+        assert_eq!(s1.token.len(), 64);
+        assert_eq!(s1.ics_token.len(), 64);
+        assert_ne!(s1.token, s1.ics_token);
+
+        let s2 = crate::store::resolve_secrets(dir.path.as_path(), None, None).unwrap();
+        assert!(!s2.token_generated);
+        assert!(!s2.ics_token_generated);
+        assert_eq!(s1.token, s2.token);
+        assert_eq!(s1.ics_token, s2.ics_token);
+    }
+
+    #[test]
+    fn dedup_head_health_chunked_rejection_and_proxy_ip() {
+        let dir = TempDir::new("edge");
+        let store = BackupStore::open(dir.path.clone()).unwrap();
+        let state = Arc::new(ServerState::new(
+            store,
+            "tok-edge".to_string(),
+            "ics-edge".to_string(),
+            None,
+        ));
+        let addr = spawn_test_server(state);
+        let auth = [("Authorization", "Bearer tok-edge")];
+
+        // HEAD /api/health returns 200 with empty body
+        let head = send_http(addr, "HEAD", "/api/health", &[], "");
+        assert_eq!(head.status, 200);
+        assert!(head.body.is_empty());
+
+        // Transfer-Encoding: chunked is rejected cleanly with 411
+        let chunked = send_http(
+            addr,
+            "POST",
+            "/api/backups",
+            &[("Authorization", "Bearer tok-edge"), ("Transfer-Encoding", "chunked")],
+            "",
+        );
+        assert_eq!(chunked.status, 411);
+
+        // Identical checksum uploads reuse head_rev instead of bloating history
+        let payload = make_backup("Same Meeting");
+        let u1 = send_http(addr, "POST", "/api/backups", &auth, &payload);
+        assert_eq!(u1.status, 201);
+        let u2 = send_http(addr, "POST", "/api/backups", &auth, &payload);
+        assert_eq!(u2.status, 201);
+        let j1: serde_json::Value = serde_json::from_str(&u1.body).unwrap();
+        let j2: serde_json::Value = serde_json::from_str(&u2.body).unwrap();
+        assert_eq!(j1["rev"], 1);
+        assert_eq!(j2["rev"], 1);
+
+        let list = send_http(addr, "GET", "/api/backups", &auth, "");
+        let lj: serde_json::Value = serde_json::from_str(&list.body).unwrap();
+        assert_eq!(lj["revisions"].as_array().unwrap().len(), 1);
+
+        // Behind loopback proxy, bad X-Real-IP rate limit does not block another X-Real-IP
+        for _ in 0..RATE_LIMIT_MAX_FAILURES {
+            let r = send_http(
+                addr,
+                "GET",
+                "/api/backups",
+                &[("Authorization", "Bearer bad"), ("X-Real-IP", "203.0.113.10")],
+                "",
+            );
+            assert_eq!(r.status, 401);
+        }
+        let blocked = send_http(
+            addr,
+            "GET",
+            "/api/backups",
+            &[("Authorization", "Bearer tok-edge"), ("X-Real-IP", "203.0.113.10")],
+            "",
+        );
+        assert_eq!(blocked.status, 429);
+        let other_ok = send_http(
+            addr,
+            "GET",
+            "/api/backups",
+            &[("Authorization", "Bearer tok-edge"), ("X-Real-IP", "203.0.113.11")],
+            "",
+        );
+        assert_eq!(other_ok.status, 200);
+    }
+}

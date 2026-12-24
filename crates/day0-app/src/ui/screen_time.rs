@@ -5,31 +5,36 @@ use std::time::{Duration as StdDuration, Instant, SystemTime};
 
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use gpui::{
-    AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ObjectFit, ParentElement, Pixels, Point, StatefulInteractiveElement, Styled, StyledImage,
-    Window, div, img, point, prelude::FluentBuilder, px, relative, rgb,
+    AnyElement, Context, CursorStyle, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ObjectFit, ParentElement, Pixels, Point, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, img, point, prelude::FluentBuilder, px, relative, rgb,
 };
 use gpui_base::spring;
 use gpui_component::{Icon, StyledExt, h_flex, scroll::ScrollableElement, v_flex};
 use gpui_kit_assets::IconName;
 
 use day0_core::model::{
-    AppLang, ScreenTimeRange, ViewMode, format_duration_ms, format_minutes, weekday_short,
+    AppLang, ScreenTimeRange, UiTheme, ViewMode, format_duration_ms, format_minutes, weekday_short,
 };
 use day0_core::screen_time::{
     AwayGap, BUCKET_GRANULARITIES, CategoryShare, ClipFlowScreenTimeReader, DAY_COL_OPTIONS,
     DayThreadSummary, MERGE_GAP_OPTIONS, MergedLaneBlock, ScreenTimeBlock, ScreenTimeDayData,
-    ScreenTimeDaySummary, normalize_bucket_mins, thread_accent_hex,
+    ScreenTimeDaySummary, adaptive_bucket_mins_for_hour_height, normalize_bucket_mins,
+    thread_accent_hex,
 };
 
 use crate::palette::Day0Palette;
 use crate::ui::app::{Day0App, MAX_HOUR_HEIGHT, MIN_HOUR_HEIGHT, TIME_GUTTER_W};
+use crate::ui::glass::{
+    GlassColorBlob, glass_capsule_shadows, glass_panel_shadows, render_glass_ambient_layer,
+    render_glass_top_rim, render_progressive_header_glass,
+};
 use crate::ui::i18n::UiText;
 use crate::ui::motion::{SPRING_CONTROL, cascade_in, smoothstep};
 
 const VERSION_CHECK_INTERVAL_SECS: f32 = 15.0;
 const ERROR_RETRY_BACKOFF_SECS: u64 = 2;
-const DAY_CACHE_MAX_ENTRIES: usize = 90;
+const DAY_CACHE_MAX_ENTRIES: usize = 180;
 const AWAY_BAND_H: f32 = 30.0;
 const LANE_TOP_PAD: f32 = 14.0;
 const LANE_BOT_PAD: f32 = 28.0;
@@ -69,8 +74,9 @@ pub struct ScreenTimeRuntime {
     last_version: u64,
     last_version_check: Option<Instant>,
     runtime_json_mtime: Option<SystemTime>,
-    days_cache_meta: Option<(u16, AppLang)>,
-    days_map: HashMap<NaiveDate, Arc<ScreenTimeDayData>>,
+    days_cache_lang: Option<AppLang>,
+    active_bucket: u16,
+    days_map: HashMap<(NaiveDate, u16), Arc<ScreenTimeDayData>>,
     summary_cache_key: Option<(NaiveDate, NaiveDate, u64, AppLang)>,
     summaries: HashMap<NaiveDate, ScreenTimeDaySummary>,
     year_cards_key: Option<(i32, u64, AppLang)>,
@@ -79,22 +85,25 @@ pub struct ScreenTimeRuntime {
     active_days: HashSet<NaiveDate>,
     latest_active: Option<NaiveDate>,
     pub inspected: Option<(ScreenTimeBlock, Point<Pixels>)>,
+    pub last_inspected: Option<(ScreenTimeBlock, Point<Pixels>)>,
     pub inspected_at: Option<Instant>,
     pub bucket_menu_open: bool,
     pub range_changed_at: Option<Instant>,
 }
 
 impl ScreenTimeRuntime {
-    pub fn discover_and_open(override_dir: Option<&str>, lang: AppLang) -> Self {
-        let mut rt = Self {
+    /// 返回完全休眠的运行时（零文件 I/O、零 SQLite 连接、零缓存内存）。
+    pub fn disabled() -> Self {
+        Self {
             reader: None,
             data_dir: None,
             last_error: None,
             retry_after: None,
             last_version: 0,
             last_version_check: None,
-            runtime_json_mtime: clipflow_runtime_json_mtime(),
-            days_cache_meta: None,
+            runtime_json_mtime: None,
+            days_cache_lang: None,
+            active_bucket: 30,
             days_map: HashMap::new(),
             summary_cache_key: None,
             summaries: HashMap::new(),
@@ -104,16 +113,50 @@ impl ScreenTimeRuntime {
             active_days: HashSet::new(),
             latest_active: None,
             inspected: None,
+            last_inspected: None,
             inspected_at: None,
             bucket_menu_open: false,
             range_changed_at: None,
-        };
+        }
+    }
+
+    pub fn discover_and_open(override_dir: Option<&str>, lang: AppLang) -> Self {
+        let mut rt = Self::disabled();
         rt.reconnect(override_dir, lang);
         rt
     }
 
+    /// 立即断开 SQLite WAL 连接并释放全部缓存容器的堆内存。
+    pub fn disconnect_and_clear(&mut self) {
+        self.reader = None;
+        self.data_dir = None;
+        self.last_error = None;
+        self.retry_after = None;
+        self.last_version = 0;
+        self.last_version_check = None;
+        self.runtime_json_mtime = None;
+        self.days_cache_lang = None;
+        self.days_map.clear();
+        self.days_map.shrink_to_fit();
+        self.summary_cache_key = None;
+        self.summaries.clear();
+        self.summaries.shrink_to_fit();
+        self.year_cards_key = None;
+        self.year_cards.clear();
+        self.year_cards.shrink_to_fit();
+        self.active_days_key = None;
+        self.active_days.clear();
+        self.active_days.shrink_to_fit();
+        self.latest_active = None;
+        self.inspected = None;
+        self.last_inspected = None;
+        self.inspected_at = None;
+        self.bucket_menu_open = false;
+        self.range_changed_at = None;
+    }
+
     pub fn reconnect(&mut self, override_dir: Option<&str>, lang: AppLang) -> bool {
-        self.days_cache_meta = None;
+        self.days_cache_lang = None;
         self.days_map.clear();
         self.summary_cache_key = None;
         self.summaries.clear();
@@ -225,8 +268,10 @@ impl ScreenTimeRuntime {
                 if ver != self.last_version {
                     self.last_version = ver;
                     let today = Local::now().date_naive();
-                    self.days_map.remove(&today);
-                    self.days_map.remove(&(today - Duration::days(1)));
+                    for b in BUCKET_GRANULARITIES {
+                        self.days_map.remove(&(today, b));
+                        self.days_map.remove(&(today - Duration::days(1), b));
+                    }
                     self.summary_cache_key = None;
                     self.year_cards_key = None;
                     self.active_days_key = None;
@@ -257,16 +302,17 @@ impl ScreenTimeRuntime {
             return;
         }
         let bucket = normalize_bucket_mins(bucket_mins);
-        if self.days_cache_meta != Some((bucket, lang)) {
+        if self.days_cache_lang != Some(lang) {
             self.days_map.clear();
-            self.days_cache_meta = Some((bucket, lang));
+            self.days_cache_lang = Some(lang);
         }
+        self.active_bucket = bucket;
 
         let mut miss_min: Option<NaiveDate> = None;
         let mut miss_max: Option<NaiveDate> = None;
         let mut cursor = start;
         while cursor <= end {
-            if !self.days_map.contains_key(&cursor) {
+            if !self.days_map.contains_key(&(cursor, bucket)) {
                 miss_min = Some(miss_min.map_or(cursor, |m| m.min(cursor)));
                 miss_max = Some(miss_max.map_or(cursor, |m| m.max(cursor)));
             }
@@ -286,11 +332,11 @@ impl ScreenTimeRuntime {
                 self.last_error = None;
                 self.retry_after = None;
                 for d in list {
-                    self.days_map.insert(d.date, Arc::new(d));
+                    self.days_map.insert((d.date, bucket), Arc::new(d));
                 }
                 if self.days_map.len() > DAY_CACHE_MAX_ENTRIES {
-                    let mut keys: Vec<NaiveDate> = self.days_map.keys().copied().collect();
-                    keys.sort_by_key(|d| (*d - start).num_days().abs());
+                    let mut keys: Vec<(NaiveDate, u16)> = self.days_map.keys().copied().collect();
+                    keys.sort_by_key(|&(d, b)| (b != bucket, (d - start).num_days().abs()));
                     for stale in keys.into_iter().skip(DAY_CACHE_MAX_ENTRIES - 12) {
                         self.days_map.remove(&stale);
                     }
@@ -451,7 +497,7 @@ impl ScreenTimeRuntime {
     }
 
     pub fn day_data(&self, date: NaiveDate) -> Option<&Arc<ScreenTimeDayData>> {
-        self.days_map.get(&date)
+        self.days_map.get(&(date, self.active_bucket))
     }
 
     pub fn day_summary(&self, date: NaiveDate) -> Option<&ScreenTimeDaySummary> {
@@ -669,7 +715,7 @@ fn month_label(month: u32, lang: AppLang) -> String {
 impl Day0App {
     /// 按当前视图模式与日期范围预热只读 WAL 缓存（在 `Day0App::render` 顶部调用，确保顶栏汇总与网格同帧零延迟）。
     pub(crate) fn ensure_active_screen_time_loaded(&mut self) {
-        if !self.screen_time.is_connected() {
+        if !self.prefs.screen_time_enabled || !self.screen_time.is_connected() {
             return;
         }
         let lang = self.prefs.lang;
@@ -686,7 +732,7 @@ impl Day0App {
                     self.screen_time.ensure_days_range(
                         self.anchor_date,
                         self.anchor_date,
-                        self.prefs.screen_time_bucket_mins,
+                        self.effective_screen_time_bucket_mins(),
                         lang,
                         override_dir.as_deref(),
                     );
@@ -696,7 +742,7 @@ impl Day0App {
                     self.screen_time.ensure_days_range(
                         mon,
                         mon + Duration::days(6),
-                        self.prefs.screen_time_bucket_mins,
+                        self.effective_screen_time_bucket_mins(),
                         lang,
                         override_dir.as_deref(),
                     );
@@ -715,12 +761,15 @@ impl Day0App {
                 }
             },
             ViewMode::Grid if self.prefs.grid_compare_screen_time => {
+                if self.anchor_date > self.today {
+                    return;
+                }
                 let count = self.prefs.days_count.clamp(1, 14) as i64;
-                let end = self.anchor_date + Duration::days(count - 1);
+                let end = (self.anchor_date + Duration::days(count - 1)).min(self.today);
                 self.screen_time.ensure_days_range(
                     self.anchor_date,
                     end,
-                    self.prefs.screen_time_bucket_mins,
+                    self.effective_screen_time_bucket_mins(),
                     lang,
                     override_dir.as_deref(),
                 );
@@ -755,7 +804,7 @@ impl Day0App {
                     .unwrap_or(0);
                 let wd = day0_core::model::weekday_long(anchor, lang);
                 let sub = if total_ms > 0 {
-                    format!("{wd} · {}", format_duration_ms(total_ms))
+                    format!("{wd}  {}", format_duration_ms(total_ms))
                 } else {
                     wd.to_string()
                 };
@@ -862,8 +911,25 @@ impl Day0App {
         cx.notify();
     }
 
+    pub(crate) fn effective_screen_time_bucket_mins(&self) -> u16 {
+        if self.prefs.st_bucket_auto {
+            adaptive_bucket_mins_for_hour_height(self.prefs.hour_height)
+        } else {
+            normalize_bucket_mins(self.prefs.screen_time_bucket_mins)
+        }
+    }
+
+    pub(crate) fn set_screen_time_bucket_auto(&mut self, cx: &mut Context<Self>) {
+        self.prefs.st_bucket_auto = true;
+        self.screen_time.bucket_menu_open = false;
+        self.screen_time.inspected = None;
+        self.store.save_prefs(&self.prefs);
+        cx.notify();
+    }
+
     pub(crate) fn set_screen_time_bucket_mins(&mut self, mins: u16, cx: &mut Context<Self>) {
         let norm = normalize_bucket_mins(mins);
+        self.prefs.st_bucket_auto = false;
         self.prefs.screen_time_bucket_mins = norm;
         self.screen_time.bucket_menu_open = false;
         self.screen_time.inspected = None;
@@ -936,7 +1002,31 @@ impl Day0App {
         self.flash_hint(UiText::of(self.prefs.lang).hint_opened_data, cx);
     }
 
+    pub(crate) fn set_screen_time_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.prefs.screen_time_enabled == enabled {
+            return;
+        }
+        self.prefs.screen_time_enabled = enabled;
+        if !enabled {
+            self.screen_time.disconnect_and_clear();
+            self.prefs.grid_compare_screen_time = false;
+            if self.prefs.view_mode == ViewMode::ScreenTime {
+                self.prefs.view_mode = ViewMode::Grid;
+                self.view_mode_changed_at = Some(Instant::now());
+            }
+        } else {
+            self.screen_time
+                .reconnect(self.prefs.clipflow_data_dir.as_deref(), self.prefs.lang);
+            self.st_pending_scroll = true;
+        }
+        self.store.save_prefs(&self.prefs);
+        cx.notify();
+    }
+
     pub(crate) fn toggle_grid_compare_screen_time(&mut self, cx: &mut Context<Self>) {
+        if !self.prefs.screen_time_enabled {
+            return;
+        }
         if !self.screen_time.is_connected() {
             self.screen_time
                 .reconnect(self.prefs.clipflow_data_dir.as_deref(), self.prefs.lang);
@@ -948,6 +1038,7 @@ impl Day0App {
         self.prefs.grid_compare_screen_time = !self.prefs.grid_compare_screen_time;
         if !self.prefs.grid_compare_screen_time {
             self.screen_time.inspected = None;
+            self.screen_time.bucket_menu_open = false;
         }
         self.store.save_prefs(&self.prefs);
         cx.notify();
@@ -961,7 +1052,8 @@ impl Day0App {
     ) {
         self.span_menu_open = false;
         self.screen_time.bucket_menu_open = false;
-        self.screen_time.inspected = Some((block, anchor));
+        self.screen_time.inspected = Some((block.clone(), anchor));
+        self.screen_time.last_inspected = Some((block, anchor));
         self.screen_time.inspected_at = Some(Instant::now());
         cx.notify();
     }
@@ -1019,15 +1111,26 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let dark = self.prefs.dark_mode;
-        let top = (block.start_min as f32 / 60.0) * hour_h + 1.0;
-        let raw_h = ((block.end_min.saturating_sub(block.start_min)).max(5) as f32 / 60.0) * hour_h
-            - 2.0;
+        let start_y = (block.start_min as f32 / 60.0) * hour_h;
+        let end_y = (block.end_min.max(block.start_min + 1) as f32 / 60.0) * hour_h;
+        let span_px = (end_y - start_y).max(2.0);
+        let gap = if span_px < 18.0 { 0.5 } else { 1.0 };
+        let top = start_y + gap;
+        let raw_h = (span_px - gap * 2.0).max(2.5);
         let max_non_overlap = next_start_min
-            .map(|ns| (((ns as f32 / 60.0) * hour_h) - top - 1.5).max(8.0))
+            .map(|ns| {
+                let next_y = (ns as f32 / 60.0) * hour_h;
+                (next_y - top - if span_px < 18.0 { 0.75 } else { 1.25 }).max(2.0)
+            })
             .unwrap_or(f32::INFINITY);
-        let height = raw_h
-            .max(if ribbon_mode { 9.0 } else { 18.0 })
-            .min(max_non_overlap);
+        let min_h = if ribbon_mode {
+            6.0
+        } else if raw_h >= 14.5 {
+            18.0
+        } else {
+            raw_h.max(5.0)
+        };
+        let height = raw_h.max(min_h).min(max_non_overlap);
         let (bg, bg_hover, bar, border, title_fg) = st_block_colors(block.dominant_color, dark);
         let block_clone = block.clone();
         let id = ("st-blk", col_idx * 1000 + idx);
@@ -1050,6 +1153,95 @@ impl Day0App {
                         cx.stop_propagation();
                         this.open_screen_time_inspector(block_clone.clone(), ev.position, cx);
                     }),
+                )
+                .into_any_element();
+        }
+
+        if height < 14.5 {
+            return div()
+                .id(id)
+                .absolute()
+                .top(px(top))
+                .left(px(2.5))
+                .right(px(2.5))
+                .h(px(height))
+                .rounded(px(self.prefs.card_radius((height * 0.45).clamp(2.0, 4.5))))
+                .bg(bar.alpha(if dark { 0.34 } else { 0.24 }))
+                .hover(|s| s.bg(bar.alpha(if dark { 0.50 } else { 0.38 })))
+                .cursor_pointer()
+                .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_screen_time_inspector(block_clone.clone(), ev.position, cx);
+                    }),
+                )
+                .when(height >= 6.0, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(1.5))
+                            .bottom(px(1.5))
+                            .left(px(2.0))
+                            .w(px(2.5))
+                            .rounded(px(999.0))
+                            .bg(bar),
+                    )
+                })
+                .into_any_element();
+        }
+
+        if height < 22.0 {
+            return div()
+                .id(id)
+                .absolute()
+                .top(px(top))
+                .left(px(2.5))
+                .right(px(2.5))
+                .h(px(height))
+                .rounded(px(self.prefs.card_radius(4.5)))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .hover(|s| s.bg(bg_hover))
+                .cursor_pointer()
+                .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_screen_time_inspector(block_clone.clone(), ev.position, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .bottom(px(2.0))
+                        .left(px(2.5))
+                        .w(px(2.5))
+                        .rounded(px(999.0))
+                        .bg(bar),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h_full()
+                        .items_center()
+                        .pl(px(8.5))
+                        .pr(px(4.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(9.5))
+                                .line_height(px(11.5))
+                                .font_semibold()
+                                .text_color(title_fg)
+                                .truncate()
+                                .child(block.dominant_cat_name.clone()),
+                        ),
                 )
                 .into_any_element();
         }
@@ -1077,7 +1269,7 @@ impl Day0App {
             .left(px(2.5))
             .right(px(2.5))
             .h(px(height))
-            .rounded(px(6.5))
+            .rounded(px(self.prefs.card_radius(6.5)))
             .bg(bg)
             .border_1()
             .border_color(border)
@@ -1106,6 +1298,7 @@ impl Day0App {
                 v_flex()
                     .w_full()
                     .h_full()
+                    .min_h_0()
                     .pl(px(9.0))
                     .pr(px(5.0))
                     .py(px(if height < 26.0 { 1.5 } else { 3.5 }))
@@ -1122,7 +1315,7 @@ impl Day0App {
                             .child(block.dominant_cat_name.clone()),
                     )
                     // 2. 时段行（高度充足时显示）
-                    .when(height >= 34.0, |el| {
+                    .when(height >= 36.0, |el| {
                         el.child(
                             div()
                                 .text_size(px(9.5))
@@ -1133,7 +1326,7 @@ impl Day0App {
                         )
                     })
                     // 3a. 紧凑对照模式（宽屏 7 天约 96px）：底部一行 1–3 枚真实应用小图标
-                    .when(compact && height >= 48.0 && !block.apps.is_empty(), |el| {
+                    .when(compact && height >= 50.0 && !block.apps.is_empty(), |el| {
                         el.child(
                             h_flex()
                                 .mt(px(2.0))
@@ -1371,7 +1564,41 @@ impl Day0App {
         }
         self.rendered_hour_h = hour_h;
 
+        let (nav_x, nav_op) = self.evaluate_nav_slide(reduce, window);
         let zoom_hud_overlay = self.render_zoom_hud_overlay(pal, window, cx);
+        let show_control_labels = avail_w >= 680.0;
+
+        let fold_idx = if fold_away { 0.0_f32 } else { 1.0_f32 };
+        let fold_slide = if reduce {
+            fold_idx
+        } else {
+            spring("day0-st-fold-slide", fold_idx, SPRING_CONTROL, window, cx)
+        };
+        let fold_slot_w = if lang == AppLang::Ja { 78.0_f32 } else { 68.0_f32 };
+
+        let cols_idx = DAY_COL_OPTIONS
+            .iter()
+            .position(|&n| n == max_cols_pref)
+            .unwrap_or(0) as f32;
+        let cols_max_idx = DAY_COL_OPTIONS.len().saturating_sub(1) as f32;
+        let cols_slide = if reduce {
+            cols_idx
+        } else {
+            spring("day0-st-cols-slide", cols_idx, SPRING_CONTROL, window, cx)
+        };
+        let cols_slot_w = 26.0_f32;
+
+        let merge_idx = MERGE_GAP_OPTIONS
+            .iter()
+            .position(|&m| m == merge_mins)
+            .unwrap_or(0) as f32;
+        let merge_max_idx = MERGE_GAP_OPTIONS.len().saturating_sub(1) as f32;
+        let merge_slide = if reduce {
+            merge_idx
+        } else {
+            spring("day0-st-merge-slide", merge_idx, SPRING_CONTROL, window, cx)
+        };
+        let merge_slot_w = if lang == AppLang::Ja { 38.0_f32 } else { 34.0_f32 };
 
         // 1. 顶部极简控制条：[ 折叠离开 | 全天 ]   列数 [ 4 | 6 | 8 ]   合并 [ 关 | 2m | 5m | 15m ]
         let control_strip = h_flex()
@@ -1389,46 +1616,59 @@ impl Day0App {
                     .items_center()
                     .gap_2()
                     .child(
-                        h_flex()
+                        div()
                             .h(px(26.0))
                             .p(px(2.0))
                             .rounded(px(999.0))
                             .bg(pal.bg_pill)
                             .border_1()
                             .border_color(pal.border)
-                            .children(
-                                [(true, txt.st_fold_away), (false, txt.st_full_day)]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (val, lbl))| {
-                                        let active = fold_away == val;
+                            .child(
+                                h_flex()
+                                    .relative()
+                                    .w(px(fold_slot_w * 2.0))
+                                    .h_full()
+                                    .child(
                                         div()
-                                            .id(("st-day-fold", i))
+                                            .absolute()
+                                            .top(px(0.0))
+                                            .left(px(fold_slide.clamp(0.0, 1.0) * fold_slot_w))
+                                            .w(px(fold_slot_w))
                                             .h_full()
-                                            .px_2p5()
                                             .rounded(px(999.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .bg(if active {
-                                                pal.bg_pill_active
-                                            } else {
-                                                gpui::transparent_black()
-                                            })
-                                            .when(active, |el| el.shadow_xs())
-                                            .text_size(px(11.0))
-                                            .font_medium()
-                                            .text_color(if active {
-                                                pal.text_primary
-                                            } else {
-                                                pal.text_muted
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_st_day_fold_away(val, cx);
-                                            }))
-                                            .child(lbl)
-                                    }),
+                                            .bg(pal.bg_pill_active)
+                                            .shadow_xs(),
+                                    )
+                                    .children(
+                                        [(true, txt.st_fold_away), (false, txt.st_full_day)]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, (val, lbl))| {
+                                                let active = fold_away == val;
+                                                div()
+                                                    .id(("st-day-fold", i))
+                                                    .relative()
+                                                    .h_full()
+                                                    .w(px(fold_slot_w))
+                                                    .rounded(px(999.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .bg(gpui::transparent_black())
+                                                    .text_size(px(11.0))
+                                                    .font_medium()
+                                                    .text_color(if active {
+                                                        pal.text_primary
+                                                    } else {
+                                                        pal.text_muted
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_st_day_fold_away(val, cx);
+                                                    }))
+                                                    .child(lbl)
+                                            }),
+                                    ),
                             ),
                     ),
             )
@@ -1441,49 +1681,67 @@ impl Day0App {
                         h_flex()
                             .items_center()
                             .gap_1p5()
+                            .when(show_control_labels, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(pal.text_muted)
+                                        .child(txt.st_cols),
+                                )
+                            })
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(pal.text_muted)
-                                    .child(txt.st_cols),
-                            )
-                            .child(
-                                h_flex()
                                     .h(px(26.0))
                                     .p(px(2.0))
                                     .rounded(px(999.0))
                                     .bg(pal.bg_pill)
                                     .border_1()
                                     .border_color(pal.border)
-                                    .children(DAY_COL_OPTIONS.into_iter().map(|n| {
-                                        let active = max_cols_pref == n;
-                                        div()
-                                            .id(("st-day-cols", n as usize))
+                                    .child(
+                                        h_flex()
+                                            .relative()
+                                            .w(px(cols_slot_w * DAY_COL_OPTIONS.len() as f32))
                                             .h_full()
-                                            .w(px(24.0))
-                                            .rounded(px(999.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .bg(if active {
-                                                pal.bg_pill_active
-                                            } else {
-                                                gpui::transparent_black()
-                                            })
-                                            .when(active, |el| el.shadow_xs())
-                                            .text_size(px(11.0))
-                                            .font_medium()
-                                            .text_color(if active {
-                                                pal.text_primary
-                                            } else {
-                                                pal.text_muted
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_st_day_max_cols(n, cx);
-                                            }))
-                                            .child(format!("{n}"))
-                                    })),
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(0.0))
+                                                    .left(px(
+                                                        cols_slide.clamp(0.0, cols_max_idx)
+                                                            * cols_slot_w,
+                                                    ))
+                                                    .w(px(cols_slot_w))
+                                                    .h_full()
+                                                    .rounded(px(999.0))
+                                                    .bg(pal.bg_pill_active)
+                                                    .shadow_xs(),
+                                            )
+                                            .children(DAY_COL_OPTIONS.into_iter().map(|n| {
+                                                let active = max_cols_pref == n;
+                                                div()
+                                                    .id(("st-day-cols", n as usize))
+                                                    .relative()
+                                                    .h_full()
+                                                    .w(px(cols_slot_w))
+                                                    .rounded(px(999.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .bg(gpui::transparent_black())
+                                                    .text_size(px(11.0))
+                                                    .font_medium()
+                                                    .text_color(if active {
+                                                        pal.text_primary
+                                                    } else {
+                                                        pal.text_muted
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_st_day_max_cols(n, cx);
+                                                    }))
+                                                    .child(format!("{n}"))
+                                            })),
+                                    ),
                             ),
                     )
                     // 合并 关 | 2m | 5m | 15m
@@ -1491,54 +1749,72 @@ impl Day0App {
                         h_flex()
                             .items_center()
                             .gap_1p5()
+                            .when(show_control_labels, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(pal.text_muted)
+                                        .child(txt.st_merge),
+                                )
+                            })
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(pal.text_muted)
-                                    .child(txt.st_merge),
-                            )
-                            .child(
-                                h_flex()
                                     .h(px(26.0))
                                     .p(px(2.0))
                                     .rounded(px(999.0))
                                     .bg(pal.bg_pill)
                                     .border_1()
                                     .border_color(pal.border)
-                                    .children(MERGE_GAP_OPTIONS.into_iter().map(|m| {
-                                        let active = merge_mins == m;
-                                        let lbl = if m == 0 {
-                                            txt.off.to_string()
-                                        } else {
-                                            format!("{m}m")
-                                        };
-                                        div()
-                                            .id(("st-day-merge", m as usize))
+                                    .child(
+                                        h_flex()
+                                            .relative()
+                                            .w(px(merge_slot_w * MERGE_GAP_OPTIONS.len() as f32))
                                             .h_full()
-                                            .px_2()
-                                            .rounded(px(999.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .bg(if active {
-                                                pal.bg_pill_active
-                                            } else {
-                                                gpui::transparent_black()
-                                            })
-                                            .when(active, |el| el.shadow_xs())
-                                            .text_size(px(11.0))
-                                            .font_medium()
-                                            .text_color(if active {
-                                                pal.text_primary
-                                            } else {
-                                                pal.text_muted
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_st_day_merge_mins(m, cx);
-                                            }))
-                                            .child(lbl)
-                                    })),
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(0.0))
+                                                    .left(px(
+                                                        merge_slide.clamp(0.0, merge_max_idx)
+                                                            * merge_slot_w,
+                                                    ))
+                                                    .w(px(merge_slot_w))
+                                                    .h_full()
+                                                    .rounded(px(999.0))
+                                                    .bg(pal.bg_pill_active)
+                                                    .shadow_xs(),
+                                            )
+                                            .children(MERGE_GAP_OPTIONS.into_iter().map(|m| {
+                                                let active = merge_mins == m;
+                                                let lbl = if m == 0 {
+                                                    txt.off.to_string()
+                                                } else {
+                                                    format!("{m}m")
+                                                };
+                                                div()
+                                                    .id(("st-day-merge", m as usize))
+                                                    .relative()
+                                                    .h_full()
+                                                    .w(px(merge_slot_w))
+                                                    .rounded(px(999.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .bg(gpui::transparent_black())
+                                                    .text_size(px(11.0))
+                                                    .font_medium()
+                                                    .text_color(if active {
+                                                        pal.text_primary
+                                                    } else {
+                                                        pal.text_muted
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_st_day_merge_mins(m, cx);
+                                                    }))
+                                                    .child(lbl)
+                                            })),
+                                    ),
                             ),
                     ),
             );
@@ -1553,10 +1829,14 @@ impl Day0App {
                 .min_w_0()
                 .bg(pal.bg_window)
                 .opacity(reveal_op)
+                .overflow_hidden()
                 .on_scroll(cx.listener(Self::handle_calendar_scroll))
                 .child(control_strip)
                 .child(
                     v_flex()
+                        .relative()
+                        .left(px(nav_x))
+                        .opacity(nav_op)
                         .flex_1()
                         .w_full()
                         .items_center()
@@ -1909,7 +2189,7 @@ impl Day0App {
                         .left(px(8.0))
                         .right(px(8.0))
                         .h(px(h))
-                        .rounded(px(radius))
+                        .rounded(px(self.prefs.card_radius(radius)))
                         .bg(fill)
                         .hover(move |s| s.bg(fill_hover))
                         .cursor_pointer()
@@ -2024,7 +2304,22 @@ impl Day0App {
                     .border_color(pal.grid_line)
                     .bg(pal.bg_window)
                     .child(div().w(px(TIME_GUTTER_W)).flex_shrink_0())
-                    .child(h_flex().flex_1().min_w_0().h_full().children(header_cells)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .relative()
+                                    .left(px(nav_x))
+                                    .opacity(nav_op)
+                                    .w_full()
+                                    .h_full()
+                                    .children(header_cells),
+                            ),
+                    ),
             )
             // 可滚动并行泳道画布（规范 `.overflow_y_scroll().track_scroll(&self.st_scroll)` + 父级 `.vertical_scrollbar(&self.st_scroll)`）
             .child(
@@ -2033,6 +2328,7 @@ impl Day0App {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .overflow_hidden()
                     .child(self.grid_viewport_bounds.overlay())
                     .child(
                         div()
@@ -2052,6 +2348,8 @@ impl Day0App {
                                     .child(
                                         div()
                                             .relative()
+                                            .left(px(nav_x))
+                                            .opacity(nav_op)
                                             .flex_1()
                                             .h_full()
                                             .min_w_0()
@@ -2169,6 +2467,7 @@ impl Day0App {
         let now_top = (self.now_mins as f32 / 60.0) * hour_h;
         let content_w = (avail_w - TIME_GUTTER_W).max(320.0);
         let col_w = content_w / 7.0;
+        let pan_px = self.evaluate_pan_offset(reduce, window);
         let zoom_hud_overlay = self.render_zoom_hud_overlay(pal, window, cx);
 
         // 零深拷贝读取每周 7 天 `Arc<ScreenTimeDayData>`
@@ -2193,6 +2492,71 @@ impl Day0App {
                 .set_offset(point(px(0.0), px(-(target_hour * hour_h))));
         }
 
+        let is_glass = self.prefs.ui_theme == UiTheme::Glass;
+        let header_h = 48.0_f32;
+        let glass_tokens = is_glass.then(|| pal.glass(dark));
+        let header_glass: Option<AnyElement> = if let Some(g) = glass_tokens {
+            let vp_bounds = self.grid_viewport_bounds.get();
+            let vp_w = f32::from(vp_bounds.size.width);
+            let vp_h_raw = f32::from(vp_bounds.size.height);
+            let (vp_origin_x, vp_origin_y, vp_h) = if vp_w > 1.0 && vp_h_raw > 1.0 {
+                (
+                    f32::from(vp_bounds.origin.x),
+                    f32::from(vp_bounds.origin.y),
+                    vp_h_raw,
+                )
+            } else {
+                let fallback_y = 34.0 + 58.0 + header_h;
+                (
+                    0.0,
+                    fallback_y,
+                    (f32::from(window.viewport_size().height) - fallback_y).max(200.0),
+                )
+            };
+            let scroll_y = f32::from(self.st_scroll.offset().y);
+            let vis_top = vp_origin_y - header_h - 96.0;
+            let vis_bot = vp_origin_y + vp_h + 40.0;
+
+            let mut blobs = self.glass_blobs.borrow_mut();
+            blobs.clear();
+            for (col_idx, (_, dd)) in per_day.iter().enumerate() {
+                if let Some(day_data) = dd.as_deref() {
+                    let col_x = vp_origin_x + TIME_GUTTER_W + col_idx as f32 * col_w + pan_px;
+                    for blk in &day_data.blocks {
+                        let start_y = (blk.start_min as f32 / 60.0) * hour_h;
+                        let end_y = (blk.end_min.max(blk.start_min + 1) as f32 / 60.0) * hour_h;
+                        let blk_h = (end_y - start_y).max(4.0);
+                        let card_y = vp_origin_y + start_y + scroll_y;
+                        if card_y + blk_h < vis_top || card_y > vis_bot {
+                            continue;
+                        }
+                        blobs.push(GlassColorBlob {
+                            x: col_x,
+                            y: card_y,
+                            w: col_w,
+                            h: blk_h,
+                            color: rgb(blk.dominant_color).into(),
+                        });
+                    }
+                }
+            }
+            Some(render_progressive_header_glass(
+                vp_origin_x,
+                vp_origin_y - header_h,
+                avail_w,
+                header_h,
+                &blobs,
+                &g,
+                dark,
+                reduce,
+            ))
+        } else {
+            if !self.glass_blobs.borrow().is_empty() {
+                self.glass_blobs.borrow_mut().clear();
+            }
+            None
+        };
+
         v_flex()
             .flex_1()
             .h_full()
@@ -2204,94 +2568,115 @@ impl Day0App {
             // 1. 统一 Day0 风格日期列头 + 每日活跃总时长副行（点击钻入简洁版日视图）
             .child(
                 h_flex()
+                    .relative()
                     .w_full()
-                    .h(px(48.0))
+                    .h(px(header_h))
                     .items_center()
                     .border_b_1()
-                    .border_color(pal.grid_line)
+                    .border_color(if is_glass {
+                        gpui::transparent_black()
+                    } else {
+                        pal.grid_line
+                    })
+                    .when_some(header_glass, |el, gl| el.child(gl))
                     .child(div().w(px(TIME_GUTTER_W)).flex_shrink_0())
                     .child(
-                        h_flex()
+                        div()
                             .flex_1()
                             .h_full()
-                            .children(per_day.iter().enumerate().map(|(idx, (day, dd))| {
-                                let day = *day;
-                                let is_today = day == self.today;
-                                let is_future = day > self.today;
-                                let is_selected = day == self.selected_date && !is_today;
-                                let total_ms = dd.as_ref().map(|d| d.total_active_ms).unwrap_or(0);
-                                let dur_str = if total_ms > 0 {
-                                    format_duration_ms(total_ms)
-                                } else {
-                                    "—".to_string()
-                                };
-                                div()
-                                    .id(("st-day-hdr", idx))
-                                    .flex_1()
-                                    .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .relative()
+                                    .left(px(pan_px))
+                                    .w_full()
                                     .h_full()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(2.0))
-                                    .when(is_future, |el| el.opacity(0.45))
-                                    .when(!is_future, |el| {
-                                        el.cursor_pointer()
-                                            .hover(|s| s.bg(pal.bg_hover))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.jump_to_screen_time_day(day, cx);
-                                            }))
-                                    })
-                                    .child(
-                                        h_flex()
+                                    .children(per_day.iter().enumerate().map(|(idx, (day, dd))| {
+                                        let day = *day;
+                                        let is_today = day == self.today;
+                                        let is_future = day > self.today;
+                                        let is_selected = day == self.selected_date && !is_today;
+                                        let total_ms =
+                                            dd.as_ref().map(|d| d.total_active_ms).unwrap_or(0);
+                                        let dur_str = if total_ms > 0 {
+                                            format_duration_ms(total_ms)
+                                        } else {
+                                            "—".to_string()
+                                        };
+                                        div()
+                                            .id(("st-day-hdr", idx))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .flex()
+                                            .flex_col()
                                             .items_center()
                                             .justify_center()
-                                            .gap_1p5()
+                                            .gap(px(2.0))
+                                            .cursor(CursorStyle::OpenHand)
+                                            .when(is_future, |el| el.opacity(0.45))
+                                            .hover(|s| s.bg(pal.bg_hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, ev: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.start_day_header_pan(
+                                                            day, col_w, true, ev, cx,
+                                                        );
+                                                    },
+                                                ),
+                                            )
                                             .child(
-                                                div()
-                                                    .w(px(22.0))
-                                                    .h(px(22.0))
-                                                    .rounded(px(999.0))
-                                                    .flex()
+                                                h_flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .bg(if is_today {
-                                                        pal.today_badge_bg
-                                                    } else if is_selected {
-                                                        pal.bg_pill
-                                                    } else {
-                                                        gpui::transparent_black()
-                                                    })
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(if is_today {
-                                                        pal.today_badge_fg
-                                                    } else {
-                                                        pal.text_primary
-                                                    })
-                                                    .child(format!("{}", day.day())),
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .w(px(22.0))
+                                                            .h(px(22.0))
+                                                            .rounded(px(999.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .bg(if is_today {
+                                                                pal.today_badge_bg
+                                                            } else if is_selected {
+                                                                pal.bg_pill
+                                                            } else {
+                                                                gpui::transparent_black()
+                                                            })
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(if is_today {
+                                                                pal.today_badge_fg
+                                                            } else {
+                                                                pal.text_primary
+                                                            })
+                                                            .child(format!("{}", day.day())),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(if is_today {
+                                                                pal.today_badge_bg
+                                                            } else {
+                                                                pal.text_secondary
+                                                            })
+                                                            .child(weekday_short(day, lang)),
+                                                    ),
                                             )
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(px(10.5))
                                                     .font_medium()
-                                                    .text_color(if is_today {
-                                                        pal.today_badge_bg
-                                                    } else {
-                                                        pal.text_secondary
-                                                    })
-                                                    .child(weekday_short(day, lang)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .font_medium()
-                                            .text_color(pal.text_muted)
-                                            .child(dur_str),
-                                    )
-                            })),
+                                                    .text_color(pal.text_muted)
+                                                    .child(dur_str),
+                                            )
+                                    })),
+                            ),
                     ),
             )
             // 2. 可滚动 24 小时周时间轴（修复 ScrollHandle + 规范 `.vertical_scrollbar(&self.st_scroll)`）
@@ -2301,6 +2686,7 @@ impl Day0App {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .bg(pal.bg_window)
                     .child(self.grid_viewport_bounds.overlay())
                     .child(
                         div()
@@ -2325,12 +2711,18 @@ impl Day0App {
                                     ))
                                     .child(
                                         div()
-                                            .relative()
                                             .flex_1()
                                             .h_full()
                                             .min_w_0()
-                                            .flex()
-                                            .children(per_day.into_iter().enumerate().map(
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .left(px(pan_px))
+                                                    .w_full()
+                                                    .h_full()
+                                                    .flex()
+                                                    .children(per_day.into_iter().enumerate().map(
                                                 |(col_idx, (day, dd))| {
                                                     let is_today = day == self.today;
                                                     let is_future = day > self.today;
@@ -2414,6 +2806,7 @@ impl Day0App {
                                                         })
                                                 },
                                             )),
+                                            ),
                                     ),
                             ),
                     )
@@ -2431,6 +2824,7 @@ impl Day0App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (nav_x, nav_op) = self.evaluate_nav_slide(cx.reduce_motion(), window);
         let lang = self.prefs.lang;
         let txt = UiText::of(lang);
         let year = self.anchor_date.year();
@@ -2490,13 +2884,22 @@ impl Day0App {
                             .child(wd)
                     })),
             )
-            // 月历网格（等高 5 或 6 行铺满视口）
+            // 月历网格（等高 5 或 6 行铺满视口，翻月平滑滑入）
             .child(
-                v_flex()
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .children(rows.into_iter().enumerate().map(|(r_idx, row)| {
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .relative()
+                            .left(px(nav_x))
+                            .opacity(nav_op)
+                            .w_full()
+                            .h_full()
+                            .children(rows.into_iter().enumerate().map(|(r_idx, row)| {
                         h_flex()
                             .flex_1()
                             .min_h_0()
@@ -2633,6 +3036,7 @@ impl Day0App {
                                     ))
                             }))
                     })),
+                    ),
             )
             .into_any_element()
     }
@@ -2643,9 +3047,10 @@ impl Day0App {
         avail_w: f32,
         reveal_op: f32,
         pal: Day0Palette,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (nav_x, nav_op) = self.evaluate_nav_slide(cx.reduce_motion(), window);
         let lang = self.prefs.lang;
         let dark = self.prefs.dark_mode;
         let year = self.anchor_date.year();
@@ -2669,6 +3074,9 @@ impl Day0App {
             .on_scroll(cx.listener(Self::handle_calendar_scroll))
             .child(
                 v_flex()
+                    .relative()
+                    .left(px(nav_x))
+                    .opacity(nav_op)
                     .w_full()
                     .max_w(px(1180.0))
                     .mx_auto()
@@ -2835,22 +3243,36 @@ impl Day0App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (block, anchor) = self.screen_time.inspected.clone()?;
+        let is_open = self.screen_time.inspected.is_some();
+        if !is_open && open_t <= 0.03 {
+            return None;
+        }
+        let (block, anchor) = self
+            .screen_time
+            .inspected
+            .as_ref()
+            .or(self.screen_time.last_inspected.as_ref())?
+            .clone();
         let reduce = cx.reduce_motion();
         let dark = self.prefs.dark_mode;
+        let is_glass = self.prefs.ui_theme == UiTheme::Glass;
+        let glass_tokens = is_glass.then(|| pal.glass(dark));
         let lang = self.prefs.lang;
         let txt = UiText::of(lang);
 
         let ot = if reduce {
-            1.0_f32
+            if is_open { 1.0_f32 } else { 0.0_f32 }
         } else {
             open_t.clamp(0.0, 1.0)
         };
+        if reduce && !is_open {
+            return None;
+        }
         let elapsed = self
             .screen_time
             .inspected_at
             .map(|t| t.elapsed().as_secs_f32());
-        if !reduce && elapsed.is_some_and(|e| e < 0.42) {
+        if is_open && !reduce && elapsed.is_some_and(|e| e < 0.42) {
             window.request_animation_frame();
         }
 
@@ -2882,12 +3304,15 @@ impl Day0App {
         let top = (ay - est_h * 0.30).clamp(62.0, (vp_h - est_h - 16.0).max(62.0));
         let slide_y = if reduce { 0.0 } else { (1.0 - ot) * 8.0 };
 
-        let date_str = format!("{}/{}", block.date.month(), block.date.day());
-        let subtitle = format!(
-            "{} {}–{} · {} {}",
-            date_str,
+        let date_range_str = format!(
+            "{}/{} {}–{}",
+            block.date.month(),
+            block.date.day(),
             format_minutes(block.start_min),
             format_minutes(block.end_min),
+        );
+        let active_str = format!(
+            "{} {}",
             txt.st_active_prefix,
             format_duration_ms(block.active_ms),
         );
@@ -2901,22 +3326,24 @@ impl Day0App {
                 .id("st-popover-backdrop")
                 .absolute()
                 .inset_0()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.close_screen_time_inspector(cx);
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        this.close_screen_time_inspector(cx);
-                    }),
-                )
-                .on_scroll(cx.listener(|this, _, _, cx| {
-                    this.close_screen_time_inspector(cx);
-                }))
+                .when(is_open, |el| {
+                    el.occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_screen_time_inspector(cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_screen_time_inspector(cx);
+                            }),
+                        )
+                        .on_scroll(cx.listener(|this, _, _, cx| {
+                            this.close_screen_time_inspector(cx);
+                        }))
+                })
                 .child(
                     v_flex()
                         .id("st-popover-card")
@@ -2925,25 +3352,50 @@ impl Day0App {
                         .top(px(top + slide_y))
                         .w(px(pop_w))
                         .rounded(px(16.0))
-                        .bg(if dark {
-                            Hsla::from(rgb(0x1E2028)).alpha(0.97)
-                        } else {
-                            gpui::white().alpha(0.97)
+                        .when_some(glass_tokens, |el, g| {
+                            el.bg(g.popover_bg)
+                                .border_1()
+                                .border_color(g.border)
+                                .shadow(glass_panel_shadows(&g))
                         })
-                        .border_1()
-                        .border_color(if dark {
-                            gpui::white().alpha(0.12)
-                        } else {
-                            gpui::black().alpha(0.09)
+                        .when(glass_tokens.is_none(), |el| {
+                            el.bg(if dark {
+                                Hsla::from(rgb(0x1E2028)).alpha(0.97)
+                            } else {
+                                gpui::white().alpha(0.97)
+                            })
+                            .border_1()
+                            .border_color(if dark {
+                                gpui::white().alpha(0.12)
+                            } else {
+                                gpui::black().alpha(0.09)
+                            })
+                            .shadow_xl()
                         })
-                        .shadow_xl()
                         .opacity(smoothstep(0.0, 0.78, ot))
                         .p_4()
                         .gap_3()
-                        .occlude()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .when(is_open, |el| {
+                            el.occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                        })
+                        .when_some(glass_tokens, |el, g| {
+                            let blobs = self.glass_blobs.borrow();
+                            el.child(render_glass_ambient_layer(
+                                left,
+                                top + slide_y,
+                                pop_w,
+                                est_h,
+                                16.0,
+                                42.0,
+                                if dark { 0.32 } else { 0.38 },
+                                &blobs,
+                                reduce,
+                            ))
+                            .child(render_glass_top_rim(12.0, g.rim_light))
+                        })
                         // 1. 顶部主分类/主题名 + 清洗标题 + 占比进度条
                         .child(
                             v_flex()
@@ -2981,18 +3433,6 @@ impl Day0App {
                                                         .truncate()
                                                         .child(block.dominant_cat_name.clone()),
                                                 ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px_2()
-                                                .py(px(1.5))
-                                                .rounded(px(999.0))
-                                                .bg(pal.bg_pill)
-                                                .text_size(px(10.0))
-                                                .font_medium()
-                                                .text_color(pal.text_muted)
-                                                .child("ClipFlow"),
                                         ),
                                 )
                                 .when_some(
@@ -3012,10 +3452,14 @@ impl Day0App {
                                     },
                                 )
                                 .child(
-                                    div()
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
                                         .text_xs()
                                         .text_color(pal.text_secondary)
-                                        .child(subtitle),
+                                        .child(date_range_str)
+                                        .child(active_str),
                                 )
                                 .child(div().pt_1().child(render_category_proportion_bar(
                                     &block.categories,
@@ -3233,19 +3677,22 @@ impl Day0App {
                                             s.bg(pal.today_badge_bg
                                                 .alpha(if dark { 0.28 } else { 0.18 }))
                                         })
-                                        .cursor_pointer()
                                         .items_center()
                                         .gap_1p5()
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(pal.today_badge_bg)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.convert_st_block_to_event(
-                                                convert_block.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }))
+                                        .when(is_open, |el| {
+                                            el.cursor_pointer().on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    this.convert_st_block_to_event(
+                                                        convert_block.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                        })
                                         .child(
                                             Icon::new(IconName::CalendarPlus)
                                                 .size(px(12.5))
@@ -3259,15 +3706,100 @@ impl Day0App {
         )
     }
 
-    /// 屏幕时间周视图分桶粒度浮出选择菜单（`5m / 15m / 30m / 1h`），关闭淡出期间禁响应点击防误触。
+    /// 屏幕时间聚合粒度触发胶囊（在「屏幕时间周视图」与「网格对照模式」顶栏复用，动态上报锚点供下拉菜单对齐）。
+    pub(crate) fn render_st_bucket_trigger(
+        &self,
+        pal: Day0Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let txt = UiText::of(self.prefs.lang);
+        let eff = self.effective_screen_time_bucket_mins();
+        let label = if self.prefs.st_bucket_auto {
+            let compact = if eff >= 60 {
+                "1h".to_string()
+            } else {
+                format!("{eff}m")
+            };
+            format!("{}·{compact}", txt.st_bucket_auto)
+        } else if self.prefs.screen_time_bucket_mins >= 60 {
+            "1 h".to_string()
+        } else {
+            format!("{} min", self.prefs.screen_time_bucket_mins)
+        };
+        let is_glass = self.prefs.ui_theme == UiTheme::Glass;
+        let glass_tokens = is_glass.then(|| pal.glass(self.prefs.dark_mode));
+        div()
+            .id("st-bucket-trigger")
+            .relative()
+            .flex_shrink_0()
+            .h(px(28.0))
+            .px_2p5()
+            .rounded(px(999.0))
+            .when_some(glass_tokens, |el, g| {
+                el.bg(g.button_bg)
+                    .border_1()
+                    .border_color(if self.screen_time.bucket_menu_open {
+                        pal.today_badge_bg.alpha(0.55)
+                    } else {
+                        g.border
+                    })
+                    .shadow(glass_capsule_shadows(&g))
+                    .hover(move |s| s.bg(g.button_hover))
+            })
+            .when(glass_tokens.is_none(), |el| {
+                el.bg(pal.bg_pill)
+                    .border_1()
+                    .border_color(if self.screen_time.bucket_menu_open {
+                        pal.today_badge_bg.alpha(0.55)
+                    } else {
+                        pal.border
+                    })
+                    .hover(|s| s.bg(pal.bg_hover))
+            })
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.screen_time.bucket_menu_open = !this.screen_time.bucket_menu_open;
+                this.span_menu_open = false;
+                cx.notify();
+            }))
+            .child(self.st_bucket_btn_bounds.overlay())
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(pal.text_primary)
+                    .child(label),
+            )
+            .child(
+                Icon::new(IconName::ChevronsUpDown)
+                    .size(px(11.5))
+                    .text_color(pal.text_muted),
+            )
+            .into_any_element()
+    }
+
+    /// 屏幕时间分桶粒度浮出选择菜单（`自动` + `5m / 15m / 30m / 1h`），关闭淡出期间禁响应点击防误触。
     pub(crate) fn render_st_bucket_menu(
         &self,
         open_t: f32,
         pal: Day0Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        const MENU_W: f32 = 114.0;
         let reduce = cx.reduce_motion();
         let is_open = self.screen_time.bucket_menu_open;
+        let txt = UiText::of(self.prefs.lang);
+        let auto_bucket = adaptive_bucket_mins_for_hour_height(self.prefs.hour_height);
+        let auto_compact = if auto_bucket >= 60 {
+            "1h".to_string()
+        } else {
+            format!("{auto_bucket}m")
+        };
+        let auto_active = self.prefs.st_bucket_auto;
         let slide_y = if reduce {
             0.0
         } else {
@@ -3278,6 +3810,20 @@ impl Day0App {
         } else {
             smoothstep(0.0, 0.85, open_t.clamp(0.0, 1.0))
         };
+        let win_w = f32::from(window.viewport_size().width).max(600.0);
+        let btn_bounds = self.st_bucket_btn_bounds.get();
+        let btn_w = f32::from(btn_bounds.size.width);
+        let (menu_left, menu_top) = if btn_w > 1.0 {
+            let center_x = f32::from(btn_bounds.origin.x) + btn_w * 0.5;
+            let left = (center_x - MENU_W * 0.5).clamp(12.0, (win_w - MENU_W - 12.0).max(12.0));
+            let top = f32::from(btn_bounds.origin.y + btn_bounds.size.height) + 6.0;
+            (left, top)
+        } else {
+            ((win_w - MENU_W - 126.0).max(12.0), 86.0)
+        };
+        let dark = self.prefs.dark_mode;
+        let is_glass = self.prefs.ui_theme == UiTheme::Glass;
+        let glass_tokens = is_glass.then(|| pal.glass(dark));
         div()
             .id("st-bucket-backdrop")
             .absolute()
@@ -3295,23 +3841,94 @@ impl Day0App {
                 v_flex()
                     .id("st-bucket-menu")
                     .absolute()
-                    .top(px(86.0 + slide_y))
-                    .right(px(126.0))
-                    .w(px(90.0))
+                    .top(px(menu_top + slide_y))
+                    .left(px(menu_left))
+                    .w(px(MENU_W))
                     .p(px(5.0))
                     .rounded(px(13.0))
-                    .bg(pal.bg_elevated)
-                    .border_1()
-                    .border_color(pal.border)
-                    .shadow_lg()
+                    .when_some(glass_tokens, |el, g| {
+                        el.bg(g.popover_bg)
+                            .border_1()
+                            .border_color(g.border)
+                            .shadow(glass_panel_shadows(&g))
+                    })
+                    .when(glass_tokens.is_none(), |el| {
+                        el.bg(pal.bg_elevated)
+                            .border_1()
+                            .border_color(pal.border)
+                            .shadow_lg()
+                    })
                     .opacity(opacity)
                     .gap(px(2.0))
                     .when(is_open, |el| {
                         el.occlude()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     })
+                    .when_some(glass_tokens, |el, g| {
+                        let blobs = self.glass_blobs.borrow();
+                        el.child(render_glass_ambient_layer(
+                            menu_left,
+                            menu_top + slide_y,
+                            MENU_W,
+                            165.0,
+                            13.0,
+                            36.0,
+                            if dark { 0.30 } else { 0.36 },
+                            &blobs,
+                            reduce,
+                        ))
+                        .child(render_glass_top_rim(10.0, g.rim_light))
+                    })
+                    .child(
+                        div()
+                            .id("st-bucket-opt-auto")
+                            .h(px(26.0))
+                            .px_2p5()
+                            .rounded(px(7.5))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(pal.text_primary)
+                            .when(is_open, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(pal.bg_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_screen_time_bucket_auto(cx);
+                                    }))
+                            })
+                            .child(txt.st_bucket_auto)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_normal()
+                                            .text_color(pal.text_muted)
+                                            .child(auto_compact),
+                                    )
+                                    .when(auto_active, |el| {
+                                        el.child(
+                                            Icon::new(IconName::Check)
+                                                .size(px(12.0))
+                                                .text_color(pal.today_badge_bg),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(1.0))
+                            .mx_1p5()
+                            .my(px(2.0))
+                            .bg(pal.border.alpha(0.75)),
+                    )
                     .children(BUCKET_GRANULARITIES.into_iter().map(|m| {
-                        let active = self.prefs.screen_time_bucket_mins == m;
+                        let active =
+                            !self.prefs.st_bucket_auto && self.prefs.screen_time_bucket_mins == m;
                         let lbl = if m >= 60 {
                             "1 h".to_string()
                         } else {

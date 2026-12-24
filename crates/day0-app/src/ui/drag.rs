@@ -39,7 +39,7 @@ impl BoundsTracker {
 /// 所有支持的直接操纵（Direct Manipulation）拖拽手势类型。
 #[derive(Clone, Debug)]
 pub enum DragKind {
-    /// 拖拽移动定时日程卡（同日上下改时间 / 跨列换日期）
+    /// 拖拽移动定时日程卡（同日上下改时间 / 跨列换日期 / 拖入右侧已打开待办抽屉退回或转为待办）
     MoveEvent {
         event: CalendarEvent,
         /// 当前被抓取卡片所在的渲染列日期（兼容重复日程的各天实例）
@@ -49,12 +49,19 @@ pub enum DragKind {
         target_date: NaiveDate,
         target_start_min: u16,
         target_end_min: u16,
+        hover_todo_drawer: bool,
     },
     /// 拖拽卡片顶边调整开始时间
     ResizeTop {
         event: CalendarEvent,
         display_date: NaiveDate,
         target_start_min: u16,
+    },
+    /// 拖拽卡片上方附着的「提前准备/行程时间」顶边调整准备时长（拖至 0m 可清除）
+    ResizePrep {
+        event: CalendarEvent,
+        display_date: NaiveDate,
+        target_prep_mins: u16,
     },
     /// 拖拽卡片底边调整结束时间
     ResizeBottom {
@@ -68,22 +75,40 @@ pub enum DragKind {
         anchor_min: u16,
         current_min: u16,
     },
-    /// 拖拽全天圆角胶囊左右换日期
+    /// 拖拽全天圆角胶囊左右换日期（或拖入右侧待办抽屉）
     MoveAllDay {
         event: CalendarEvent,
         grab_day_offset: i64,
         target_start_date: NaiveDate,
         target_end_date: NaiveDate,
+        hover_todo_drawer: bool,
     },
     /// 拖拽全天胶囊右边缘拉伸或缩短跨天数
     ResizeAllDayRight {
         event: CalendarEvent,
         target_end_date: NaiveDate,
     },
-    /// 从右侧 Todo 抽屉直接拖入时间网格落块
+    /// 月视图内拖拽移动日程条（跨日格改期，支持定时与全天跨天事件；移出月历区时 target_date 为 None；支持拖入右侧待办抽屉）
+    MoveMonthEvent {
+        event: CalendarEvent,
+        origin_date: NaiveDate,
+        target_date: Option<NaiveDate>,
+        hover_todo_drawer: bool,
+    },
+    /// 从右侧 Todo 抽屉直接拖入时间网格或月历单元格落块
     ScheduleTodo {
         todo: TodoItem,
         hover_slot: Option<(NaiveDate, u16)>,
+    },
+    /// 按住星期/日期列头左右拖拽平滑平移日期视图（1:1 跟手平移 + 跨列无缝换日 + 临界阻尼磁吸）
+    PanDays {
+        clicked_day: NaiveDate,
+        origin_anchor: NaiveDate,
+        origin_selected: NaiveDate,
+        col_w: f32,
+        committed_steps: i64,
+        pixel_offset: f32,
+        is_screen_time: bool,
     },
 }
 
@@ -120,6 +145,7 @@ impl DragSession {
     pub fn threshold_px(&self) -> f32 {
         match self.kind {
             DragKind::ResizeTop { .. }
+            | DragKind::ResizePrep { .. }
             | DragKind::ResizeBottom { .. }
             | DragKind::ResizeAllDayRight { .. } => 2.0,
             _ => DRAG_THRESHOLD_PX,
@@ -146,14 +172,41 @@ impl DragSession {
         match &self.kind {
             DragKind::MoveEvent { event, .. }
             | DragKind::ResizeTop { event, .. }
+            | DragKind::ResizePrep { event, .. }
             | DragKind::ResizeBottom { event, .. }
             | DragKind::MoveAllDay { event, .. }
-            | DragKind::ResizeAllDayRight { event, .. } => Some(event.id.as_str()),
+            | DragKind::ResizeAllDayRight { event, .. }
+            | DragKind::MoveMonthEvent { event, .. } => Some(event.id.as_str()),
             _ => None,
         }
     }
 
-    /// 若正在跨天拖拽，返回目标列日期（用于列头极轻中性提示；同列拉伸/新建不渲染列高亮）。
+    /// 若正在将日历日程拖入右侧已打开的待办抽屉，返回被拖拽的日程引用（供待办抽屉渲染 1:1 插入槽或原卡归位高亮）。
+    pub fn hovering_todo_event(&self) -> Option<&CalendarEvent> {
+        if !self.active {
+            return None;
+        }
+        match &self.kind {
+            DragKind::MoveEvent {
+                event,
+                hover_todo_drawer: true,
+                ..
+            }
+            | DragKind::MoveAllDay {
+                event,
+                hover_todo_drawer: true,
+                ..
+            }
+            | DragKind::MoveMonthEvent {
+                event,
+                hover_todo_drawer: true,
+                ..
+            } => Some(event),
+            _ => None,
+        }
+    }
+
+    /// 若正在跨天拖拽，返回目标列日期（用于列头极轻中性提示；同列拉伸/新建或悬停待办抽屉时不渲染列高亮）。
     pub fn target_day_highlight(&self) -> Option<NaiveDate> {
         if !self.active {
             return None;
@@ -162,11 +215,20 @@ impl DragSession {
             DragKind::MoveEvent {
                 display_date,
                 target_date,
+                hover_todo_drawer: false,
                 ..
             } if target_date != display_date => Some(*target_date),
             DragKind::MoveAllDay {
-                target_start_date, ..
+                target_start_date,
+                hover_todo_drawer: false,
+                ..
             } => Some(*target_start_date),
+            DragKind::MoveMonthEvent {
+                origin_date,
+                target_date: Some(td),
+                hover_todo_drawer: false,
+                ..
+            } if td != origin_date => Some(*td),
             DragKind::ScheduleTodo { hover_slot, .. } => hover_slot.map(|(d, _)| d),
             _ => None,
         }
@@ -177,6 +239,7 @@ impl DragSession {
         match &self.kind {
             DragKind::MoveEvent { event, .. }
             | DragKind::ResizeTop { event, .. }
+            | DragKind::ResizePrep { event, .. }
             | DragKind::ResizeBottom { event, .. } => Some(event.id.as_str()),
             _ => None,
         }
@@ -188,15 +251,30 @@ impl DragSession {
             return None;
         }
         Some(match self.kind {
-            DragKind::ResizeTop { .. } | DragKind::ResizeBottom { .. } => {
+            DragKind::ResizeTop { .. }
+            | DragKind::ResizePrep { .. }
+            | DragKind::ResizeBottom { .. } => {
                 CursorStyle::ResizeUpDown
             }
             DragKind::ResizeAllDayRight { .. } => CursorStyle::ResizeLeftRight,
             DragKind::CreateTimed { .. } => CursorStyle::Crosshair,
             DragKind::MoveEvent { .. }
             | DragKind::MoveAllDay { .. }
-            | DragKind::ScheduleTodo { .. } => CursorStyle::ClosedHand,
+            | DragKind::MoveMonthEvent { .. }
+            | DragKind::ScheduleTodo { .. }
+            | DragKind::PanDays { .. } => CursorStyle::ClosedHand,
         })
+    }
+
+    /// 若正在按住星期行左右平移视图，返回当前的连续像素偏移。
+    pub fn pan_pixel_offset(&self) -> Option<f32> {
+        if !self.active {
+            return None;
+        }
+        match self.kind {
+            DragKind::PanDays { pixel_offset, .. } => Some(pixel_offset),
+            _ => None,
+        }
     }
 
     /// 是否需要开启滚动区边缘自动滚屏。
@@ -206,6 +284,7 @@ impl DragSession {
                 self.kind,
                 DragKind::MoveEvent { .. }
                     | DragKind::ResizeTop { .. }
+                    | DragKind::ResizePrep { .. }
                     | DragKind::ResizeBottom { .. }
                     | DragKind::CreateTimed { .. }
                     | DragKind::ScheduleTodo { .. }

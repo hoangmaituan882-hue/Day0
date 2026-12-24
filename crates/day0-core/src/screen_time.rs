@@ -2694,6 +2694,17 @@ pub fn normalize_bucket_mins(mins: u16) -> u16 {
     }
 }
 
+/// 根据时间轴每小时像素密度自适应选择最舒适的屏幕时间聚合粒度（防低密度下卡片挤压重叠）。
+pub fn adaptive_bucket_mins_for_hour_height(hour_height: f32) -> u16 {
+    if hour_height < 44.0 {
+        60
+    } else if hour_height < 68.0 {
+        30
+    } else {
+        15
+    }
+}
+
 /// DST 安全本地午夜时间戳：若某时区春季拨快跳过 00:00:00，自动向前步进至当日首个有效本地时刻（绝不回退 1970）。
 fn local_day_start_ms(date: NaiveDate) -> i64 {
     for mins in 0..180u32 {
@@ -2873,5 +2884,18 @@ mod tests {
         assert_eq!(days[0].blocks.len(), 1);
         drop(reader);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adaptive_bucket_mins_scales_with_hour_height() {
+        assert_eq!(adaptive_bucket_mins_for_hour_height(32.0), 60);
+        assert_eq!(adaptive_bucket_mins_for_hour_height(43.9), 60);
+        assert_eq!(adaptive_bucket_mins_for_hour_height(44.0), 30);
+        assert_eq!(adaptive_bucket_mins_for_hour_height(56.0), 30);
+        assert_eq!(adaptive_bucket_mins_for_hour_height(62.0), 30);
+        assert_eq!(adaptive_bucket_mins_for_hour_height(67.9), 30);
+        assert_eq!(adaptive_bucket_mins_for_hour_height(68.0), 15);
+        assert_eq!(adaptive_bucket_mins_for_hour_height(90.0), 15);
+        assert_eq!(adaptive_bucket_mins_for_hour_height(112.0), 15);
     }
 }

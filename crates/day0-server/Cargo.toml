@@ -1,0 +1,13 @@
+[package]
+name = "day0-server"
+description = "Self-hosted backup, revision history, and ICS feed server for Day0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+day0-core = { path = "../day0-core" }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }

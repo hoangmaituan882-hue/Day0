@@ -11,7 +11,9 @@ use day0_core::layout::{
 };
 use day0_core::lunar::lunar_short_label;
 use day0_core::model::{AppLang, AppPrefs, CalendarColor, CalendarEvent, Recurrence, TodoItem};
-use day0_core::nlp::{ParsedSchedule, SlotCandidate, parse_nl_schedule, solve_candidates};
+use day0_core::nlp::{
+    ParsedSchedule, SlotCandidate, parse_nl_schedule_at, solve_candidates,
+};
 use day0_core::storage::Day0Store;
 
 static STORE: Mutex<Option<Day0Store>> = Mutex::new(None);
@@ -262,7 +264,7 @@ fn dispatch(method: &str, payload: &str) -> Result<String, String> {
         "parse_solve_nl" => {
             let req: ParseSolveNlReq =
                 serde_json::from_str(payload).map_err(|e| format!("bad parse_solve_nl: {e}"))?;
-            let mut spec = parse_nl_schedule(&req.input, req.today, req.lang);
+            let mut spec = parse_nl_schedule_at(&req.input, req.today, req.now_mins, req.lang);
             if let Some(ds) = req.day_soft {
                 spec.day_soft = ds;
             }
@@ -321,58 +323,89 @@ fn dispatch(method: &str, payload: &str) -> Result<String, String> {
                 req.spec.title.clone()
             };
             let cand = req.candidate;
+            let base_notes = req.spec.composed_notes(req.lang);
             let mut batch: Vec<CalendarEvent> = Vec::with_capacity(3);
-            if let Some((ps, pe)) = cand.prep_slot {
-                batch.push(CalendarEvent {
-                    id: format!("ev-{}", uuid::Uuid::new_v4().simple()),
-                    title: format!("{title} · {prep_suf}"),
-                    notes: String::new(),
-                    start_date: cand.date,
-                    end_date: cand.date,
-                    all_day: false,
-                    start_min: ps,
-                    end_min: pe,
-                    color: req.spec.color,
-                    recurrence: Recurrence::None,
-                    todo_id: None,
-                    completed: false,
-                    secondary: false,
-                    icon: None,
-                });
+            if !req.spec.all_day {
+                if let Some((ps, pe)) = cand.prep_slot {
+                    batch.push(CalendarEvent {
+                        id: format!("ev-{}", uuid::Uuid::new_v4().simple()),
+                        title: format!("{title} · {prep_suf}"),
+                        notes: String::new(),
+                        start_date: cand.date,
+                        end_date: cand.date,
+                        all_day: false,
+                        start_min: ps,
+                        end_min: pe,
+                        color: req.spec.color,
+                        recurrence: Recurrence::None,
+                        todo_id: None,
+                        completed: false,
+                        secondary: false,
+                        icon: None,
+                        solid_accent: false,
+                        prep_mins: 0,
+                        prep_kind: day0_core::model::PrepKind::None,
+                        striped: false,
+                        external_source: None,
+                        external_id: None,
+                    });
+                }
             }
             batch.push(CalendarEvent {
                 id: format!("ev-{}", uuid::Uuid::new_v4().simple()),
                 title: title.clone(),
-                notes: String::new(),
+                notes: base_notes,
                 start_date: cand.date,
                 end_date: cand.date,
-                all_day: false,
-                start_min: cand.start_min,
-                end_min: cand.end_min,
+                all_day: req.spec.all_day,
+                start_min: if req.spec.all_day { 0 } else { cand.start_min },
+                end_min: if req.spec.all_day { 0 } else { cand.end_min },
                 color: req.spec.color,
                 recurrence: req.spec.recurrence,
                 todo_id: None,
                 completed: false,
                 secondary: false,
                 icon: None,
+                solid_accent: false,
+                prep_mins: if req.spec.all_day {
+                    0
+                } else {
+                    req.spec.prep_mins.unwrap_or(0)
+                },
+                prep_kind: if req.spec.all_day || req.spec.prep_mins.is_none() {
+                    day0_core::model::PrepKind::None
+                } else {
+                    req.spec.prep_kind.or_default_prep()
+                },
+                striped: false,
+                external_source: None,
+                external_id: None,
             });
-            if let Some((fs, fe)) = cand.followup_slot {
-                batch.push(CalendarEvent {
-                    id: format!("ev-{}", uuid::Uuid::new_v4().simple()),
-                    title: format!("{title} · {fu_suf}"),
-                    notes: String::new(),
-                    start_date: cand.date,
-                    end_date: cand.date,
-                    all_day: false,
-                    start_min: fs,
-                    end_min: fe,
-                    color: req.spec.color,
-                    recurrence: Recurrence::None,
-                    todo_id: None,
-                    completed: false,
-                    secondary: false,
-                    icon: None,
-                });
+            if !req.spec.all_day {
+                if let Some((fs, fe)) = cand.followup_slot {
+                    batch.push(CalendarEvent {
+                        id: format!("ev-{}", uuid::Uuid::new_v4().simple()),
+                        title: format!("{title} · {fu_suf}"),
+                        notes: String::new(),
+                        start_date: cand.date,
+                        end_date: cand.date,
+                        all_day: false,
+                        start_min: fs,
+                        end_min: fe,
+                        color: req.spec.color,
+                        recurrence: Recurrence::None,
+                        todo_id: None,
+                        completed: false,
+                        secondary: false,
+                        icon: None,
+                        solid_accent: false,
+                        prep_mins: 0,
+                        prep_kind: day0_core::model::PrepKind::None,
+                        striped: false,
+                        external_source: None,
+                        external_id: None,
+                    });
+                }
             }
             with_store(|store| {
                 for ev in &batch {

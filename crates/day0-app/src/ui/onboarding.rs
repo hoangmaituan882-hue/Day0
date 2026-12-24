@@ -9,7 +9,7 @@ use gpui::{
 use gpui_component::{Icon, StyledExt, TitleBar, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
-use day0_core::model::{AppLang, AppPrefs, CalendarColor, CardStyle, ViewMode};
+use day0_core::model::{AppLang, AppPrefs, CalendarColor, CardStyle, ColorScheme, UiTheme, ViewMode};
 
 use crate::assets::APP_ICON_ASSET;
 use crate::palette::Day0Palette;
@@ -17,24 +17,31 @@ use crate::ui::app::Day0App;
 use crate::ui::i18n::UiText;
 use crate::ui::motion::{cascade_in, smoothstep};
 
-const INTRO_HOLD_END: f32 = 0.60;
-const INTRO_PORTAL_DUR: f32 = 0.78;
-const INTRO_TOTAL_SECS: f32 = 1.65;
-const STEP_ANIM_SECS: f32 = 0.45;
+pub const ONBOARDING_STEP_COUNT: u8 = 4;
+
+const INTRO_HOLD_END: f32 = 0.58;
+const INTRO_PORTAL_DUR: f32 = 0.76;
 const CLOSE_ANIM_SECS: f32 = 0.28;
 
-/// 斜视 3D 实时预览背景的连续插值动画状态（随外观/卡片/视图/语言选择丝滑变形，仅在引导开启时运行）。
+/// 斜视 3D 实时预览背景 + 交互剧场的连续插值动画状态。
+/// 引导打开且未开启减弱动效时丝滑播放；关闭引导后 0 RAF、0% CPU。
 #[derive(Clone, Debug)]
 pub struct OnboardingPreviewAnim {
     pub dark_t: f32,
     pub solid_t: f32,
+    pub mixed_t: f32,
+    pub glass_t: f32,
     pub agenda_t: f32,
+    pub month_t: f32,
     pub col_w_t: f32,
     pub zoom_t: f32,
     pub backdrop_vis: f32,
+    pub backdrop_phase: f32,
     pub last_tick: Option<Instant>,
     pub ripple_at: Option<Instant>,
     pub ripple_color: Hsla,
+    /// Step 2 / Step 3 共 8 张微动画剧场卡片各自的点击重播相位偏移
+    pub card_phase_origin: [f32; 8],
 }
 
 impl OnboardingPreviewAnim {
@@ -46,17 +53,34 @@ impl OnboardingPreviewAnim {
             } else {
                 0.0
             },
+            mixed_t: if prefs.card_style == CardStyle::Mixed {
+                1.0
+            } else {
+                0.0
+            },
+            glass_t: if prefs.ui_theme == UiTheme::Glass {
+                1.0
+            } else {
+                0.0
+            },
             agenda_t: if prefs.view_mode == ViewMode::Agenda {
+                1.0
+            } else {
+                0.0
+            },
+            month_t: if matches!(prefs.view_mode, ViewMode::Month | ViewMode::Year) {
                 1.0
             } else {
                 0.0
             },
             col_w_t: target_col_width_for_days(prefs.days_count),
             zoom_t: target_zoom_for_view(prefs.view_mode, prefs.days_count),
-            backdrop_vis: 0.34,
+            backdrop_vis: 0.42,
+            backdrop_phase: 0.0,
             last_tick: None,
             ripple_at: None,
             ripple_color: Hsla::from(rgb(0xF97316)),
+            card_phase_origin: [0.0; 8],
         }
     }
 
@@ -65,16 +89,32 @@ impl OnboardingPreviewAnim {
         self.ripple_color = color;
     }
 
+    pub fn replay_card(&mut self, idx: usize, color: Hsla) {
+        if idx < self.card_phase_origin.len() {
+            self.card_phase_origin[idx] = self.backdrop_phase;
+        }
+        self.trigger_ripple(color);
+    }
+
     pub fn sync_from_prefs(&mut self, prefs: &AppPrefs, step: u8, reduce: bool) -> f32 {
         let now = Instant::now();
         let dt = self
             .last_tick
             .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.035))
             .unwrap_or(1.0 / 60.0);
-        self.last_tick = Some(now);
 
         let target_dark = if prefs.dark_mode { 1.0_f32 } else { 0.0_f32 };
         let target_solid = if prefs.card_style == CardStyle::Solid {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let target_mixed = if prefs.card_style == CardStyle::Mixed {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let target_glass = if prefs.ui_theme == UiTheme::Glass {
             1.0_f32
         } else {
             0.0_f32
@@ -84,50 +124,64 @@ impl OnboardingPreviewAnim {
         } else {
             0.0_f32
         };
+        let target_month = if matches!(prefs.view_mode, ViewMode::Month | ViewMode::Year) {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
         let target_col_w = target_col_width_for_days(prefs.days_count);
         let target_zoom = target_zoom_for_view(prefs.view_mode, prefs.days_count);
         let target_vis = match step {
-            0 => 0.40_f32, // 欢迎页：传送门破开后边缘柔和浮现斜视日历氛围，焦点留在中心图标
-            1 => 1.00_f32, // 定制外观与视图页：斜视实时预览完整绽放，所选即所见
-            _ => 0.62_f32, // 核心手势页：柔和退至背景氛围层，衬托 2×2 手势卡
+            0 => 0.44_f32,
+            1 => 1.00_f32,
+            2 => 0.56_f32,
+            _ => 0.52_f32,
         };
 
         if reduce {
             self.dark_t = target_dark;
             self.solid_t = target_solid;
+            self.mixed_t = target_mixed;
+            self.glass_t = target_glass;
             self.agenda_t = target_agenda;
+            self.month_t = target_month;
             self.col_w_t = target_col_w;
             self.zoom_t = target_zoom;
             self.backdrop_vis = target_vis;
-        } else {
-            let k_fast = 1.0 - (-9.5 * dt).exp();
-            let k_med = 1.0 - (-7.0 * dt).exp();
-            self.dark_t += (target_dark - self.dark_t) * k_fast;
-            self.solid_t += (target_solid - self.solid_t) * k_fast;
-            self.agenda_t += (target_agenda - self.agenda_t) * k_med;
-            self.col_w_t += (target_col_w - self.col_w_t) * k_med;
-            self.zoom_t += (target_zoom - self.zoom_t) * k_med;
-            self.backdrop_vis += (target_vis - self.backdrop_vis) * k_med;
+            self.last_tick = None;
+            return 0.0;
+        }
 
-            if (self.dark_t - target_dark).abs() < 0.002 {
-                self.dark_t = target_dark;
-            }
-            if (self.solid_t - target_solid).abs() < 0.002 {
-                self.solid_t = target_solid;
-            }
-            if (self.agenda_t - target_agenda).abs() < 0.002 {
-                self.agenda_t = target_agenda;
-            }
-            if (self.col_w_t - target_col_w).abs() < 0.08 {
-                self.col_w_t = target_col_w;
-            }
-            if (self.zoom_t - target_zoom).abs() < 0.001 {
-                self.zoom_t = target_zoom;
-            }
-            if (self.backdrop_vis - target_vis).abs() < 0.002 {
-                self.backdrop_vis = target_vis;
+        let k_fast = 1.0 - (-9.5 * dt).exp();
+        let k_med = 1.0 - (-7.2 * dt).exp();
+        self.dark_t += (target_dark - self.dark_t) * k_fast;
+        self.solid_t += (target_solid - self.solid_t) * k_fast;
+        self.mixed_t += (target_mixed - self.mixed_t) * k_fast;
+        self.glass_t += (target_glass - self.glass_t) * k_fast;
+        self.agenda_t += (target_agenda - self.agenda_t) * k_med;
+        self.month_t += (target_month - self.month_t) * k_med;
+        self.col_w_t += (target_col_w - self.col_w_t) * k_med;
+        self.zoom_t += (target_zoom - self.zoom_t) * k_med;
+        self.backdrop_vis += (target_vis - self.backdrop_vis) * k_med;
+
+        for (val, tgt, eps) in [
+            (&mut self.dark_t, target_dark, 0.002),
+            (&mut self.solid_t, target_solid, 0.002),
+            (&mut self.mixed_t, target_mixed, 0.002),
+            (&mut self.glass_t, target_glass, 0.002),
+            (&mut self.agenda_t, target_agenda, 0.002),
+            (&mut self.month_t, target_month, 0.002),
+            (&mut self.col_w_t, target_col_w, 0.08),
+            (&mut self.zoom_t, target_zoom, 0.001),
+            (&mut self.backdrop_vis, target_vis, 0.002),
+        ] {
+            if (*val - tgt).abs() < eps {
+                *val = tgt;
             }
         }
+
+        self.backdrop_phase += dt;
+        self.last_tick = Some(now);
         dt
     }
 }
@@ -144,7 +198,7 @@ fn target_col_width_for_days(days: usize) -> f32 {
 
 #[inline]
 fn target_zoom_for_view(view: ViewMode, days: usize) -> f32 {
-    if view == ViewMode::Agenda {
+    if matches!(view, ViewMode::Agenda | ViewMode::Month | ViewMode::Year) {
         return 1.0;
     }
     match days {
@@ -158,6 +212,22 @@ fn target_zoom_for_view(view: ViewMode, days: usize) -> f32 {
 #[inline]
 fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
+}
+
+#[inline]
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - u).powi(3)
+}
+
+#[inline]
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    if u < 0.5 {
+        4.0 * u * u * u
+    } else {
+        1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
+    }
 }
 
 /// 在线性 RGBA 空间平滑混合两种 `Hsla` 颜色（避免色相环绕出现彩虹杂色）。
@@ -175,7 +245,7 @@ fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
     .into()
 }
 
-/// 2.5D 斜视透视相机（参考图 3：约 -11° 倾斜 + 20° 景深仰角 + 微呼吸浮动，营造 Apple 级空间立体纵深）。
+/// 2.5D 斜视透视相机（约 -11° 倾斜 + 20° 景深仰角 + 微呼吸浮动）。
 #[derive(Clone, Copy)]
 struct ObliqueCam {
     cx: f32,
@@ -274,7 +344,89 @@ fn paint_oblique_rrect(
     }
 }
 
-/// 在斜视透视平面上绘制柔焦移轴卡片（三层光学散景羽化 + 精致柔和边线 + 本体，复刻图 3 朦胧焦外质感）。
+/// 绘制普通屏幕空间圆角矩形（供 8 个交互微动画剧场使用）。
+fn paint_screen_rrect(window: &mut Window, x: f32, y: f32, w: f32, h: f32, r: f32, color: Hsla) {
+    if color.a <= 0.004 || w <= 0.5 || h <= 0.5 {
+        return;
+    }
+    let mut b = PathBuilder::fill();
+    append_rrect(&mut b, x, y, w, h, r);
+    if let Ok(p) = b.build() {
+        window.paint_path(p, color);
+    }
+}
+
+/// 绘制屏幕空间椭圆。
+fn paint_screen_circle(window: &mut Window, cx: f32, cy: f32, r: f32, color: Hsla) {
+    if color.a <= 0.004 || r <= 0.2 {
+        return;
+    }
+    let mut b = PathBuilder::fill();
+    append_ellipse(&mut b, cx, cy, r, r, 24);
+    if let Ok(p) = b.build() {
+        window.paint_path(p, color);
+    }
+}
+
+/// 绘制极简风格 macOS 白色描边指针（用于拖拽/调时/点击交互剧场）。
+fn paint_mini_cursor(window: &mut Window, x: f32, y: f32, alpha: f32, dark: bool) {
+    if alpha <= 0.02 {
+        return;
+    }
+    let pts = [
+        (0.0_f32, 0.0_f32),
+        (0.0, 12.0),
+        (3.2, 9.2),
+        (5.6, 13.4),
+        (7.4, 12.5),
+        (5.0, 8.3),
+        (9.0, 8.2),
+    ];
+    // 柔影外衬
+    let mut outer = PathBuilder::fill();
+    for (i, (dx, dy)) in pts.iter().enumerate() {
+        let pt = point(px(x + dx * 1.12 - 0.5), px(y + dy * 1.12 - 0.3));
+        if i == 0 {
+            outer.move_to(pt);
+        } else {
+            outer.line_to(pt);
+        }
+    }
+    outer.close();
+    if let Ok(p) = outer.build() {
+        window.paint_path(
+            p,
+            if dark {
+                gpui::black().alpha(0.65 * alpha)
+            } else {
+                gpui::white().alpha(0.95 * alpha)
+            },
+        );
+    }
+    // 指针本体
+    let mut inner = PathBuilder::fill();
+    for (i, (dx, dy)) in pts.iter().enumerate() {
+        let pt = point(px(x + *dx), px(y + *dy));
+        if i == 0 {
+            inner.move_to(pt);
+        } else {
+            inner.line_to(pt);
+        }
+    }
+    inner.close();
+    if let Ok(p) = inner.build() {
+        window.paint_path(
+            p,
+            if dark {
+                gpui::white().alpha(0.96 * alpha)
+            } else {
+                Hsla::from(rgb(0x18181B)).alpha(0.94 * alpha)
+            },
+        );
+    }
+}
+
+/// 在斜视透视平面上绘制柔焦移轴卡片。
 #[allow(clippy::too_many_arguments)]
 fn paint_soft_oblique_card(
     window: &mut Window,
@@ -298,7 +450,6 @@ fn paint_soft_oblique_card(
     if alpha_mul <= 0.015 {
         return;
     }
-    // 1. 三层光学移轴散景羽化（越远离中段焦平面，散景晕开半径越大，柔和朦胧感极自然）
     let halo_e1 = 4.2 + blur_factor * 5.2;
     let halo_e2 = 1.9 + blur_factor * 2.2;
     paint_oblique_rrect(
@@ -321,7 +472,6 @@ fn paint_soft_oblique_card(
         r + halo_e2 * 0.55,
         bg.alpha(bg.a * alpha_mul * (0.34 + blur_factor * 0.08)),
     );
-    // 2. Classic 精致微描边底衬（焦点中段呈现细腻边界，散焦处随 blur_factor 自然隐去）
     let rim_vis = (1.0 - solid_t) * alpha_mul * (1.0 - blur_factor * 0.65) * 0.55;
     if rim_vis > 0.02 {
         paint_oblique_rrect(
@@ -335,11 +485,9 @@ fn paint_soft_oblique_card(
             border.alpha(rim_vis),
         );
     }
-    // 3. 卡片本体
     let body_a = bg.a * alpha_mul * (0.94 - blur_factor * 0.22);
     paint_oblique_rrect(window, cam, u0, v0, u1, v1, r, bg.alpha(body_a));
 
-    // 4. Classic 柔和样式左侧 3px 圆角彩条（切到 Solid 时丝滑淡隐）
     let bar_vis = (1.0 - solid_t) * alpha_mul * (0.96 - blur_factor * 0.26);
     if bar_vis > 0.02 && (v1 - v0) > 14.0 {
         paint_oblique_rrect(
@@ -354,7 +502,6 @@ fn paint_soft_oblique_card(
         );
     }
 
-    // 5. Solid 色块样式左上角极简小图标微粒（切到 Solid 时柔和浮现）
     let card_w = u1 - u0;
     let card_h = v1 - v0;
     let content_left = u0 + lerp_f32(12.0, 9.0, solid_t);
@@ -372,7 +519,6 @@ fn paint_soft_oblique_card(
         );
     }
 
-    // 6. 标题骨架条与次级时间骨架条（抽象高辨识排版，绝不与前景文字产生阅读冲突）
     let text_alpha = alpha_mul * (0.58 - blur_factor * 0.28);
     if text_alpha > 0.02 && card_w > 44.0 && card_h > 22.0 {
         let title_x0 = content_left + lerp_f32(0.0, 12.5, solid_t);
@@ -389,7 +535,6 @@ fn paint_soft_oblique_card(
             2.6,
             title.alpha(text_alpha * 0.80),
         );
-        // Classic 顶部细时刻条
         if (1.0 - solid_t) > 0.05 && card_h > 30.0 {
             let t_x1 = (content_left + 34.0).min(u1 - 10.0);
             paint_oblique_rrect(
@@ -403,7 +548,6 @@ fn paint_soft_oblique_card(
                 meta.alpha((1.0 - solid_t) * text_alpha * 0.76),
             );
         }
-        // 较高卡片的第二条柔光次行骨架
         if has_subline && card_h > 50.0 {
             let sub_y0 = title_y0 + 11.0;
             let sub_x1 = (title_x0 + (u1 - title_x0 - 14.0) * 0.48).max(title_x0 + 12.0);
@@ -421,7 +565,6 @@ fn paint_soft_oblique_card(
     }
 }
 
-/// 静态样本卡片原型（6 色柔和交替，覆盖不同时长与重叠分列，形成丰富真实的日历织锦）。
 struct SampleBlock {
     col_off: i32,
     start_h: f32,
@@ -433,7 +576,6 @@ struct SampleBlock {
 }
 
 const SAMPLE_BLOCKS: &[SampleBlock] = &[
-    // 左侧视觉焦点列（最易被用户从卡片两侧欣赏）
     SampleBlock { col_off: -4, start_h: 0.4, dur_h: 1.5, sub_col: 0, sub_cols: 1, color: CalendarColor::Sky, breathing: false },
     SampleBlock { col_off: -4, start_h: 2.3, dur_h: 1.2, sub_col: 0, sub_cols: 1, color: CalendarColor::Amber, breathing: false },
     SampleBlock { col_off: -4, start_h: 4.1, dur_h: 2.0, sub_col: 0, sub_cols: 1, color: CalendarColor::Mint, breathing: false },
@@ -458,7 +600,6 @@ const SAMPLE_BLOCKS: &[SampleBlock] = &[
     SampleBlock { col_off: 1, start_h: 2.1, dur_h: 1.8, sub_col: 0, sub_cols: 1, color: CalendarColor::Lavender, breathing: false },
     SampleBlock { col_off: 1, start_h: 4.4, dur_h: 1.6, sub_col: 0, sub_cols: 1, color: CalendarColor::Amber, breathing: false },
     SampleBlock { col_off: 1, start_h: 6.4, dur_h: 1.6, sub_col: 0, sub_cols: 1, color: CalendarColor::Sky, breathing: false },
-    // 右侧视觉焦点列（丰富的色彩韵律与分列卡片）
     SampleBlock { col_off: 2, start_h: 0.9, dur_h: 1.7, sub_col: 0, sub_cols: 1, color: CalendarColor::Mint, breathing: false },
     SampleBlock { col_off: 2, start_h: 3.1, dur_h: 1.4, sub_col: 0, sub_cols: 2, color: CalendarColor::Amber, breathing: false },
     SampleBlock { col_off: 2, start_h: 3.4, dur_h: 1.5, sub_col: 1, sub_cols: 2, color: CalendarColor::Lavender, breathing: false },
@@ -473,15 +614,18 @@ const SAMPLE_BLOCKS: &[SampleBlock] = &[
 ];
 
 /// 绘制斜视 3D 实时流动预览背景：
-/// - 随主题（浅/深）、卡片样式（柔和/色块）、可见天数（列宽+景深微缩）与视图（网格↔议程）实时平滑变形；
-/// - 真实对称移轴景深散焦 + 顶底柔和雾化 + 中央紧贴浮窗的羽化雾垫，画面丰富灵动且与定制窗口 0 信息冲突。
+/// 响应浅/深色、极简/液态玻璃、Day0/Apple/Microsoft 配色、柔和/色块/混合样式、天数/月视图/议程视图！
 #[allow(clippy::too_many_arguments)]
 fn paint_oblique_live_backdrop(
     bounds: Bounds<Pixels>,
     time_s: f32,
+    scheme: ColorScheme,
     dark_t: f32,
     solid_t: f32,
+    mixed_t: f32,
+    glass_t: f32,
     agenda_t: f32,
+    month_t: f32,
     col_w: f32,
     zoom: f32,
     vis: f32,
@@ -500,18 +644,18 @@ fn paint_oblique_live_backdrop(
     let cx = ox + w * 0.5;
     let cy = oy + h * 0.5;
 
-    let pal_light = Day0Palette::for_mode(false);
-    let pal_dark = Day0Palette::for_mode(true);
+    let pal_light = Day0Palette::for_theme(false, scheme);
+    let pal_dark = Day0Palette::for_theme(true, scheme);
     let bg_base = lerp_hsla(pal_light.bg_window, pal_dark.bg_window, dark_t);
     let grid_line = lerp_hsla(pal_light.grid_line, pal_dark.grid_line, dark_t);
     let now_red = lerp_hsla(pal_light.now_red, pal_dark.now_red, dark_t);
     let today_orange = lerp_hsla(pal_light.today_badge_bg, pal_dark.today_badge_bg, dark_t);
     let pill_muted = lerp_hsla(pal_light.bg_pill, pal_dark.bg_pill, dark_t);
 
-    // 1. 柔和空气氛围底光（浅色呈现晴空暖晨感，深色呈现静谧靛蓝暖琥珀星夜感）
-    let ambient_a = lerp_f32(0.06, 0.11, dark_t) * vis;
+    // 1. 柔和空气底光（切换液态玻璃时增加清透冷暖光晕层次）
+    let ambient_a = (lerp_f32(0.06, 0.11, dark_t) + glass_t * 0.05) * vis;
     let ambient_grad = linear_gradient(
-        125.0,
+        125.0 + glass_t * 18.0,
         linear_color_stop(Hsla::from(rgb(0x60A5FA)).alpha(ambient_a), 0.0),
         linear_color_stop(Hsla::from(rgb(0xFB923C)).alpha(ambient_a * 1.15), 1.0),
     );
@@ -527,27 +671,24 @@ fn paint_oblique_live_backdrop(
 
     let cam = ObliqueCam::new(cx, cy + 12.0, time_s, zoom, reduce);
     let hour_h = 74.0_f32;
-    let cycle_h = 9.0 * hour_h; // 9 小时无缝循环高度（666px）
-    let scroll_v = (time_s * 14.5) % cycle_h;
-    let drift_u = (time_s * 0.28).sin() * 20.0;
-    // 切换外观/卡片/视图时的斜向波浪（沿对角线从左上掠向右下，令背景卡片如丝绸般顺次响应！）
+    let cycle_h = 9.0 * hour_h;
+    let scroll_v = (time_s * 13.5) % cycle_h;
+    let drift_u = (time_s * 0.28).sin() * 18.0;
     let morph_wave_diag = ripple.map(|(rt, _)| -560.0 + rt * 1160.0);
 
-    // 2. 网格模式层（随 agenda_t 0→1 柔和淡出）
-    let grid_vis = (1.0 - agenda_t) * vis;
+    // 2. 网格模式层（日/多日视图）
+    let grid_vis = ((1.0 - agenda_t) * (1.0 - month_t)).clamp(0.0, 1.0) * vis;
     if grid_vis > 0.01 {
         let half_cols = 5i32;
         let span_u = (half_cols as f32 + 0.5) * col_w;
         let span_v = 700.0_f32;
 
-        // 2a. 斜视垂直列分割线
         let line_col = grid_line.alpha(lerp_f32(0.85, 0.65, dark_t) * grid_vis);
         for c in -half_cols..=half_cols {
             let u = c as f32 * col_w - col_w * 0.5 + drift_u;
             paint_oblique_rrect(window, &cam, u - 0.6, -span_v, u + 0.6, span_v, 0.0, line_col);
         }
 
-        // 2b. 斜视整点横线（无缝向上流动）
         let first_h_line = -span_v - (scroll_v % hour_h);
         let mut hv = first_h_line;
         while hv < span_v {
@@ -564,14 +705,12 @@ fn paint_oblique_live_backdrop(
             hv += hour_h;
         }
 
-        // 2c. 多列流动日程卡片（支持 Classic ↔ Solid 与 Light ↔ Dark 四角双线性实时插值）
         let shimmer_wave = ((time_s * 0.52).sin() * 0.5 + 0.5) * 1040.0 - 520.0;
         for rep in -1..=1i32 {
             let rep_off = rep as f32 * cycle_h - scroll_v - cycle_h * 0.5;
             for (idx, sb) in SAMPLE_BLOCKS.iter().enumerate() {
                 let mut v0 = sb.start_h * hour_h + rep_off + 2.0;
                 let mut dur_px = sb.dur_h * hour_h - 4.5;
-                // 两侧焦点列的精选呼吸卡片模拟实时拖拽伸缩，并附着液态时间胶囊与右下时长微胶囊
                 let breath_phase = if sb.breathing {
                     ((time_s * 1.05 + idx as f32).sin() * 0.5 + 0.5).powf(1.35)
                 } else {
@@ -590,40 +729,72 @@ fn paint_oblique_live_backdrop(
                 let u0 = col_u0 + sb.sub_col as f32 * sub_w + 3.5;
                 let u1 = col_u0 + (sb.sub_col as f32 + 1.0) * sub_w - 3.5;
 
-                // 计算投影屏幕位置以施加真实的对称移轴景深朦胧感（焦平面横穿中段，上下与四角自然散焦）
                 let (psx, psy, persp) = cam.project((u0 + u1) * 0.5, (v0 + v1) * 0.5);
-                if psx < ox - 180.0 || psx > ox + w + 180.0 || psy < oy - 160.0 || psy > oy + h + 160.0 {
+                if psx < ox - 180.0
+                    || psx > ox + w + 180.0
+                    || psy < oy - 160.0
+                    || psy > oy + h + 160.0
+                {
                     continue;
                 }
-                let edge_dist = (((psx - cx) / (w * 0.52)).hypot((psy - cy) / (h * 0.55))).clamp(0.0, 1.4);
-                let blur_factor =
-                    ((persp - 1.0).abs() * 3.1 + (edge_dist - 0.56).max(0.0) * 0.48).clamp(0.08, 1.0);
+                let edge_dist =
+                    (((psx - cx) / (w * 0.52)).hypot((psy - cy) / (h * 0.55))).clamp(0.0, 1.4);
+                let blur_factor = ((persp - 1.0).abs() * 3.1
+                    + (edge_dist - 0.56).max(0.0) * 0.48)
+                    .clamp(0.08, 1.0);
 
-                // 斜向流光呼吸波 + 点击选项时的丝绸级联浮起波
                 let diag_pos = (u0 + v0) * 0.65;
-                let wave_boost = (1.0 - ((diag_pos - shimmer_wave).abs() / 220.0).clamp(0.0, 1.0)) * 0.10;
+                let wave_boost =
+                    (1.0 - ((diag_pos - shimmer_wave).abs() / 220.0).clamp(0.0, 1.0)) * 0.10;
                 let morph_lift = morph_wave_diag
                     .map(|mw| {
                         let d = ((diag_pos - mw).abs() / 170.0).clamp(0.0, 1.0);
                         (1.0 - d) * (1.0 - d)
                     })
                     .unwrap_or(0.0);
-                let alpha_mul =
-                    ((0.86 - blur_factor * 0.24) + wave_boost + morph_lift * 0.10).clamp(0.22, 0.96)
-                        * grid_vis;
+                let alpha_mul = ((0.86 - blur_factor * 0.24) + wave_boost + morph_lift * 0.10)
+                    .clamp(0.22, 0.96)
+                    * grid_vis;
 
-                // 四角双线性插值色板（Light/Dark × Classic/Solid），切换瞬间丝滑渐变无跳变
+                // 混合样式：重点卡片呈现色块、普通卡片保持柔和
+                let per_card_solid = (solid_t
+                    + if sb.breathing || idx % 3 == 0 {
+                        mixed_t
+                    } else {
+                        0.0
+                    })
+                .clamp(0.0, 1.0);
+
                 let lc = pal_light.card_styled(sb.color, false, CardStyle::Classic);
                 let ls = pal_light.card_styled(sb.color, false, CardStyle::Solid);
                 let dc = pal_dark.card_styled(sb.color, true, CardStyle::Classic);
                 let ds = pal_dark.card_styled(sb.color, true, CardStyle::Solid);
-                let bg_c = lerp_hsla(lerp_hsla(lc.bg, ls.bg, solid_t), lerp_hsla(dc.bg, ds.bg, solid_t), dark_t);
-                let bar_c = lerp_hsla(lerp_hsla(lc.bar, ls.bar, solid_t), lerp_hsla(dc.bar, ds.bar, solid_t), dark_t);
-                let border_c = lerp_hsla(lerp_hsla(lc.border, ls.border, solid_t), lerp_hsla(dc.border, ds.border, solid_t), dark_t);
-                let title_c = lerp_hsla(lerp_hsla(lc.title, ls.title, solid_t), lerp_hsla(dc.title, ds.title, solid_t), dark_t);
-                let meta_c = lerp_hsla(lerp_hsla(lc.meta, ls.meta, solid_t), lerp_hsla(dc.meta, ds.meta, solid_t), dark_t);
+                let bg_c = lerp_hsla(
+                    lerp_hsla(lc.bg, ls.bg, per_card_solid),
+                    lerp_hsla(dc.bg, ds.bg, per_card_solid),
+                    dark_t,
+                );
+                let bar_c = lerp_hsla(
+                    lerp_hsla(lc.bar, ls.bar, per_card_solid),
+                    lerp_hsla(dc.bar, ds.bar, per_card_solid),
+                    dark_t,
+                );
+                let border_c = lerp_hsla(
+                    lerp_hsla(lc.border, ls.border, per_card_solid),
+                    lerp_hsla(dc.border, ds.border, per_card_solid),
+                    dark_t,
+                );
+                let title_c = lerp_hsla(
+                    lerp_hsla(lc.title, ls.title, per_card_solid),
+                    lerp_hsla(dc.title, ds.title, per_card_solid),
+                    dark_t,
+                );
+                let meta_c = lerp_hsla(
+                    lerp_hsla(lc.meta, ls.meta, per_card_solid),
+                    lerp_hsla(dc.meta, ds.meta, per_card_solid),
+                    dark_t,
+                );
 
-                // 微漂浮错位 + 切选项时的轻微上浮回弹
                 let micro_float =
                     (time_s * 0.65 + sb.col_off as f32 * 0.9 + idx as f32 * 0.4).sin() * 2.4
                         - morph_lift * 6.5;
@@ -641,17 +812,16 @@ fn paint_oblique_live_backdrop(
                     border_c,
                     title_c,
                     meta_c,
-                    solid_t,
+                    per_card_solid,
                     blur_factor,
                     alpha_mul,
                     sb.dur_h >= 1.5,
                     idx,
                 );
 
-                // 呼吸卡片左侧附着 Day0 招牌液态时间胶囊 + 右下角极简时长微胶囊
                 if sb.breathing && (u1 - u0) > 64.0 {
                     let pill_v = v1 + micro_float - 10.0;
-                    let pill_col = lerp_hsla(bar_c, bg_c, solid_t);
+                    let pill_col = lerp_hsla(bar_c, bg_c, per_card_solid);
                     paint_oblique_rrect(
                         window,
                         &cam,
@@ -677,7 +847,7 @@ fn paint_oblique_live_backdrop(
             }
         }
 
-        // 2d. 流动的鲜红当前时刻线、光晕圆点与呼吸红胶囊（穿梭于斜视网格之间）
+        // 流动鲜红当前时刻线与胶囊
         let now_v = (time_s * 0.35).sin() * 92.0 - 24.0;
         paint_oblique_rrect(
             window,
@@ -701,13 +871,9 @@ fn paint_oblique_live_backdrop(
             now_red.alpha(0.84 * grid_vis),
         );
         let (dot_sx, dot_sy, dot_p) = cam.project(red_pill_u + 1.0, now_v);
-        let mut dot = PathBuilder::fill();
-        append_ellipse(&mut dot, dot_sx, dot_sy, 4.2 * dot_p, 4.2 * dot_p, 20);
-        if let Ok(p) = dot.build() {
-            window.paint_path(p, now_red.alpha(0.88 * grid_vis));
-        }
+        paint_screen_circle(window, dot_sx, dot_sy, 4.2 * dot_p, now_red.alpha(0.88 * grid_vis));
 
-        // 2e. 顶部斜视浮动列头日期胶囊带（切换 1/3/5/7 天时随列宽丝滑舒展/聚拢！）
+        // 顶部列头日期胶囊带
         let hdr_v = -298.0_f32;
         for c in -half_cols..=half_cols {
             let cu = c as f32 * col_w + drift_u;
@@ -731,7 +897,117 @@ fn paint_oblique_live_backdrop(
         }
     }
 
-    // 3. 议程流模式层（切换到「议程」时，斜视预览平滑变形为三列斜向日程流卡片！）
+    // 2.5. 月视图斜视网格层（选择「月」时，背景丝滑变形为 7×5 立体月历网格与跨日色带！）
+    let month_vis = month_t * vis;
+    if month_vis > 0.01 {
+        let cell_w = 148.0_f32;
+        let cell_h = 114.0_f32;
+        let cols = 7i32;
+        let rows = 5i32;
+        let total_w = cols as f32 * cell_w;
+        let total_h = rows as f32 * cell_h;
+        let u_start = -total_w * 0.5 + drift_u * 0.7;
+        let v_start = -total_h * 0.5 - ((time_s * 10.0) % cell_h) + cell_h * 0.5;
+        let line_col = grid_line.alpha(lerp_f32(0.85, 0.65, dark_t) * month_vis);
+
+        for c in 0..=cols {
+            let u = u_start + c as f32 * cell_w;
+            paint_oblique_rrect(
+                window,
+                &cam,
+                u - 0.6,
+                v_start - cell_h,
+                u + 0.6,
+                v_start + total_h + cell_h,
+                0.0,
+                line_col,
+            );
+        }
+        for r in -1..=(rows + 1) {
+            let v = v_start + r as f32 * cell_h;
+            paint_oblique_rrect(
+                window,
+                &cam,
+                u_start,
+                v - 0.6,
+                u_start + total_w,
+                v + 0.6,
+                0.0,
+                line_col,
+            );
+        }
+
+        for r in -1..=rows {
+            for c in 0..cols {
+                let u0 = u_start + c as f32 * cell_w + 5.0;
+                let v0 = v_start + r as f32 * cell_h + 5.0;
+                let cell_idx = ((r + 2) * 7 + c) as usize;
+                let is_today = r == 1 && (c == 1 || c == 5);
+                // 日期圆点
+                paint_oblique_rrect(
+                    window,
+                    &cam,
+                    u0 + cell_w - 30.0,
+                    v0 + 2.0,
+                    u0 + cell_w - 14.0,
+                    v0 + 18.0,
+                    8.0,
+                    if is_today {
+                        today_orange.alpha(0.88 * month_vis)
+                    } else {
+                        pill_muted.alpha(0.75 * month_vis)
+                    },
+                );
+                // 2 条事件迷你胶囊
+                for k in 0..2usize {
+                    if (cell_idx + k * 3) % 4 == 0 {
+                        continue;
+                    }
+                    let color = CalendarColor::ALL[(cell_idx + k * 2) % CalendarColor::ALL.len()];
+                    let per_solid = (solid_t + if k == 0 { mixed_t } else { 0.0 }).clamp(0.0, 1.0);
+                    let lc = pal_light.card_styled(color, false, CardStyle::Classic);
+                    let ls = pal_light.card_styled(color, false, CardStyle::Solid);
+                    let dc = pal_dark.card_styled(color, true, CardStyle::Classic);
+                    let ds = pal_dark.card_styled(color, true, CardStyle::Solid);
+                    let bg_c = lerp_hsla(
+                        lerp_hsla(lc.bg, ls.bg, per_solid),
+                        lerp_hsla(dc.bg, ds.bg, per_solid),
+                        dark_t,
+                    );
+                    let bar_c = lerp_hsla(
+                        lerp_hsla(lc.bar, ls.bar, per_solid),
+                        lerp_hsla(dc.bar, ds.bar, per_solid),
+                        dark_t,
+                    );
+                    let pv0 = v0 + 24.0 + k as f32 * 24.0;
+                    paint_oblique_rrect(
+                        window,
+                        &cam,
+                        u0,
+                        pv0,
+                        u0 + cell_w - 14.0,
+                        pv0 + 18.0,
+                        5.0,
+                        bg_c.alpha(0.82 * month_vis),
+                    );
+                    if per_solid < 0.7 {
+                        paint_oblique_rrect(
+                            window,
+                            &cam,
+                            u0 + 2.5,
+                            pv0 + 3.0,
+                            u0 + 5.0,
+                            pv0 + 15.0,
+                            1.5,
+                            bar_c.alpha((1.0 - per_solid) * 0.9 * month_vis),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 议程流模式层
     let agenda_vis = agenda_t * vis;
     if agenda_vis > 0.01 {
         let row_h = 54.0_f32;
@@ -744,31 +1020,62 @@ fn paint_oblique_live_backdrop(
             let lane_cx = lane as f32 * 365.0 + drift_u * 0.8;
             for rep in -1..=1i32 {
                 for idx in 0..10usize {
-                    let v0 = idx as f32 * step_v + rep as f32 * agenda_cycle - ag_scroll - agenda_cycle * 0.5;
+                    let v0 = idx as f32 * step_v + rep as f32 * agenda_cycle
+                        - ag_scroll
+                        - agenda_cycle * 0.5;
                     let v1 = v0 + row_h;
                     if v1 < -620.0 || v0 > 620.0 {
                         continue;
                     }
                     let u0 = lane_cx - 165.0;
                     let u1 = lane_cx + 165.0;
-                    let color = CalendarColor::ALL[(idx + (lane + 2) as usize) % CalendarColor::ALL.len()];
+                    let color =
+                        CalendarColor::ALL[(idx + (lane + 2) as usize) % CalendarColor::ALL.len()];
+                    let per_solid =
+                        (solid_t + if idx % 3 == 0 { mixed_t } else { 0.0 }).clamp(0.0, 1.0);
                     let lc = pal_light.card_styled(color, false, CardStyle::Classic);
                     let ls = pal_light.card_styled(color, false, CardStyle::Solid);
                     let dc = pal_dark.card_styled(color, true, CardStyle::Classic);
                     let ds = pal_dark.card_styled(color, true, CardStyle::Solid);
-                    let bg_c = lerp_hsla(lerp_hsla(lc.bg, ls.bg, solid_t), lerp_hsla(dc.bg, ds.bg, solid_t), dark_t);
-                    let bar_c = lerp_hsla(lerp_hsla(lc.bar, ls.bar, solid_t), lerp_hsla(dc.bar, ds.bar, solid_t), dark_t);
-                    let border_c = lerp_hsla(lerp_hsla(lc.border, ls.border, solid_t), lerp_hsla(dc.border, ds.border, solid_t), dark_t);
-                    let title_c = lerp_hsla(lerp_hsla(lc.title, ls.title, solid_t), lerp_hsla(dc.title, ds.title, solid_t), dark_t);
-                    let meta_c = lerp_hsla(lerp_hsla(lc.meta, ls.meta, solid_t), lerp_hsla(dc.meta, ds.meta, solid_t), dark_t);
+                    let bg_c = lerp_hsla(
+                        lerp_hsla(lc.bg, ls.bg, per_solid),
+                        lerp_hsla(dc.bg, ds.bg, per_solid),
+                        dark_t,
+                    );
+                    let bar_c = lerp_hsla(
+                        lerp_hsla(lc.bar, ls.bar, per_solid),
+                        lerp_hsla(dc.bar, ds.bar, per_solid),
+                        dark_t,
+                    );
+                    let border_c = lerp_hsla(
+                        lerp_hsla(lc.border, ls.border, per_solid),
+                        lerp_hsla(dc.border, ds.border, per_solid),
+                        dark_t,
+                    );
+                    let title_c = lerp_hsla(
+                        lerp_hsla(lc.title, ls.title, per_solid),
+                        lerp_hsla(dc.title, ds.title, per_solid),
+                        dark_t,
+                    );
+                    let meta_c = lerp_hsla(
+                        lerp_hsla(lc.meta, ls.meta, per_solid),
+                        lerp_hsla(dc.meta, ds.meta, per_solid),
+                        dark_t,
+                    );
 
                     let (psx, psy, persp) = cam.project(lane_cx, (v0 + v1) * 0.5);
-                    if psx < ox - 200.0 || psx > ox + w + 200.0 || psy < oy - 160.0 || psy > oy + h + 160.0 {
+                    if psx < ox - 200.0
+                        || psx > ox + w + 200.0
+                        || psy < oy - 160.0
+                        || psy > oy + h + 160.0
+                    {
                         continue;
                     }
-                    let edge_dist = (((psx - cx) / (w * 0.52)).hypot((psy - cy) / (h * 0.55))).clamp(0.0, 1.4);
-                    let blur_factor =
-                        ((persp - 1.0).abs() * 3.1 + (edge_dist - 0.56).max(0.0) * 0.48).clamp(0.08, 1.0);
+                    let edge_dist =
+                        (((psx - cx) / (w * 0.52)).hypot((psy - cy) / (h * 0.55))).clamp(0.0, 1.4);
+                    let blur_factor = ((persp - 1.0).abs() * 3.1
+                        + (edge_dist - 0.56).max(0.0) * 0.48)
+                        .clamp(0.08, 1.0);
                     let diag_pos = (u0 + v0) * 0.65;
                     let morph_lift = morph_wave_diag
                         .map(|mw| {
@@ -794,13 +1101,12 @@ fn paint_oblique_live_backdrop(
                         border_c,
                         title_c,
                         meta_c,
-                        solid_t,
+                        per_solid,
                         blur_factor,
                         alpha_mul,
                         false,
                         idx + 7,
                     );
-                    // 右侧极简时长胶囊骨架
                     paint_oblique_rrect(
                         window,
                         &cam,
@@ -816,7 +1122,22 @@ fn paint_oblique_live_backdrop(
         }
     }
 
-    // 4. 切换选项时的温柔扩散涟漪（点击主题/卡片/视图/语言时从中央向外柔波扩散）
+    // 3.5. 液态玻璃质感柔光扫掠（仅 glass_t > 0 时浮现清透云母镜面流光）
+    if glass_t > 0.02 {
+        let sweep = ((time_s * 0.42).sin() * 0.5 + 0.5) * w * 1.4 - w * 0.2;
+        let sheen_a = glass_t * lerp_f32(0.18, 0.08, dark_t) * vis;
+        let mut band = PathBuilder::fill();
+        band.move_to(point(px(ox + sweep - 120.0), px(oy)));
+        band.line_to(point(px(ox + sweep + 80.0), px(oy)));
+        band.line_to(point(px(ox + sweep - 180.0), px(oy + h)));
+        band.line_to(point(px(ox + sweep - 380.0), px(oy + h)));
+        band.close();
+        if let Ok(p) = band.build() {
+            window.paint_path(p, gpui::white().alpha(sheen_a));
+        }
+    }
+
+    // 4. 切换选项时的温柔扩散涟漪
     if let Some((rt, rcol)) = ripple {
         if rt > 0.0 && rt < 1.0 {
             let ease = 1.0 - (1.0 - rt).powi(3);
@@ -841,8 +1162,7 @@ fn paint_oblique_live_backdrop(
         }
     }
 
-    // 5. 移轴光学柔雾 + 顶底景深淡雾 + 紧贴中央定制台的羽化垫（两侧预览鲜活通透，前景定制窗 0 冲突！）
-    // 5a. 全屏轻盈柔光空气雾（给整个斜视画面统一蒙上一层清透朦胧胶片感，不发灰不死白）
+    // 5. 移轴光学柔雾 + 顶底景深淡雾 + 中央舞台羽化垫
     let mut veil = PathBuilder::fill();
     veil.move_to(point(px(ox), px(oy)));
     veil.line_to(point(px(ox + w), px(oy)));
@@ -853,12 +1173,11 @@ fn paint_oblique_live_backdrop(
         window.paint_path(p, bg_base.alpha(lerp_f32(0.16, 0.12, dark_t) * vis));
     }
 
-    // 5b. 顶部远景淡雾渐变（复刻图 3 上缘朦胧景深 + 保证顶栏 Day0 标志、进度点与「跳过」绝对清晰）
     let mut top_mist = PathBuilder::fill();
     top_mist.move_to(point(px(ox), px(oy)));
     top_mist.line_to(point(px(ox + w), px(oy)));
-    top_mist.line_to(point(px(ox + w), px(oy + 136.0)));
-    top_mist.line_to(point(px(ox), px(oy + 136.0)));
+    top_mist.line_to(point(px(ox + w), px(oy + 132.0)));
+    top_mist.line_to(point(px(ox), px(oy + 132.0)));
     top_mist.close();
     let top_grad = linear_gradient(
         180.0,
@@ -869,8 +1188,7 @@ fn paint_oblique_live_backdrop(
         window.paint_path(p, top_grad);
     }
 
-    // 5c. 底部近景散焦淡雾渐变（复刻图 3 底缘柔焦虚化感，收束画面纵深）
-    let bot_h = 118.0_f32;
+    let bot_h = 112.0_f32;
     let mut bot_mist = PathBuilder::fill();
     bot_mist.move_to(point(px(ox), px(oy + h - bot_h)));
     bot_mist.line_to(point(px(ox + w), px(oy + h - bot_h)));
@@ -886,14 +1204,12 @@ fn paint_oblique_live_backdrop(
         window.paint_path(p, bot_grad);
     }
 
-    // 5d. 精准贴合中央定制台（560×440）的 4 层同心柔雾羽化垫：
-    // 保证标题、定制卡片和底部按钮后方纯净无干扰，同时彻底释放左右两侧广阔的斜视实时画布！
     let stage_cy = cy - 4.0;
     let mist_layers: [(f32, f32, f32); 4] = [
-        (390.0, 315.0, 0.16),
-        (345.0, 278.0, 0.24),
-        (305.0, 244.0, 0.34),
-        (268.0, 212.0, 0.44),
+        (405.0, 325.0, 0.16),
+        (358.0, 286.0, 0.24),
+        (314.0, 250.0, 0.34),
+        (274.0, 218.0, 0.44),
     ];
     for (rx, ry, a) in mist_layers {
         let mut el = PathBuilder::fill();
@@ -904,7 +1220,6 @@ fn paint_oblique_live_backdrop(
     }
 }
 
-/// 向 `PathBuilder` 追加一条连续曲率 macOS 超椭圆（`n = 5.0`）闭合轮廓。
 fn append_squircle(
     b: &mut PathBuilder,
     cx: f32,
@@ -931,7 +1246,6 @@ fn append_squircle(
     b.close();
 }
 
-/// 追加圆角矩形轮廓（用于开场白色 Day0 剪影里的胶囊孔与竖条饰点）。
 fn append_rrect(b: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
     let rr = r.min(w * 0.5).min(h * 0.5);
     let corners = [
@@ -956,7 +1270,6 @@ fn append_rrect(b: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
     b.close();
 }
 
-/// 追加椭圆轮廓（用于开场剪影中心 `0` 与柔光雾垫）。
 fn append_ellipse(b: &mut PathBuilder, cx: f32, cy: f32, rx: f32, ry: f32, steps: usize) {
     for i in 0..=steps {
         let a = (i as f32 / steps as f32) * 2.0 * PI;
@@ -970,14 +1283,13 @@ fn append_ellipse(b: &mut PathBuilder, cx: f32, cy: f32, rx: f32, ry: f32, steps
     b.close();
 }
 
-/// 绘制全屏 macOS 落日极光幕布与中心扩张 Day0 超椭圆传送门（精确对齐下方彩色图标中心）。
+/// 绘制全屏 macOS 落日极光幕布与中心扩张 Day0 超椭圆传送门。
 fn paint_intro_curtain(bounds: Bounds<Pixels>, intro_t: f32, window: &mut Window) {
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
     let w = f32::from(bounds.size.width).max(300.0);
     let h = f32::from(bounds.size.height).max(300.0);
     let cx = ox + w * 0.5;
-    // 对齐 Step 0 居中舞台内 `96×96` 主图标的实际光学圆心
     let cy = oy + 34.0 + (h - 62.0) * 0.5 - 66.0;
 
     let portal_u = ((intro_t - INTRO_HOLD_END) / INTRO_PORTAL_DUR).clamp(0.0, 1.0);
@@ -1033,12 +1345,10 @@ fn paint_intro_curtain(bounds: Bounds<Pixels>, intro_t: f32, window: &mut Window
         window.paint_path(path, bg_accent);
     }
 
-    // 白色雕塑感 Day0 剪影（弹入后随传送门破开丝滑交接给下方真彩色图标）
     let emblem_in = (intro_t / 0.42).clamp(0.0, 1.0);
     let pop_scale = if emblem_in < 0.72 {
         let u = emblem_in / 0.72;
-        let ease = 1.0 - (1.0 - u).powi(3);
-        0.66 + (1.04 - 0.66) * ease
+        0.66 + (1.04 - 0.66) * ease_out_cubic(u)
     } else {
         let u = (emblem_in - 0.72) / 0.28;
         1.04 - 0.04 * smoothstep(0.0, 1.0, u)
@@ -1114,6 +1424,962 @@ fn paint_intro_curtain(bounds: Bounds<Pixels>, intro_t: f32, window: &mut Window
     }
 }
 
+// ───────────────────────── 8 个活体微动画交互剧场 Canvas 绘制器 ─────────────────────────
+
+/// 剧场 1：拖拉新建 + 液态时间胶囊（指针沿时间轴下拉，琥珀卡片延展 + 左侧液态时刻胶囊随行）
+fn paint_demo_drag_create(
+    bounds: Bounds<Pixels>,
+    t: f32,
+    dark: bool,
+    pal: Day0Palette,
+    window: &mut Window,
+) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+
+    let amber = pal.card_styled(CalendarColor::Amber, dark, CardStyle::Solid);
+    let cycle = (t % 3.6) / 3.6;
+
+    // 3 条整点参考横线
+    for i in 0..3 {
+        let ly = oy + 18.0 + i as f32 * 26.0;
+        paint_screen_rrect(
+            window,
+            ox + 12.0,
+            ly,
+            w - 24.0,
+            1.0,
+            0.0,
+            pal.grid_line.alpha(0.9),
+        );
+    }
+
+    // 0..0.14 指针入场 -> 0.14..0.64 下拉延展 -> 0.64..0.86 定格展示 -> 0.86..1.0 柔和淡出
+    let drag_p = ease_in_out_cubic(((cycle - 0.14) / 0.50).clamp(0.0, 1.0));
+    let card_alpha = if cycle < 0.12 {
+        smoothstep(0.04, 0.12, cycle)
+    } else if cycle > 0.86 {
+        1.0 - smoothstep(0.86, 0.98, cycle)
+    } else {
+        1.0
+    };
+
+    let card_x = ox + 72.0;
+    let card_w = (w - 94.0).max(96.0);
+    let card_y = oy + 14.0;
+    let card_h = lerp_f32(18.0, h - 26.0, drag_p);
+
+    // 拉伸中的琥珀卡片本体
+    paint_screen_rrect(
+        window,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        7.5,
+        amber.bg.alpha(card_alpha),
+    );
+    // 顶部标题骨架条
+    paint_screen_rrect(
+        window,
+        card_x + 9.0,
+        card_y + 7.0,
+        (card_w * 0.48).min(68.0),
+        4.5,
+        2.2,
+        amber.title.alpha(0.78 * card_alpha),
+    );
+    // 右下角时长胶囊
+    if card_h > 28.0 {
+        let dur_w = lerp_f32(22.0, 32.0, drag_p);
+        paint_screen_rrect(
+            window,
+            card_x + card_w - dur_w - 7.0,
+            card_y + card_h - 15.0,
+            dur_w,
+            10.0,
+            5.0,
+            amber.title.alpha(0.22 * card_alpha),
+        );
+    }
+
+    // 左侧液态时间胶囊（紧贴底边随拖移下沉）
+    let pill_y = (card_y + card_h - 8.5).clamp(oy + 10.0, oy + h - 19.0);
+    paint_screen_rrect(
+        window,
+        card_x - 46.0,
+        pill_y,
+        40.0,
+        16.0,
+        8.0,
+        amber.bg.alpha(card_alpha),
+    );
+    // 胶囊内极简时间点阵骨架
+    paint_screen_rrect(
+        window,
+        card_x - 38.0,
+        pill_y + 6.0,
+        24.0,
+        4.0,
+        2.0,
+        amber.title.alpha(0.86 * card_alpha),
+    );
+
+    // 底部拖拽指针
+    let cur_a = if cycle < 0.74 {
+        smoothstep(0.0, 0.10, cycle)
+    } else {
+        1.0 - smoothstep(0.74, 0.86, cycle)
+    };
+    paint_mini_cursor(
+        window,
+        card_x + card_w * 0.52,
+        card_y + card_h - 2.0,
+        cur_a,
+        dark,
+    );
+}
+
+/// 剧场 3：出行准备条 + 边缘 5 分钟磁吸调时
+fn paint_demo_prep_resize(
+    bounds: Bounds<Pixels>,
+    t: f32,
+    dark: bool,
+    pal: Day0Palette,
+    window: &mut Window,
+) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+
+    let emerald_c = pal.card_styled(CalendarColor::Mint, dark, CardStyle::Classic);
+    let cycle = (t % 4.2) / 4.2;
+
+    // 前半段：拉长上方虚线出行准备条；后半段：拉伸底部边缘微调时长
+    let prep_p = if cycle < 0.42 {
+        ease_in_out_cubic((cycle / 0.34).clamp(0.0, 1.0))
+    } else if cycle < 0.88 {
+        1.0
+    } else {
+        1.0 - ease_in_out_cubic(((cycle - 0.88) / 0.12).clamp(0.0, 1.0))
+    };
+    let resize_p = if cycle < 0.46 {
+        0.0
+    } else if cycle < 0.84 {
+        ease_in_out_cubic(((cycle - 0.46) / 0.30).clamp(0.0, 1.0))
+    } else {
+        1.0 - ease_in_out_cubic(((cycle - 0.84) / 0.14).clamp(0.0, 1.0))
+    };
+
+    let card_x = ox + 36.0;
+    let card_w = (w - 72.0).max(120.0);
+    let main_y = oy + 34.0;
+    let prep_h = lerp_f32(10.0, 24.0, prep_p);
+    let main_h = lerp_f32(28.0, (h - 44.0).max(38.0), resize_p);
+
+    // 左侧 5m 磁吸刻度线（拉伸时依次亮起）
+    for i in 0..5 {
+        let ty = main_y + 16.0 + i as f32 * 6.5;
+        if ty > oy + h - 8.0 {
+            break;
+        }
+        let lit = (main_y + main_h) >= ty - 2.0;
+        paint_screen_rrect(
+            window,
+            card_x - 12.0,
+            ty,
+            if lit { 7.0 } else { 4.0 },
+            1.6,
+            0.8,
+            if lit {
+                emerald_c.bar.alpha(0.85)
+            } else {
+                pal.border.alpha(0.7)
+            },
+        );
+    }
+
+    // 附着于顶部的出行准备条（浅底 + 左侧虚线彩条）
+    let prep_y = main_y - prep_h;
+    paint_screen_rrect(
+        window,
+        card_x,
+        prep_y,
+        card_w,
+        prep_h,
+        6.0,
+        emerald_c.bg.alpha(0.68),
+    );
+    let mut dy = prep_y + 2.0;
+    while dy + 3.0 < main_y - 1.0 {
+        paint_screen_rrect(
+            window,
+            card_x + 2.5,
+            dy,
+            2.6,
+            3.2,
+            1.2,
+            emerald_c.bar.alpha(0.90),
+        );
+        dy += 5.5;
+    }
+    // 准备条内小图标点 + 时长条
+    if prep_h > 13.0 {
+        paint_screen_circle(
+            window,
+            card_x + 13.0,
+            prep_y + prep_h * 0.5,
+            3.0,
+            emerald_c.bar.alpha(0.82),
+        );
+        paint_screen_rrect(
+            window,
+            card_x + 20.0,
+            prep_y + prep_h * 0.5 - 2.0,
+            lerp_f32(18.0, 32.0, prep_p),
+            4.0,
+            2.0,
+            emerald_c.meta.alpha(0.75),
+        );
+    }
+
+    // 主日程卡片本体
+    paint_screen_rrect(window, card_x, main_y, card_w, main_h, 6.5, emerald_c.bg);
+    paint_screen_rrect(
+        window,
+        card_x + 2.5,
+        main_y + 3.0,
+        2.8,
+        (main_h - 6.0).max(4.0),
+        1.4,
+        emerald_c.bar,
+    );
+    paint_screen_rrect(
+        window,
+        card_x + 12.0,
+        main_y + 8.0,
+        card_w * 0.48,
+        5.0,
+        2.5,
+        emerald_c.title.alpha(0.84),
+    );
+    // 底部拖拽手柄胶囊
+    paint_screen_rrect(
+        window,
+        card_x + card_w * 0.5 - 12.0,
+        main_y + main_h - 5.5,
+        24.0,
+        2.6,
+        1.3,
+        emerald_c.bar.alpha(0.55),
+    );
+
+    // 指针先拉顶边再滑至底边拉伸
+    let (cx, cy) = if cycle < 0.42 {
+        (card_x + card_w * 0.55, prep_y + 1.0)
+    } else if cycle < 0.48 {
+        let u = ease_in_out_cubic((cycle - 0.42) / 0.06);
+        (
+            card_x + card_w * 0.55,
+            lerp_f32(prep_y + 1.0, main_y + main_h - 1.0, u),
+        )
+    } else {
+        (card_x + card_w * 0.55, main_y + main_h - 1.0)
+    };
+    paint_mini_cursor(window, cx, cy, 0.95, dark);
+}
+
+/// 剧场 4：待办双向拖拽 + 聚光灯定位（右抽屉拖入日历 -> 聚光灯压暗其余卡片 -> 拖回待办）
+fn paint_demo_todo_spotlight(
+    bounds: Bounds<Pixels>,
+    t: f32,
+    dark: bool,
+    pal: Day0Palette,
+    window: &mut Window,
+) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+
+    let lav = pal.card_styled(CalendarColor::Lavender, dark, CardStyle::Solid);
+    let sky = pal.card_styled(CalendarColor::Sky, dark, CardStyle::Classic);
+    let amber = pal.card_styled(CalendarColor::Amber, dark, CardStyle::Classic);
+
+    let cycle = (t % 4.6) / 4.6;
+    let split_x = ox + w * 0.60;
+
+    // 聚光灯阶段（0.34..0.62）时压暗其余卡片
+    let spot = if cycle >= 0.34 && cycle <= 0.62 {
+        let u = (cycle - 0.34) / 0.28;
+        if u < 0.22 {
+            smoothstep(0.0, 0.22, u)
+        } else if u > 0.72 {
+            1.0 - smoothstep(0.72, 1.0, u)
+        } else {
+            1.0
+        }
+    } else {
+        0.0
+    };
+    let sib_alpha = lerp_f32(0.95, 0.26, spot);
+
+    // 右侧待办抽屉底板（返程拖入时柔和亮起）
+    let drop_glow = if cycle > 0.68 && cycle < 0.90 {
+        let u = (cycle - 0.68) / 0.22;
+        (u * PI).sin()
+    } else {
+        0.0
+    };
+    paint_screen_rrect(
+        window,
+        split_x + 4.0,
+        oy + 7.0,
+        w - (split_x - ox) - 10.0,
+        h - 14.0,
+        8.0,
+        lerp_hsla(
+            pal.bg_window.alpha(0.65),
+            lav.bg.alpha(0.22),
+            drop_glow,
+        ),
+    );
+    // 抽屉内另一条静止待办
+    let drawer_x = split_x + 10.0;
+    let drawer_w = (ox + w - drawer_x - 12.0).max(46.0);
+    paint_screen_rrect(
+        window,
+        drawer_x,
+        oy + 46.0,
+        drawer_w,
+        24.0,
+        6.0,
+        pal.bg_pill.alpha(sib_alpha),
+    );
+    paint_screen_circle(
+        window,
+        drawer_x + 10.0,
+        oy + 58.0,
+        3.5,
+        pal.border.alpha(sib_alpha),
+    );
+    paint_screen_rrect(
+        window,
+        drawer_x + 18.0,
+        oy + 56.0,
+        (drawer_w - 26.0).max(14.0),
+        4.0,
+        2.0,
+        pal.text_muted.alpha(0.45 * sib_alpha),
+    );
+
+    // 左侧日历区域的两张同列卡片
+    let cal_x = ox + 12.0;
+    let cal_w = (split_x - cal_x - 10.0).max(70.0);
+    paint_screen_rrect(
+        window,
+        cal_x,
+        oy + 10.0,
+        cal_w * 0.47,
+        26.0,
+        6.0,
+        sky.bg.alpha(sib_alpha),
+    );
+    paint_screen_rrect(
+        window,
+        cal_x + 2.5,
+        oy + 13.0,
+        2.4,
+        20.0,
+        1.2,
+        sky.bar.alpha(sib_alpha),
+    );
+    paint_screen_rrect(
+        window,
+        cal_x + cal_w * 0.53,
+        oy + 52.0,
+        cal_w * 0.47,
+        26.0,
+        6.0,
+        amber.bg.alpha(sib_alpha),
+    );
+    paint_screen_rrect(
+        window,
+        cal_x + cal_w * 0.53 + 2.5,
+        oy + 55.0,
+        2.4,
+        20.0,
+        1.2,
+        amber.bar.alpha(sib_alpha),
+    );
+
+    // 移动中的薰衣草任务卡片位置插值（抽屉顶部 <-> 日历目标格）
+    let home_x = drawer_x;
+    let home_y = oy + 14.0;
+    let home_w = drawer_w;
+    let home_h = 24.0_f32;
+    let slot_x = cal_x + cal_w * 0.53;
+    let slot_y = oy + 14.0;
+    let slot_w = cal_w * 0.47;
+    let slot_h = 30.0_f32;
+
+    let (travel, dragging) = if cycle < 0.08 {
+        (0.0, false)
+    } else if cycle < 0.30 {
+        (ease_in_out_cubic((cycle - 0.08) / 0.22), true)
+    } else if cycle < 0.66 {
+        (1.0, false)
+    } else if cycle < 0.88 {
+        (1.0 - ease_in_out_cubic((cycle - 0.66) / 0.22), true)
+    } else {
+        (0.0, false)
+    };
+
+    let arc_y = if dragging {
+        -(travel * PI).sin() * 8.0
+    } else {
+        -spot * 2.5
+    };
+    let fx = lerp_f32(home_x, slot_x, travel);
+    let fy = lerp_f32(home_y, slot_y, travel) + arc_y;
+    let fw = lerp_f32(home_w, slot_w, travel);
+    let fh = lerp_f32(home_h, slot_h, travel);
+
+    // 聚光灯亮环 / 拖拽悬浮影
+    if spot > 0.02 {
+        paint_screen_rrect(
+            window,
+            fx - 3.0,
+            fy - 3.0,
+            fw + 6.0,
+            fh + 6.0,
+            9.0,
+            lav.bg.alpha(0.32 * spot),
+        );
+    } else if dragging {
+        paint_screen_rrect(
+            window,
+            fx + 2.0,
+            fy + 4.0,
+            fw,
+            fh,
+            7.0,
+            gpui::black().alpha(if dark { 0.35 } else { 0.14 }),
+        );
+    }
+
+    paint_screen_rrect(window, fx, fy, fw, fh, 6.5, lav.bg);
+    paint_screen_rrect(
+        window,
+        fx + 8.0,
+        fy + fh * 0.5 - 2.2,
+        (fw - 18.0).max(14.0),
+        4.4,
+        2.2,
+        lav.title.alpha(0.86),
+    );
+
+    if dragging {
+        paint_mini_cursor(window, fx + fw * 0.58, fy + fh * 0.62, 0.96, dark);
+    }
+}
+
+/// 剧场 5：丝滑单日传送带 & 视角呼吸缩放
+fn paint_demo_conveyor_zoom(
+    bounds: Bounds<Pixels>,
+    t: f32,
+    dark: bool,
+    pal: Day0Palette,
+    window: &mut Window,
+) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+
+    // 连续平滑左移的 1 天传送带（每 1.3s 推进 1 列）
+    let col_w = 50.0_f32;
+    let shift = (t * 28.0) % col_w;
+    let density_zoom = 1.0 + (t * 1.15).sin() * 0.12;
+    let colors = [
+        CalendarColor::Sky,
+        CalendarColor::Mint,
+        CalendarColor::Amber,
+        CalendarColor::Lavender,
+        CalendarColor::Coral,
+    ];
+
+    let cols = (w / col_w).ceil() as i32 + 2;
+    let base_idx = ((t * 28.0) / col_w).floor() as i32;
+    for i in 0..cols {
+        let x0 = ox + i as f32 * col_w - shift;
+        let x1 = x0 + col_w;
+        if x1 < ox + 4.0 || x0 > ox + w - 4.0 {
+            continue;
+        }
+        // 左右边缘柔和淡入淡出
+        let center_x = (x0 + x1) * 0.5;
+        let edge_fade = ((center_x - ox) / 28.0)
+            .min((ox + w - center_x) / 28.0)
+            .clamp(0.0, 1.0);
+        if edge_fade <= 0.02 {
+            continue;
+        }
+
+        // 列分割线
+        paint_screen_rrect(
+            window,
+            x0,
+            oy + 8.0,
+            1.0,
+            h - 16.0,
+            0.0,
+            pal.grid_line.alpha(0.85 * edge_fade),
+        );
+
+        let day_id = (base_idx + i).rem_euclid(5) as usize;
+        let is_today = day_id == 2;
+        // 列头日期点
+        paint_screen_rrect(
+            window,
+            x0 + col_w * 0.5 - 9.0,
+            oy + 10.0,
+            18.0,
+            7.0,
+            3.5,
+            if is_today {
+                pal.today_badge_bg.alpha(0.92 * edge_fade)
+            } else {
+                pal.border.alpha(0.85 * edge_fade)
+            },
+        );
+
+        // 随 density_zoom 呼吸的日程块
+        let c1 = pal.card_styled(colors[day_id], dark, CardStyle::Classic);
+        let top1 = oy + 24.0 + ((day_id * 11) % 18) as f32;
+        let h1 = (24.0 * density_zoom).min(oy + h - top1 - 8.0);
+        if h1 > 8.0 {
+            let cx0 = x0.max(ox + 4.0) + 3.0;
+            let cw = (x1.min(ox + w - 4.0) - cx0 - 3.0).max(0.0);
+            if cw > 6.0 {
+                paint_screen_rrect(window, cx0, top1, cw, h1, 5.0, c1.bg.alpha(edge_fade));
+                paint_screen_rrect(
+                    window,
+                    cx0 + 2.0,
+                    top1 + 3.0,
+                    2.4,
+                    (h1 - 6.0).max(3.0),
+                    1.2,
+                    c1.bar.alpha(edge_fade),
+                );
+            }
+        }
+    }
+}
+
+/// 剧场 6：月视图天气预报、场景图标与单格深色高亮
+fn paint_demo_month_weather(
+    bounds: Bounds<Pixels>,
+    t: f32,
+    dark: bool,
+    pal: Day0Palette,
+    window: &mut Window,
+) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+
+    let pad_x = 14.0_f32;
+    let pad_y = 10.0_f32;
+    let gap = 6.0_f32;
+    let cw = (w - pad_x * 2.0 - gap * 2.0) / 3.0;
+    let ch = h - pad_y * 2.0;
+
+    let cycle = (t % 4.0) / 4.0;
+    // 第 3 格在 0.35..0.82 切换为单格深色强调模式
+    let dark_cell_t = if cycle > 0.35 && cycle < 0.82 {
+        let u = (cycle - 0.35) / 0.47;
+        if u < 0.18 {
+            ease_out_cubic(u / 0.18)
+        } else if u > 0.80 {
+            1.0 - ease_out_cubic((u - 0.80) / 0.20)
+        } else {
+            1.0
+        }
+    } else {
+        0.0
+    };
+    // 第 2 格天气晴日微呼吸 + 飞机/出行小圆标弹入
+    let icon_pop = ease_out_cubic(((cycle - 0.10) / 0.22).clamp(0.0, 1.0));
+
+    let colors = [CalendarColor::Sky, CalendarColor::Amber, CalendarColor::Mint];
+    let cell_base = if dark {
+        Hsla::from(rgb(0x1E2028))
+    } else {
+        gpui::white()
+    };
+    let dark_highlight = if dark {
+        Hsla::from(rgb(0x313646))
+    } else {
+        Hsla::from(rgb(0x1E2028))
+    };
+
+    for i in 0..3usize {
+        let cx = ox + pad_x + i as f32 * (cw + gap);
+        let cy = oy + pad_y;
+        let is_dark_cell = i == 2;
+        let bg = if is_dark_cell {
+            lerp_hsla(cell_base, dark_highlight, dark_cell_t)
+        } else {
+            cell_base
+        };
+        paint_screen_rrect(window, cx, cy, cw, ch, 7.5, bg);
+
+        // 右上角日期圆徽标
+        let date_col = if i == 0 {
+            pal.today_badge_bg
+        } else if is_dark_cell && dark_cell_t > 0.5 {
+            gpui::white().alpha(0.22)
+        } else {
+            pal.bg_pill
+        };
+        paint_screen_circle(window, cx + cw - 11.0, cy + 11.0, 6.0, date_col);
+
+        // 左上角天气图标 + 温度条（对称排布）
+        if i == 0 {
+            // 晴天太阳微脉冲
+            let r = 3.8 + (t * 2.4).sin() * 0.4;
+            paint_screen_circle(
+                window,
+                cx + 11.0,
+                cy + 11.0,
+                r,
+                Hsla::from(rgb(0xF59E0B)),
+            );
+            paint_screen_rrect(
+                window,
+                cx + 18.0,
+                cy + 9.0,
+                16.0,
+                4.0,
+                2.0,
+                pal.text_muted.alpha(0.55),
+            );
+        } else if i == 1 {
+            // 蓝云 + 弹入的出行标记胶囊
+            paint_screen_rrect(
+                window,
+                cx + 8.0,
+                cy + 8.0,
+                10.0,
+                6.0,
+                3.0,
+                Hsla::from(rgb(0x38BDF8)),
+            );
+            let badge_s = lerp_f32(0.0, 1.0, icon_pop);
+            if badge_s > 0.05 {
+                paint_screen_rrect(
+                    window,
+                    cx + 21.0,
+                    cy + 7.5,
+                    11.0 * badge_s,
+                    7.0 * badge_s,
+                    3.5,
+                    pal.today_badge_bg.alpha(0.24 * badge_s),
+                );
+            }
+        } else {
+            // 夜间星月小点
+            paint_screen_circle(
+                window,
+                cx + 11.0,
+                cy + 11.0,
+                3.6,
+                lerp_hsla(
+                    Hsla::from(rgb(0x60A5FA)),
+                    Hsla::from(rgb(0xFBBF24)),
+                    dark_cell_t,
+                ),
+            );
+        }
+
+        // 格子底部两条事项条
+        let cc = pal.card_styled(colors[i], dark || (is_dark_cell && dark_cell_t > 0.5), CardStyle::Classic);
+        paint_screen_rrect(window, cx + 6.0, cy + 25.0, cw - 12.0, 13.0, 4.0, cc.bg);
+        paint_screen_rrect(window, cx + 8.0, cy + 27.5, 2.2, 8.0, 1.1, cc.bar);
+        paint_screen_rrect(
+            window,
+            cx + 6.0,
+            cy + 42.0,
+            (cw - 12.0) * 0.78,
+            12.0,
+            4.0,
+            cc.bg.alpha(0.75),
+        );
+    }
+}
+
+/// 剧场 7：本地加密保险库 + 多端同步与自托管备份脉冲（直线连接、方正节点、无浮夸光晕）
+fn paint_demo_sync_backup(
+    bounds: Bounds<Pixels>,
+    t: f32,
+    dark: bool,
+    pal: Day0Palette,
+    window: &mut Window,
+) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+
+    let hub_x = ox + 46.0;
+    let hub_y = oy + h * 0.5;
+    let right_x = ox + w - 42.0;
+    let lane_ys = [oy + 20.0, oy + h * 0.5, oy + h - 20.0];
+    let lane_colors = [
+        pal.card_styled(CalendarColor::Mint, dark, CardStyle::Solid).bg,
+        pal.card_styled(CalendarColor::Sky, dark, CardStyle::Solid).bg,
+        pal.card_styled(CalendarColor::Amber, dark, CardStyle::Solid).bg,
+    ];
+
+    let mid_x = (hub_x + right_x) * 0.5 - 8.0;
+
+    // 主干直线（中央数据库 -> 分叉总线 -> 三条直线到达本地快照 / 云日历 / 自托管服务器）
+    paint_screen_rrect(
+        window,
+        hub_x + 14.0,
+        hub_y - 0.8,
+        mid_x - (hub_x + 14.0),
+        1.6,
+        0.0,
+        pal.border,
+    );
+    paint_screen_rrect(
+        window,
+        mid_x - 0.8,
+        lane_ys[0],
+        1.6,
+        lane_ys[2] - lane_ys[0],
+        0.0,
+        pal.border,
+    );
+
+    for (i, &ly) in lane_ys.iter().enumerate() {
+        paint_screen_rrect(
+            window,
+            mid_x,
+            ly - 0.8,
+            right_x - 14.0 - mid_x,
+            1.6,
+            0.0,
+            pal.border,
+        );
+
+        // 错峰沿折线移动的数据包方块
+        let p = ((t * 0.55 + i as f32 * 0.33) % 1.0).clamp(0.0, 1.0);
+        let (px_pos, py_pos) = if p < 0.32 {
+            let u = p / 0.32;
+            (lerp_f32(hub_x + 14.0, mid_x, u), hub_y)
+        } else if p < 0.56 {
+            let u = (p - 0.32) / 0.24;
+            (mid_x, lerp_f32(hub_y, ly, u))
+        } else {
+            let u = (p - 0.56) / 0.44;
+            (lerp_f32(mid_x, right_x - 14.0, u), ly)
+        };
+        paint_screen_rrect(
+            window,
+            px_pos - 3.5,
+            py_pos - 3.5,
+            7.0,
+            7.0,
+            2.0,
+            lane_colors[i],
+        );
+
+        // 右侧目标节点（到达瞬间轻微放大反馈）
+        let arrived = if p > 0.88 {
+            ((p - 0.88) / 0.12 * PI).sin()
+        } else {
+            0.0
+        };
+        let nw = 28.0 + arrived * 2.5;
+        let nh = 16.0 + arrived * 1.5;
+        paint_screen_rrect(
+            window,
+            right_x - nw * 0.5,
+            ly - nh * 0.5,
+            nw,
+            nh,
+            5.0,
+            lerp_hsla(
+                if dark {
+                    Hsla::from(rgb(0x272A36))
+                } else {
+                    gpui::white()
+                },
+                lane_colors[i].alpha(0.25),
+                arrived,
+            ),
+        );
+        paint_screen_rrect(
+            window,
+            right_x - 8.0,
+            ly - 2.2,
+            16.0,
+            4.4,
+            2.0,
+            lane_colors[i],
+        );
+    }
+
+    // 左侧 Day0 SQLite 核心节点
+    paint_screen_rrect(
+        window,
+        hub_x - 16.0,
+        hub_y - 16.0,
+        32.0,
+        32.0,
+        9.0,
+        pal.today_badge_bg,
+    );
+    paint_screen_rrect(
+        window,
+        hub_x - 7.0,
+        hub_y - 5.0,
+        14.0,
+        3.0,
+        1.5,
+        gpui::white().alpha(0.92),
+    );
+    paint_screen_rrect(
+        window,
+        hub_x - 7.0,
+        hub_y + 2.0,
+        14.0,
+        3.0,
+        1.5,
+        gpui::white().alpha(0.75),
+    );
+}
+
+/// 剧场 8：专注折叠次要事项 + 屏幕时间密度对照滑入
+fn paint_demo_focus_compare(
+    bounds: Bounds<Pixels>,
+    t: f32,
+    dark: bool,
+    pal: Day0Palette,
+    window: &mut Window,
+) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+
+    let cycle = (t % 4.2) / 4.2;
+    let fold_p = if cycle < 0.25 {
+        ease_in_out_cubic(cycle / 0.25)
+    } else if cycle < 0.68 {
+        1.0
+    } else {
+        1.0 - ease_in_out_cubic(((cycle - 0.68) / 0.24).clamp(0.0, 1.0))
+    };
+
+    let primary = pal.card_styled(CalendarColor::Sky, dark, CardStyle::Solid);
+    let muted = pal.card_styled(CalendarColor::Slate, dark, CardStyle::Classic);
+
+    // 右侧对照条随 fold_p 优雅滑开（宽度 0 -> 46px）
+    let st_w = lerp_f32(0.0, 48.0, fold_p);
+    let left_x = ox + 16.0;
+    let left_w = (w - 32.0 - st_w - if st_w > 2.0 { 8.0 } else { 0.0 }).max(90.0);
+
+    // 顶部主事项保持高聚焦不动
+    paint_screen_rrect(window, left_x, oy + 12.0, left_w, 22.0, 6.0, primary.bg);
+    paint_screen_rrect(
+        window,
+        left_x + 8.0,
+        oy + 20.5,
+        (left_w * 0.45).min(64.0),
+        4.5,
+        2.2,
+        primary.title.alpha(0.86),
+    );
+
+    // 底部 2 条次要事项平滑收拢为一个极简胶囊
+    let y1 = lerp_f32(oy + 40.0, oy + 42.0, fold_p);
+    let y2 = lerp_f32(oy + 59.0, oy + 42.0, fold_p);
+    let sub_h = lerp_f32(15.0, 16.0, fold_p);
+    let sub_w = lerp_f32(left_w, 66.0, fold_p);
+
+    if fold_p < 0.96 {
+        paint_screen_rrect(
+            window,
+            left_x,
+            y2,
+            sub_w,
+            sub_h,
+            5.0,
+            muted.bg.alpha(1.0 - fold_p),
+        );
+    }
+    paint_screen_rrect(
+        window,
+        left_x,
+        y1,
+        sub_w,
+        sub_h,
+        lerp_f32(5.0, 8.0, fold_p),
+        lerp_hsla(muted.bg, pal.bg_pill, fold_p),
+    );
+    paint_screen_rrect(
+        window,
+        left_x + 8.0,
+        y1 + sub_h * 0.5 - 2.0,
+        lerp_f32(44.0, 32.0, fold_p),
+        4.0,
+        2.0,
+        pal.text_secondary.alpha(0.70),
+    );
+
+    // 右侧屏幕时间分时段彩色柱条
+    if st_w > 4.0 {
+        let sx = ox + w - 16.0 - st_w;
+        let segs = [
+            (12.0_f32, 22.0_f32, CalendarColor::Mint),
+            (37.0, 16.0, CalendarColor::Amber),
+            (56.0, 18.0, CalendarColor::Lavender),
+        ];
+        for (sy, sh, col) in segs {
+            if oy + sy + sh > oy + h - 6.0 {
+                continue;
+            }
+            let sc = pal.card_styled(col, dark, CardStyle::Classic);
+            paint_screen_rrect(
+                window,
+                sx,
+                oy + sy,
+                st_w,
+                sh,
+                5.0,
+                sc.bg.alpha(fold_p),
+            );
+            paint_screen_rrect(
+                window,
+                sx + 2.5,
+                oy + sy + 3.0,
+                2.5,
+                (sh - 6.0).max(4.0),
+                1.2,
+                sc.bar.alpha(fold_p),
+            );
+        }
+    }
+}
+
 impl Day0App {
     /// 随时重播首次启动开场动画与新手引导（供设置页调用）。
     pub(crate) fn replay_onboarding(&mut self, cx: &mut Context<Self>) {
@@ -1133,7 +2399,7 @@ impl Day0App {
 
     /// 切换引导步骤并触发错峰入场过渡。
     pub(crate) fn set_onboarding_step(&mut self, step: u8, cx: &mut Context<Self>) {
-        let clamped = step.min(2);
+        let clamped = step.min(ONBOARDING_STEP_COUNT - 1);
         if self.onboarding_step != clamped {
             self.onboarding_step = clamped;
             self.onboarding_step_at = Some(Instant::now());
@@ -1141,7 +2407,7 @@ impl Day0App {
         }
     }
 
-    /// 完成或跳过新手引导：持久化标记并触发柔和淡出收尾进入主日历（关闭后零动画帧消耗）。
+    /// 完成或跳过新手引导：持久化标记并触发柔和淡出收尾进入主日历（关闭后 0 RAF）。
     pub(crate) fn finish_onboarding(&mut self, cx: &mut Context<Self>) {
         if !self.prefs.has_completed_onboarding {
             self.prefs.has_completed_onboarding = true;
@@ -1157,7 +2423,7 @@ impl Day0App {
         cx.notify();
     }
 
-    /// 渲染全屏开场动画 + 斜视 3D 实时流动预览背景 + 三步交互式 macOS 新手引导浮层。
+    /// 渲染全屏开场动画 + 斜视 3D 实时流动预览背景 + 四步交互式 macOS 新手引导浮层。
     pub(crate) fn render_onboarding_overlay(
         &mut self,
         pal: Day0Palette,
@@ -1171,11 +2437,11 @@ impl Day0App {
         let reduce = cx.reduce_motion();
         let dark = self.prefs.dark_mode;
         let lang = self.prefs.lang;
+        let scheme = self.prefs.color_scheme;
         let txt = UiText::of(lang);
         let accent = pal.today_badge_bg;
         let step = self.onboarding_step;
 
-        // 退场过渡检查
         let close_t = if let Some(closed_at) = self.onboarding_closing_at {
             let e = closed_at.elapsed().as_secs_f32();
             if reduce || e >= CLOSE_ANIM_SECS {
@@ -1190,36 +2456,21 @@ impl Day0App {
             0.0
         };
 
-        let _dt = self
+        let _ = self
             .onboarding_preview_anim
             .sync_from_prefs(&self.prefs, step, reduce);
 
         let intro_t = if reduce {
-            INTRO_TOTAL_SECS + 1.0
+            INTRO_HOLD_END + INTRO_PORTAL_DUR + 1.0
         } else {
             self.onboarding_started_at
                 .map(|t| t.elapsed().as_secs_f32())
-                .unwrap_or(INTRO_TOTAL_SECS + 1.0)
+                .unwrap_or(INTRO_HOLD_END + INTRO_PORTAL_DUR + 1.0)
         };
         let step_elapsed = if reduce {
             None
         } else {
             self.onboarding_step_at.map(|t| t.elapsed().as_secs_f32())
-        };
-
-        // 引导展开期间且未开启减弱动效：驱动斜视背景 60fps 持续丝滑流动与选项变形（关闭引导即 0% CPU）
-        if !reduce {
-            window.request_animation_frame();
-        } else if step_elapsed.is_some_and(|e| e < STEP_ANIM_SECS) {
-            window.request_animation_frame();
-        }
-
-        let time_s = if reduce {
-            3.2
-        } else {
-            self.onboarding_started_at
-                .map(|t| t.elapsed().as_secs_f32())
-                .unwrap_or(0.0)
         };
 
         let ripple_param = self.onboarding_preview_anim.ripple_at.and_then(|t| {
@@ -1238,26 +2489,44 @@ impl Day0App {
             self.onboarding_preview_anim.ripple_at = None;
         }
 
+        // 引导展开期间且未开启减弱动效时持续驱动 3D 斜视流动画与 8 个微动画剧场；
+        // 关闭引导后立即返回 None，彻底归零 0 RAF / 0% CPU。
+        if !reduce {
+            window.request_animation_frame();
+        } else {
+            self.onboarding_preview_anim.last_tick = None;
+        }
+
+        let time_s = if reduce {
+            1.85
+        } else {
+            self.onboarding_preview_anim.backdrop_phase
+        };
+
         let bg_dark_t = self.onboarding_preview_anim.dark_t;
         let bg_solid_t = self.onboarding_preview_anim.solid_t;
+        let bg_mixed_t = self.onboarding_preview_anim.mixed_t;
+        let bg_glass_t = self.onboarding_preview_anim.glass_t;
         let bg_agenda_t = self.onboarding_preview_anim.agenda_t;
+        let bg_month_t = self.onboarding_preview_anim.month_t;
         let bg_col_w = self.onboarding_preview_anim.col_w_t;
         let bg_zoom = self.onboarding_preview_anim.zoom_t;
         let bg_vis = self.onboarding_preview_anim.backdrop_vis;
+        let card_origins = self.onboarding_preview_anim.card_phase_origin;
 
         let overlay_opacity = 1.0 - smoothstep(0.0, 1.0, close_t);
         let close_shift_y = -smoothstep(0.0, 1.0, close_t) * 14.0;
 
-        // 磨砂感浮窗表面（与柔和斜视背景形成清晰的前后景层级，信息零干扰）
+        let card_alpha = lerp_f32(if dark { 0.94 } else { 0.94 }, if dark { 0.80 } else { 0.82 }, bg_glass_t);
         let card_surface = if dark {
-            Hsla::from(rgb(0x1B1D24)).alpha(0.94)
+            Hsla::from(rgb(0x1B1D24)).alpha(card_alpha)
         } else {
-            gpui::white().alpha(0.93)
+            gpui::white().alpha(card_alpha)
         };
         let tile_surface = if dark {
-            Hsla::from(rgb(0x252832))
+            Hsla::from(rgb(0x252832)).alpha(lerp_f32(1.0, 0.84, bg_glass_t))
         } else {
-            Hsla::from(rgb(0xF6F7F9))
+            Hsla::from(rgb(0xF6F7F9)).alpha(lerp_f32(1.0, 0.86, bg_glass_t))
         };
 
         let welcome_reveal = if reduce || step != 0 {
@@ -1267,7 +2536,7 @@ impl Day0App {
         };
 
         let step_body = match step {
-            0 => self.render_onboarding_welcome(welcome_reveal, accent, txt, pal, cx),
+            0 => self.render_onboarding_welcome(welcome_reveal, time_s, reduce, accent, txt, pal, cx),
             1 => self.render_onboarding_style(
                 step_elapsed,
                 reduce,
@@ -1277,10 +2546,26 @@ impl Day0App {
                 tile_surface,
                 txt,
                 pal,
+                window,
                 cx,
             ),
-            _ => self.render_onboarding_gestures(
+            2 => self.render_onboarding_gestures(
                 step_elapsed,
+                time_s,
+                card_origins,
+                reduce,
+                dark,
+                accent,
+                card_surface,
+                tile_surface,
+                txt,
+                pal,
+                cx,
+            ),
+            _ => self.render_onboarding_workflow(
+                step_elapsed,
+                time_s,
+                card_origins,
                 reduce,
                 dark,
                 accent,
@@ -1299,8 +2584,8 @@ impl Day0App {
         };
 
         let smooth_window_bg = lerp_hsla(
-            Day0Palette::for_mode(false).bg_window,
-            Day0Palette::for_mode(true).bg_window,
+            Day0Palette::for_theme(false, scheme).bg_window,
+            Day0Palette::for_theme(true, scheme).bg_window,
             bg_dark_t,
         );
 
@@ -1315,7 +2600,7 @@ impl Day0App {
                 .flex()
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                // 0. 底层：斜视 3D 实时流动朦胧预览背景（随定制选项丝滑变色/换卡风/切列数/切议程！）
+                // 0. 底层：斜视 3D 实时流动朦胧预览背景
                 .child(
                     canvas(
                         |_, _, _| {},
@@ -1323,9 +2608,13 @@ impl Day0App {
                             paint_oblique_live_backdrop(
                                 bounds,
                                 time_s,
+                                scheme,
                                 bg_dark_t,
                                 bg_solid_t,
+                                bg_mixed_t,
+                                bg_glass_t,
                                 bg_agenda_t,
+                                bg_month_t,
                                 bg_col_w,
                                 bg_zoom,
                                 bg_vis,
@@ -1338,7 +2627,7 @@ impl Day0App {
                     .absolute()
                     .inset_0(),
                 )
-                // 1. 顶栏复用原生 TitleBar（保留窗口拖拽与系统按钮热区）
+                // 1. 顶栏复用原生 TitleBar
                 .child(
                     TitleBar::new()
                         .bg(gpui::transparent_black())
@@ -1367,7 +2656,7 @@ impl Day0App {
                                                 .child("Day0"),
                                         ),
                                 )
-                                // 三步进度胶囊点（支持直接点击切步）
+                                // 四步进度胶囊点（支持直接点击切换）
                                 .child(
                                     h_flex()
                                         .items_center()
@@ -1376,19 +2665,15 @@ impl Day0App {
                                         .on_mouse_down(MouseButton::Left, |_, window, _| {
                                             window.prevent_default();
                                         })
-                                        .children((0..3u8).map(|i| {
+                                        .children((0..ONBOARDING_STEP_COUNT).map(|i| {
                                             let active = i == step;
                                             div()
                                                 .id(("ob-dot", i as usize))
-                                                .w(px(if active { 18.0 } else { 6.0 }))
+                                                .w(px(if active { 20.0 } else { 6.0 }))
                                                 .h(px(6.0))
                                                 .rounded(px(999.0))
                                                 .cursor_pointer()
-                                                .bg(if active {
-                                                    accent
-                                                } else {
-                                                    pal.border
-                                                })
+                                                .bg(if active { accent } else { pal.border })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.set_onboarding_step(i, cx);
                                                 }))
@@ -1429,10 +2714,10 @@ impl Day0App {
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .pb(px(28.0))
+                        .pb(px(24.0))
                         .child(step_body),
                 )
-                // 3. 顶层开场极光幕布 + 扩张超椭圆传送门（展开完毕零绘制开销）
+                // 3. 顶层开场极光幕布 + 扩张超椭圆传送门
                 .when(intro_t < INTRO_HOLD_END + INTRO_PORTAL_DUR + 0.04, |el| {
                     el.child(
                         canvas(
@@ -1449,15 +2734,23 @@ impl Day0App {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_onboarding_welcome(
         &self,
         reveal: f32,
+        time_s: f32,
+        reduce: bool,
         accent: Hsla,
         txt: UiText,
         pal: Day0Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let icon_y = (1.0 - reveal) * 6.0;
+        let float_y = if reduce {
+            0.0
+        } else {
+            (time_s * 1.55).sin() * 2.8 * reveal
+        };
+        let icon_y = (1.0 - reveal) * 6.0 + float_y;
         let text_op = smoothstep(0.28, 0.92, reveal);
         let text_y = (1.0 - text_op) * 10.0;
         let btn_op = smoothstep(0.48, 1.0, reveal);
@@ -1493,17 +2786,29 @@ impl Day0App {
                             .text_color(pal.text_primary)
                             .child(txt.ob_welcome_title),
                     )
+                    // 呼吸波浪语义色点（随时间柔和起伏，直观展现 Day0 10 色体系）
                     .child(
                         h_flex()
+                            .h(px(14.0))
                             .items_center()
                             .gap(px(6.0))
-                            .children(CalendarColor::ALL.into_iter().map(|c| {
-                                let cc = pal.card_styled(c, self.prefs.dark_mode, CardStyle::Solid);
+                            .children(CalendarColor::ALL.into_iter().enumerate().map(|(i, c)| {
+                                let cc =
+                                    pal.card_styled(c, self.prefs.dark_mode, CardStyle::Solid);
+                                let wave = if reduce {
+                                    0.0
+                                } else {
+                                    (time_s * 2.6 - i as f32 * 0.45).sin()
+                                };
+                                let dy = -wave * 2.4;
+                                let sz = 6.5 + (wave * 0.5 + 0.5) * 1.5;
                                 div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
+                                    .relative()
+                                    .top(px(dy))
+                                    .w(px(sz))
+                                    .h(px(sz))
                                     .rounded(px(999.0))
-                                    .bg(cc.bg)
+                                    .bg(cc.bg.alpha(0.76 + (wave * 0.5 + 0.5) * 0.24))
                             })),
                     ),
             )
@@ -1571,79 +2876,76 @@ impl Day0App {
         tile_surface: Hsla,
         txt: UiText,
         pal: Day0Palette,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (h_y, h_o) = cascade_in(elapsed, 0, 0.035, 10.0, reduce);
         let (b_y, b_o) = cascade_in(elapsed, 1, 0.045, 12.0, reduce);
         let (f_y, f_o) = cascade_in(elapsed, 2, 0.045, 8.0, reduce);
 
-        let is_solid = self.prefs.card_style == CardStyle::Solid;
+        let card_style_cur = self.prefs.card_style;
+        let ui_theme_cur = self.prefs.ui_theme;
+        let scheme_cur = self.prefs.color_scheme;
         let days_cur = self.prefs.days_count;
         let view_cur = self.prefs.view_mode;
         let lang_cur = self.prefs.lang;
 
         v_flex()
             .items_center()
-            .gap_4()
-            // 顶部双层贴纸徽章（迷你 Day0 图标 + 贴边分离环调色板徽标）
+            .gap_3p5()
             .child(
                 v_flex()
                     .relative()
                     .top(px(h_y))
                     .opacity(h_o)
                     .items_center()
-                    .gap_2p5()
+                    .gap_2()
                     .child(
                         h_flex()
                             .items_center()
                             .child(
                                 div()
-                                    .w(px(40.0))
-                                    .h(px(40.0))
+                                    .w(px(38.0))
+                                    .h(px(38.0))
                                     .rounded(px(10.0))
                                     .shadow_md()
-                                    .child(img(APP_ICON_ASSET).w(px(40.0)).h(px(40.0))),
+                                    .child(img(APP_ICON_ASSET).w(px(38.0)).h(px(38.0))),
                             )
                             .child(
                                 div()
                                     .ml(px(-10.0))
                                     .mt(px(4.0))
-                                    .w(px(36.0))
-                                    .h(px(36.0))
-                                    .rounded(px(10.5))
+                                    .w(px(34.0))
+                                    .h(px(34.0))
+                                    .rounded(px(10.0))
                                     .border_2()
                                     .border_color(pal.bg_window)
-                                    .bg(linear_gradient(
-                                        135.0,
-                                        linear_color_stop(Hsla::from(rgb(0xF97316)), 0.0),
-                                        linear_color_stop(Hsla::from(rgb(0xEC4899)), 1.0),
-                                    ))
+                                    .bg(accent)
                                     .shadow_md()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .child(
                                         Icon::new(IconName::Palette)
-                                            .size(px(16.5))
+                                            .size(px(15.5))
                                             .text_color(gpui::white()),
                                     ),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(22.0))
+                            .text_size(px(21.0))
                             .font_bold()
                             .text_color(pal.text_primary)
                             .child(txt.ob_style_title),
                     ),
             )
-            // 悬浮磨砂质感 macOS 定制卡片（高对比清澈留白 + 顶部内缩 1px 玻璃高光，背景斜视流动画随点击实时联动！）
             .child(
                 v_flex()
                     .relative()
                     .top(px(b_y))
                     .opacity(b_o)
-                    .w(px(560.0))
+                    .w(px(580.0))
                     .p_4()
                     .rounded(px(18.0))
                     .bg(card_surface)
@@ -1654,7 +2956,7 @@ impl Day0App {
                         pal.border.alpha(0.88)
                     })
                     .shadow_xl()
-                    .gap_3p5()
+                    .gap_3()
                     .child(
                         div()
                             .absolute()
@@ -1665,7 +2967,7 @@ impl Day0App {
                             .rounded(px(999.0))
                             .bg(gpui::white().alpha(if dark { 0.14 } else { 0.90 })),
                     )
-                    // Row 1: 主题外观（浅色/深色） + 卡片样式（柔和/色块）
+                    // Row 1: 浅/深主题 + 柔和/色块/混合卡片
                     .child(
                         h_flex()
                             .w_full()
@@ -1673,7 +2975,7 @@ impl Day0App {
                             .gap_4()
                             .child(
                                 v_flex()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .child(
                                         div()
                                             .text_xs()
@@ -1683,7 +2985,7 @@ impl Day0App {
                                     )
                                     .child(
                                         h_flex()
-                                            .gap_2p5()
+                                            .gap_2()
                                             .child(self.ob_theme_tile(
                                                 "ob-theme-light",
                                                 false,
@@ -1707,14 +3009,14 @@ impl Day0App {
                             .child(
                                 div()
                                     .w(px(1.0))
-                                    .h(px(88.0))
+                                    .h(px(82.0))
                                     .mt(px(4.0))
                                     .bg(pal.grid_line),
                             )
                             .child(
                                 v_flex()
                                     .flex_1()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .child(
                                         div()
                                             .text_xs()
@@ -1724,11 +3026,11 @@ impl Day0App {
                                     )
                                     .child(
                                         h_flex()
-                                            .gap_2p5()
+                                            .gap_2()
                                             .child(self.ob_card_style_tile(
                                                 "ob-card-classic",
                                                 CardStyle::Classic,
-                                                !is_solid,
+                                                card_style_cur == CardStyle::Classic,
                                                 txt.pref_card_classic,
                                                 accent,
                                                 tile_surface,
@@ -1739,8 +3041,19 @@ impl Day0App {
                                             .child(self.ob_card_style_tile(
                                                 "ob-card-solid",
                                                 CardStyle::Solid,
-                                                is_solid,
+                                                card_style_cur == CardStyle::Solid,
                                                 txt.pref_card_solid,
+                                                accent,
+                                                tile_surface,
+                                                dark,
+                                                pal,
+                                                cx,
+                                            ))
+                                            .child(self.ob_card_style_tile(
+                                                "ob-card-mixed",
+                                                CardStyle::Mixed,
+                                                card_style_cur == CardStyle::Mixed,
+                                                txt.pref_card_mixed,
                                                 accent,
                                                 tile_surface,
                                                 dark,
@@ -1751,11 +3064,168 @@ impl Day0App {
                             ),
                     )
                     .child(div().w_full().h(px(1.0)).bg(pal.grid_line))
-                    // Row 2: 可见天数真实列数线框（1 / 3 / 5 / 7 天） + 议程
+                    // Row 2: 材质（极简 / 液态玻璃）+ 配色方案（Day0 / Apple / Microsoft）
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(pal.text_secondary)
+                                            .child(txt.pref_ui_theme),
+                                    )
+                                    .child(h_flex().gap_1p5().children(
+                                        [
+                                            (UiTheme::Minimal, txt.pref_theme_minimal),
+                                            (UiTheme::Glass, txt.pref_theme_glass),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (mode, label))| {
+                                            let active = ui_theme_cur == mode;
+                                            div()
+                                                .id(("ob-ui-theme", i))
+                                                .px_2p5()
+                                                .h(px(28.0))
+                                                .rounded(px(8.0))
+                                                .bg(if active {
+                                                    accent.alpha(if dark { 0.22 } else { 0.12 })
+                                                } else {
+                                                    tile_surface
+                                                })
+                                                .border_1()
+                                                .border_color(if active {
+                                                    accent
+                                                } else {
+                                                    pal.border.alpha(0.7)
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(if active {
+                                                    accent
+                                                } else {
+                                                    pal.text_primary
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.onboarding_preview_anim
+                                                            .trigger_ripple(Hsla::from(rgb(
+                                                                0x38BDF8,
+                                                            )));
+                                                        this.set_ui_theme(mode, window, cx);
+                                                    },
+                                                ))
+                                                .child(label)
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(pal.text_secondary)
+                                            .child(txt.pref_color_scheme),
+                                    )
+                                    .child(h_flex().gap_1p5().children(
+                                        [
+                                            (ColorScheme::Day0, txt.pref_scheme_day0),
+                                            (ColorScheme::Apple, txt.pref_scheme_apple),
+                                            (ColorScheme::Microsoft, txt.pref_scheme_microsoft),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (sc, label))| {
+                                            let active = scheme_cur == sc;
+                                            let sp = Day0Palette::for_theme(dark, sc);
+                                            let dot1 = sp
+                                                .card_styled(
+                                                    CalendarColor::Coral,
+                                                    dark,
+                                                    CardStyle::Solid,
+                                                )
+                                                .bg;
+                                            let dot2 = sp
+                                                .card_styled(
+                                                    CalendarColor::Sky,
+                                                    dark,
+                                                    CardStyle::Solid,
+                                                )
+                                                .bg;
+                                            h_flex()
+                                                .id(("ob-scheme", i))
+                                                .px_2p5()
+                                                .h(px(28.0))
+                                                .rounded(px(8.0))
+                                                .bg(if active {
+                                                    accent.alpha(if dark { 0.22 } else { 0.12 })
+                                                } else {
+                                                    tile_surface
+                                                })
+                                                .border_1()
+                                                .border_color(if active {
+                                                    accent
+                                                } else {
+                                                    pal.border.alpha(0.7)
+                                                })
+                                                .items_center()
+                                                .gap_1p5()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(if active {
+                                                    accent
+                                                } else {
+                                                    pal.text_primary
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.onboarding_preview_anim
+                                                        .trigger_ripple(dot2);
+                                                    this.set_color_scheme(sc, cx);
+                                                }))
+                                                .child(
+                                                    h_flex()
+                                                        .gap(px(2.5))
+                                                        .child(
+                                                            div()
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .rounded(px(99.0))
+                                                                .bg(dot1),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .rounded(px(99.0))
+                                                                .bg(dot2),
+                                                        ),
+                                                )
+                                                .child(label)
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(pal.grid_line))
+                    // Row 3: 视图（1/3/5/7 天 + 月 + 议程）
                     .child(
                         v_flex()
                             .w_full()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .text_xs()
@@ -1769,8 +3239,7 @@ impl Day0App {
                                     .items_center()
                                     .gap_2()
                                     .children([1usize, 3, 5, 7].into_iter().map(|d| {
-                                        let active =
-                                            view_cur == ViewMode::Grid && days_cur == d;
+                                        let active = view_cur == ViewMode::Grid && days_cur == d;
                                         self.ob_days_tile(
                                             d,
                                             active,
@@ -1781,6 +3250,14 @@ impl Day0App {
                                             cx,
                                         )
                                     }))
+                                    .child(self.ob_month_tile(
+                                        matches!(view_cur, ViewMode::Month | ViewMode::Year),
+                                        txt.pref_view_month,
+                                        accent,
+                                        tile_surface,
+                                        pal,
+                                        cx,
+                                    ))
                                     .child(self.ob_agenda_tile(
                                         view_cur == ViewMode::Agenda,
                                         txt.pref_view_agenda,
@@ -1792,7 +3269,7 @@ impl Day0App {
                             ),
                     )
                     .child(div().w_full().h(px(1.0)).bg(pal.grid_line))
-                    // Row 3: 语言实时切换
+                    // Row 4: 语言实时切换
                     .child(
                         h_flex()
                             .w_full()
@@ -1814,8 +3291,8 @@ impl Day0App {
                                             div()
                                                 .id(("ob-lang", i))
                                                 .px_3p5()
-                                                .h(px(30.0))
-                                                .rounded(px(9.0))
+                                                .h(px(28.0))
+                                                .rounded(px(8.0))
                                                 .bg(if active {
                                                     accent.alpha(if dark { 0.22 } else { 0.12 })
                                                 } else {
@@ -1826,11 +3303,6 @@ impl Day0App {
                                                     accent
                                                 } else {
                                                     pal.border.alpha(0.7)
-                                                })
-                                                .when(!active, |el| {
-                                                    el.hover(|s| {
-                                                        s.border_color(accent.alpha(0.45))
-                                                    })
                                                 })
                                                 .flex()
                                                 .items_center()
@@ -1907,7 +3379,7 @@ impl Day0App {
         v_flex()
             .id(id)
             .items_center()
-            .gap(px(5.0))
+            .gap(px(4.5))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.onboarding_preview_anim.trigger_ripple(if is_dark_tile {
@@ -1919,10 +3391,10 @@ impl Day0App {
             }))
             .child(
                 div()
-                    .w(px(96.0))
-                    .h(px(64.0))
+                    .w(px(92.0))
+                    .h(px(60.0))
                     .p(px(2.5))
-                    .rounded(px(13.0))
+                    .rounded(px(12.5))
                     .border_2()
                     .border_color(if selected {
                         accent
@@ -1935,46 +3407,46 @@ impl Day0App {
                     .child(
                         div()
                             .size_full()
-                            .rounded(px(9.5))
+                            .rounded(px(9.0))
                             .bg(grad)
-                            .p(px(8.0))
+                            .p(px(7.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(
                                 h_flex()
                                     .size_full()
-                                    .rounded(px(5.5))
+                                    .rounded(px(5.0))
                                     .bg(win_bg)
                                     .shadow_sm()
                                     .overflow_hidden()
                                     .child(
                                         v_flex()
-                                            .w(px(20.0))
+                                            .w(px(18.0))
                                             .h_full()
                                             .bg(side_bg)
-                                            .rounded_l(px(5.5))
-                                            .p(px(3.5))
+                                            .rounded_l(px(5.0))
+                                            .p(px(3.0))
                                             .gap(px(2.5))
                                             .child(
                                                 h_flex()
-                                                    .gap(px(2.0))
-                                                    .child(div().w(px(3.0)).h(px(3.0)).rounded(px(99.0)).bg(Hsla::from(rgb(0xEF4444))))
-                                                    .child(div().w(px(3.0)).h(px(3.0)).rounded(px(99.0)).bg(Hsla::from(rgb(0xF59E0B))))
-                                                    .child(div().w(px(3.0)).h(px(3.0)).rounded(px(99.0)).bg(Hsla::from(rgb(0x22C55E)))),
+                                                    .gap(px(1.8))
+                                                    .child(div().w(px(2.8)).h(px(2.8)).rounded(px(99.0)).bg(Hsla::from(rgb(0xEF4444))))
+                                                    .child(div().w(px(2.8)).h(px(2.8)).rounded(px(99.0)).bg(Hsla::from(rgb(0xF59E0B))))
+                                                    .child(div().w(px(2.8)).h(px(2.8)).rounded(px(99.0)).bg(Hsla::from(rgb(0x22C55E)))),
                                             )
-                                            .child(div().w(px(12.0)).h(px(3.0)).rounded(px(2.0)).bg(accent.alpha(0.75)))
-                                            .child(div().w(px(10.0)).h(px(2.5)).rounded(px(2.0)).bg(Hsla::from(rgb(0x9CA3AF)).alpha(0.45))),
+                                            .child(div().w(px(11.0)).h(px(2.8)).rounded(px(2.0)).bg(accent.alpha(0.75)))
+                                            .child(div().w(px(9.0)).h(px(2.4)).rounded(px(2.0)).bg(Hsla::from(rgb(0x9CA3AF)).alpha(0.45))),
                                     )
                                     .child(
                                         v_flex()
                                             .flex_1()
                                             .h_full()
-                                            .p(px(4.5))
-                                            .gap(px(3.5))
-                                            .child(div().w(px(34.0)).h(px(9.0)).rounded(px(3.0)).bg(Hsla::from(rgb(0xF5B73B))))
-                                            .child(div().w(px(26.0)).h(px(8.0)).rounded(px(3.0)).bg(Hsla::from(rgb(0x10B981))))
-                                            .child(div().w(px(30.0)).h(px(7.0)).rounded(px(3.0)).bg(Hsla::from(rgb(0x818CF8)))),
+                                            .p(px(4.0))
+                                            .gap(px(3.0))
+                                            .child(div().w(px(32.0)).h(px(8.0)).rounded(px(2.5)).bg(Hsla::from(rgb(0xF5B73B))))
+                                            .child(div().w(px(24.0)).h(px(7.0)).rounded(px(2.5)).bg(Hsla::from(rgb(0x10B981))))
+                                            .child(div().w(px(28.0)).h(px(6.5)).rounded(px(2.5)).bg(Hsla::from(rgb(0x818CF8)))),
                                     ),
                             ),
                     ),
@@ -2006,30 +3478,47 @@ impl Day0App {
         pal: Day0Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let c1 = pal.card_styled(CalendarColor::Amber, dark, style);
-        let c2 = pal.card_styled(CalendarColor::Mint, dark, style);
-        let solid = style == CardStyle::Solid;
+        let row1_solid = style == CardStyle::Solid;
+        let row2_solid = matches!(style, CardStyle::Solid | CardStyle::Mixed);
+        let c1 = pal.card_styled(
+            CalendarColor::Amber,
+            dark,
+            if row1_solid {
+                CardStyle::Solid
+            } else {
+                CardStyle::Classic
+            },
+        );
+        let c2 = pal.card_styled(
+            CalendarColor::Mint,
+            dark,
+            if row2_solid {
+                CardStyle::Solid
+            } else {
+                CardStyle::Classic
+            },
+        );
 
         v_flex()
             .id(id)
             .flex_1()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(4.5))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.onboarding_preview_anim.trigger_ripple(if solid {
-                    Hsla::from(rgb(0xF5B73B))
-                } else {
-                    Hsla::from(rgb(0x10B981))
+                this.onboarding_preview_anim.trigger_ripple(match style {
+                    CardStyle::Solid => Hsla::from(rgb(0xF5B73B)),
+                    CardStyle::Mixed => Hsla::from(rgb(0x3B82F6)),
+                    CardStyle::Classic => Hsla::from(rgb(0x10B981)),
                 });
                 this.set_card_style(style, cx);
             }))
             .child(
                 div()
                     .w_full()
-                    .h(px(64.0))
+                    .h(px(60.0))
                     .p(px(2.5))
-                    .rounded(px(13.0))
+                    .rounded(px(12.5))
                     .border_2()
                     .border_color(if selected {
                         accent
@@ -2042,74 +3531,76 @@ impl Day0App {
                     .child(
                         v_flex()
                             .size_full()
-                            .rounded(px(9.5))
+                            .rounded(px(9.0))
                             .bg(tile_surface)
                             .border_1()
                             .border_color(pal.border.alpha(0.65))
-                            .p(px(7.0))
+                            .p(px(6.5))
                             .justify_center()
-                            .gap(px(5.0))
+                            .gap(px(4.5))
                             .child(
                                 h_flex()
                                     .w_full()
-                                    .h(px(20.0))
-                                    .rounded(px(5.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.5))
                                     .bg(c1.bg)
                                     .px(px(5.0))
                                     .items_center()
-                                    .gap(px(4.5))
-                                    .when(!solid, |r| {
+                                    .gap(px(4.0))
+                                    .when(!row1_solid, |r| {
                                         r.child(
                                             div()
                                                 .w(px(2.5))
-                                                .h(px(12.0))
+                                                .h(px(11.0))
                                                 .rounded(px(99.0))
                                                 .bg(c1.bar),
                                         )
                                     })
-                                    .when(solid, |r| {
+                                    .when(row1_solid, |r| {
                                         r.child(
                                             Icon::new(IconName::Briefcase)
-                                                .size(px(9.5))
+                                                .size(px(9.0))
                                                 .text_color(c1.title),
                                         )
                                     })
                                     .child(
                                         div()
-                                            .w(px(48.0))
-                                            .h(px(4.5))
+                                            .flex_1()
+                                            .max_w(px(42.0))
+                                            .h(px(4.0))
                                             .rounded(px(99.0))
                                             .bg(c1.title.alpha(0.82)),
                                     ),
                             )
                             .child(
                                 h_flex()
-                                    .w(px(86.0))
-                                    .h(px(18.0))
-                                    .rounded(px(5.0))
+                                    .w_full()
+                                    .h(px(17.0))
+                                    .rounded(px(4.5))
                                     .bg(c2.bg)
                                     .px(px(5.0))
                                     .items_center()
-                                    .gap(px(4.5))
-                                    .when(!solid, |r| {
+                                    .gap(px(4.0))
+                                    .when(!row2_solid, |r| {
                                         r.child(
                                             div()
                                                 .w(px(2.5))
-                                                .h(px(11.0))
+                                                .h(px(10.0))
                                                 .rounded(px(99.0))
                                                 .bg(c2.bar),
                                         )
                                     })
-                                    .when(solid, |r| {
+                                    .when(row2_solid, |r| {
                                         r.child(
                                             Icon::new(IconName::Footprints)
-                                                .size(px(9.5))
+                                                .size(px(9.0))
                                                 .text_color(c2.title),
                                         )
                                     })
                                     .child(
                                         div()
-                                            .w(px(36.0))
+                                            .flex_1()
+                                            .max_w(px(30.0))
                                             .h(px(4.0))
                                             .rounded(px(99.0))
                                             .bg(c2.title.alpha(0.82)),
@@ -2142,13 +3633,12 @@ impl Day0App {
         pal: Day0Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // 真实还原 1 / 3 / 5 / 7 列线框密度，避免 5 天与 7 天视觉雷同
-        let col_gap = if days >= 7 { 1.5 } else { 2.5 };
+        let col_gap = if days >= 7 { 1.2 } else { 2.2 };
         v_flex()
             .id(("ob-days", days))
             .flex_1()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(3.5))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.onboarding_preview_anim.trigger_ripple(accent);
@@ -2158,9 +3648,9 @@ impl Day0App {
             .child(
                 div()
                     .w_full()
-                    .h(px(44.0))
+                    .h(px(40.0))
                     .p(px(2.0))
-                    .rounded(px(11.0))
+                    .rounded(px(10.5))
                     .border_2()
                     .border_color(if selected {
                         accent
@@ -2173,17 +3663,17 @@ impl Day0App {
                     .child(
                         h_flex()
                             .size_full()
-                            .rounded(px(7.5))
+                            .rounded(px(7.0))
                             .bg(tile_surface)
                             .border_1()
                             .border_color(pal.border.alpha(0.65))
-                            .p(px(5.0))
+                            .p(px(4.5))
                             .gap(px(col_gap))
                             .children((0..days).map(|i| {
                                 let bar_h = match (i + days) % 3 {
-                                    0 => 11.0,
-                                    1 => 15.0,
-                                    _ => 8.0,
+                                    0 => 10.0,
+                                    1 => 14.0,
+                                    _ => 7.0,
                                 };
                                 v_flex()
                                     .flex_1()
@@ -2194,12 +3684,12 @@ impl Day0App {
                                     } else {
                                         pal.grid_line.alpha(0.85)
                                     })
-                                    .p(px(1.5))
+                                    .p(px(1.2))
                                     .justify_start()
                                     .when(days <= 5 && i % 2 == 0, |col| {
                                         col.child(
                                             div()
-                                                .mt(px(if i == 0 { 2.0 } else { 8.0 }))
+                                                .mt(px(if i == 0 { 2.0 } else { 7.0 }))
                                                 .w_full()
                                                 .h(px(bar_h))
                                                 .rounded(px(1.5))
@@ -2210,6 +3700,79 @@ impl Day0App {
                                                 }),
                                         )
                                     })
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_medium()
+                    .text_color(if selected {
+                        pal.text_primary
+                    } else {
+                        pal.text_secondary
+                    })
+                    .child(label),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ob_month_tile(
+        &self,
+        selected: bool,
+        label: &'static str,
+        accent: Hsla,
+        tile_surface: Hsla,
+        pal: Day0Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .id("ob-view-month")
+            .flex_1()
+            .items_center()
+            .gap(px(3.5))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.onboarding_preview_anim.trigger_ripple(accent);
+                this.set_view_mode(ViewMode::Month, cx);
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(40.0))
+                    .p(px(2.0))
+                    .rounded(px(10.5))
+                    .border_2()
+                    .border_color(if selected {
+                        accent
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .when(!selected, |el| {
+                        el.hover(|s| s.border_color(accent.alpha(0.42)))
+                    })
+                    .child(
+                        v_flex()
+                            .size_full()
+                            .rounded(px(7.0))
+                            .bg(tile_surface)
+                            .border_1()
+                            .border_color(pal.border.alpha(0.65))
+                            .p(px(4.5))
+                            .gap(px(2.0))
+                            .children((0..3usize).map(|r| {
+                                h_flex().flex_1().gap(px(2.0)).children((0..4usize).map(|c| {
+                                    div()
+                                        .flex_1()
+                                        .h_full()
+                                        .rounded(px(1.5))
+                                        .bg(if r == 1 && c == 1 {
+                                            accent.alpha(0.60)
+                                        } else {
+                                            pal.grid_line.alpha(0.95)
+                                        })
+                                }))
                             })),
                     ),
             )
@@ -2241,20 +3804,18 @@ impl Day0App {
             .id("ob-view-agenda")
             .flex_1()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(3.5))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.onboarding_preview_anim.trigger_ripple(accent);
-                this.prefs.view_mode = ViewMode::Agenda;
-                this.store.save_prefs(&this.prefs);
-                cx.notify();
+                this.set_view_mode(ViewMode::Agenda, cx);
             }))
             .child(
                 div()
                     .w_full()
-                    .h(px(44.0))
+                    .h(px(40.0))
                     .p(px(2.0))
-                    .rounded(px(11.0))
+                    .rounded(px(10.5))
                     .border_2()
                     .border_color(if selected {
                         accent
@@ -2267,16 +3828,16 @@ impl Day0App {
                     .child(
                         v_flex()
                             .size_full()
-                            .rounded(px(7.5))
+                            .rounded(px(7.0))
                             .bg(tile_surface)
                             .border_1()
                             .border_color(pal.border.alpha(0.65))
-                            .p(px(6.0))
+                            .p(px(5.5))
                             .justify_center()
-                            .gap(px(3.5))
-                            .child(div().w_full().h(px(4.0)).rounded(px(2.0)).bg(accent.alpha(0.55)))
-                            .child(div().w(px(52.0)).h(px(3.5)).rounded(px(2.0)).bg(pal.grid_line))
-                            .child(div().w(px(40.0)).h(px(3.5)).rounded(px(2.0)).bg(pal.grid_line)),
+                            .gap(px(3.0))
+                            .child(div().w_full().h(px(3.5)).rounded(px(2.0)).bg(accent.alpha(0.55)))
+                            .child(div().w(px(44.0)).h(px(3.0)).rounded(px(2.0)).bg(pal.grid_line))
+                            .child(div().w(px(34.0)).h(px(3.0)).rounded(px(2.0)).bg(pal.grid_line)),
                     ),
             )
             .child(
@@ -2294,9 +3855,93 @@ impl Day0App {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn ob_demo_card(
+        &self,
+        card_idx: usize,
+        title: &'static str,
+        key_badge: &'static str,
+        ripple_color: Hsla,
+        dark: bool,
+        card_surface: Hsla,
+        tile_surface: Hsla,
+        pal: Day0Palette,
+        visual: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .id(("ob-demo-card", card_idx))
+            .flex_1()
+            .p_3()
+            .rounded(px(15.0))
+            .bg(card_surface)
+            .border_1()
+            .border_color(if dark {
+                gpui::white().alpha(0.11)
+            } else {
+                pal.border.alpha(0.85)
+            })
+            .hover(|s| s.border_color(ripple_color.alpha(0.55)))
+            .shadow_lg()
+            .gap_2p5()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.onboarding_preview_anim
+                    .replay_card(card_idx, ripple_color);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(88.0))
+                    .rounded(px(10.0))
+                    .bg(tile_surface)
+                    .border_1()
+                    .border_color(pal.grid_line)
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(visual),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(pal.text_primary)
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(tile_surface)
+                            .border_1()
+                            .border_color(pal.border.alpha(0.7))
+                            .text_size(px(10.0))
+                            .font_medium()
+                            .text_color(pal.text_secondary)
+                            .child(key_badge),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_onboarding_gestures(
         &self,
         elapsed: Option<f32>,
+        time_s: f32,
+        card_origins: [f32; 8],
         reduce: bool,
         dark: bool,
         accent: Hsla,
@@ -2310,245 +3955,197 @@ impl Day0App {
         let (g_y, g_o) = cascade_in(elapsed, 1, 0.045, 12.0, reduce);
         let (f_y, f_o) = cascade_in(elapsed, 2, 0.045, 8.0, reduce);
 
-        let amber = pal.card_styled(CalendarColor::Amber, dark, CardStyle::Solid);
-        let emerald = pal.card_styled(CalendarColor::Mint, dark, CardStyle::Solid);
-        let indigo = pal.card_styled(CalendarColor::Lavender, dark, CardStyle::Solid);
+        let t0 = if reduce { 1.8 } else { (time_s - card_origins[0]).max(0.0) };
+        let t1 = if reduce { 2.5 } else { (time_s - card_origins[1]).max(0.0) };
+        let t2 = if reduce { 2.1 } else { (time_s - card_origins[2]).max(0.0) };
+        let t3 = if reduce { 2.2 } else { (time_s - card_origins[3]).max(0.0) };
 
-        let feature_card = |title: &'static str, key_badge: &'static str, visual: AnyElement| {
-            v_flex()
-                .flex_1()
-                .p_3p5()
-                .rounded(px(15.0))
-                .bg(card_surface)
-                .border_1()
-                .border_color(if dark {
-                    gpui::white().alpha(0.11)
-                } else {
-                    pal.border.alpha(0.85)
-                })
-                .shadow_lg()
-                .gap_3()
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(64.0))
-                        .rounded(px(10.0))
-                        .bg(tile_surface)
-                        .border_1()
-                        .border_color(pal.grid_line)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(visual),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(pal.text_primary)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(tile_surface)
-                                .border_1()
-                                .border_color(pal.border.alpha(0.7))
-                                .text_size(px(10.5))
-                                .font_medium()
-                                .text_color(pal.text_secondary)
-                                .child(key_badge),
-                        ),
-                )
+        let amber = pal.card_styled(CalendarColor::Amber, dark, CardStyle::Solid).bg;
+        let emerald = pal.card_styled(CalendarColor::Mint, dark, CardStyle::Solid).bg;
+        let lav = pal.card_styled(CalendarColor::Lavender, dark, CardStyle::Solid).bg;
+
+        // 剧场 1：拖拉新建 + 液态时间胶囊
+        let vis_drag = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_demo_drag_create(bounds, t0, dark, pal, window);
+            },
+        )
+        .size_full()
+        .into_any_element();
+
+        // 剧场 2：自然语言打字机 + 语义令牌芯片弹入 + 自动排程槽位
+        let nl_cycle = (t1 % 4.0) / 4.0;
+        let full_chars: Vec<char> = txt.ob_feat_nl_sample.chars().collect();
+        let typed_count = if nl_cycle < 0.45 {
+            ((nl_cycle / 0.45) * full_chars.len() as f32).ceil() as usize
+        } else {
+            full_chars.len()
         };
+        let typed_str: String = full_chars.into_iter().take(typed_count).collect();
+        let caret_on = !reduce && ((t1 * 3.2).sin() > 0.0) && nl_cycle < 0.62;
+        let tok1_o = smoothstep(0.42, 0.52, nl_cycle);
+        let tok2_o = smoothstep(0.50, 0.60, nl_cycle);
+        let tok3_o = smoothstep(0.58, 0.68, nl_cycle);
+        let chip_sky = pal.card_styled(CalendarColor::Sky, dark, CardStyle::Classic);
+        let chip_amber = pal.card_styled(CalendarColor::Amber, dark, CardStyle::Classic);
+        let chip_mint = pal.card_styled(CalendarColor::Mint, dark, CardStyle::Classic);
 
-        let vis_drag = h_flex()
-            .items_end()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .px(px(7.0))
-                    .h(px(18.0))
-                    .rounded(px(999.0))
-                    .bg(amber.bg)
-                    .flex()
-                    .items_center()
-                    .text_size(px(10.0))
-                    .font_bold()
-                    .text_color(amber.title)
-                    .child("6:15"),
-            )
-            .child(
-                v_flex()
-                    .w(px(106.0))
-                    .h(px(40.0))
-                    .rounded(px(7.0))
-                    .bg(amber.bg)
-                    .p(px(6.0))
-                    .justify_between()
-                    .child(
-                        div()
-                            .w(px(52.0))
-                            .h(px(5.0))
-                            .rounded(px(99.0))
-                            .bg(amber.title.alpha(0.75)),
-                    )
-                    .child(
-                        h_flex().justify_end().child(
-                            div()
-                                .px(px(5.0))
-                                .h(px(13.0))
-                                .rounded(px(999.0))
-                                .bg(amber.title.alpha(0.16))
-                                .flex()
-                                .items_center()
-                                .text_size(px(9.0))
-                                .font_semibold()
-                                .text_color(amber.title)
-                                .child("2h"),
-                        ),
-                    ),
-            )
-            .into_any_element();
-
-        let vis_nl = h_flex()
-            .px_2p5()
-            .h(px(30.0))
-            .rounded(px(999.0))
-            .bg(pal.bg_pill)
-            .border_1()
-            .border_color(accent.alpha(0.45))
+        let vis_nl = v_flex()
+            .w_full()
+            .px_3()
+            .gap_2()
             .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .rounded(px(999.0))
-                    .bg(accent)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(IconName::Sparkles)
-                            .size(px(10.0))
-                            .text_color(gpui::white()),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_medium()
-                    .text_color(pal.text_primary)
-                    .child(txt.ob_feat_nl_sample),
-            )
-            .into_any_element();
-
-        let vis_resize = v_flex()
-            .w(px(124.0))
-            .h(px(42.0))
-            .rounded(px(7.0))
-            .bg(emerald.bg)
-            .px(px(7.0))
-            .py(px(5.0))
-            .justify_between()
+            .justify_center()
             .child(
                 h_flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        Icon::new(IconName::Dumbbell)
-                            .size(px(10.5))
-                            .text_color(emerald.title),
-                    )
-                    .child(
-                        div()
-                            .w(px(56.0))
-                            .h(px(5.0))
-                            .rounded(px(99.0))
-                            .bg(emerald.title.alpha(0.75)),
-                    ),
-            )
-            .child(
-                h_flex().w_full().justify_center().child(
-                    div()
-                        .w(px(24.0))
-                        .h(px(3.0))
-                        .rounded(px(999.0))
-                        .bg(emerald.title.alpha(0.42)),
-                ),
-            )
-            .into_any_element();
-
-        let vis_focus = h_flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(9.0))
-                    .bg(pal.bg_pill)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(IconName::Eye)
-                            .size(px(14.0))
-                            .text_color(pal.text_primary),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .h(px(30.0))
-                    .px_2p5()
-                    .rounded(px(9.0))
-                    .bg(indigo.bg)
+                    .w_full()
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(px(999.0))
+                    .bg(pal.bg_window)
+                    .border_1()
+                    .border_color(accent.alpha(0.50))
                     .items_center()
                     .gap(px(5.0))
                     .child(
-                        Icon::new(IconName::ListTodo)
-                            .size(px(13.0))
-                            .text_color(indigo.title),
+                        div()
+                            .w(px(17.0))
+                            .h(px(17.0))
+                            .rounded(px(999.0))
+                            .bg(accent)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::CalendarPlus)
+                                    .size(px(9.5))
+                                    .text_color(gpui::white()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_medium()
+                                    .text_color(pal.text_primary)
+                                    .truncate()
+                                    .child(typed_str),
+                            )
+                            .when(caret_on, |r| {
+                                r.child(
+                                    div()
+                                        .ml(px(1.0))
+                                        .w(px(1.5))
+                                        .h(px(11.0))
+                                        .rounded(px(1.0))
+                                        .bg(accent),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .relative()
+                            .top(px((1.0 - tok1_o) * 6.0))
+                            .opacity(tok1_o)
+                            .px_2()
+                            .h(px(19.0))
+                            .rounded(px(6.0))
+                            .bg(chip_sky.bg)
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .font_medium()
+                            .text_color(chip_sky.title)
+                            .child(txt.ob_feat_nl_tok_day),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .font_bold()
-                            .text_color(indigo.title)
-                            .child("3"),
+                            .relative()
+                            .top(px((1.0 - tok2_o) * 6.0))
+                            .opacity(tok2_o)
+                            .px_2()
+                            .h(px(19.0))
+                            .rounded(px(6.0))
+                            .bg(chip_amber.bg)
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .font_semibold()
+                            .text_color(chip_amber.title)
+                            .child("15:00"),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .top(px((1.0 - tok3_o) * 6.0))
+                            .opacity(tok3_o)
+                            .px_2()
+                            .h(px(19.0))
+                            .rounded(px(6.0))
+                            .bg(chip_mint.bg)
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .font_medium()
+                            .text_color(chip_mint.title)
+                            .child(txt.ob_feat_nl_tok_place),
                     ),
             )
             .into_any_element();
 
+        // 剧场 3：出行准备条 + 5 分钟边缘调时
+        let vis_resize = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_demo_prep_resize(bounds, t2, dark, pal, window);
+            },
+        )
+        .size_full()
+        .into_any_element();
+
+        // 剧场 4：待办双向拖拽 + 聚光灯定位
+        let vis_focus = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_demo_todo_spotlight(bounds, t3, dark, pal, window);
+            },
+        )
+        .size_full()
+        .into_any_element();
+
         v_flex()
             .items_center()
-            .gap_4()
+            .gap_3p5()
             .child(
                 v_flex()
                     .relative()
                     .top(px(h_y))
                     .opacity(h_o)
                     .items_center()
-                    .gap_2p5()
+                    .gap_2()
                     .child(
                         div()
-                            .w(px(40.0))
-                            .h(px(40.0))
+                            .w(px(38.0))
+                            .h(px(38.0))
                             .rounded(px(10.0))
                             .shadow_md()
-                            .child(img(APP_ICON_ASSET).w(px(40.0)).h(px(40.0))),
+                            .child(img(APP_ICON_ASSET).w(px(38.0)).h(px(38.0))),
                     )
                     .child(
                         div()
-                            .text_size(px(22.0))
+                            .text_size(px(21.0))
                             .font_bold()
                             .text_color(pal.text_primary)
                             .child(txt.ob_gestures_title),
@@ -2559,37 +4156,238 @@ impl Day0App {
                     .relative()
                     .top(px(g_y))
                     .opacity(g_o)
-                    .w(px(560.0))
+                    .w(px(580.0))
                     .gap_3()
                     .child(
                         h_flex()
                             .w_full()
                             .gap_3()
-                            .child(feature_card(
+                            .child(self.ob_demo_card(
+                                0,
                                 txt.ob_feat_drag,
                                 txt.ob_feat_drag_key,
+                                amber,
+                                dark,
+                                card_surface,
+                                tile_surface,
+                                pal,
                                 vis_drag,
+                                cx,
                             ))
-                            .child(feature_card(txt.ob_feat_nl, "Ctrl+K", vis_nl)),
+                            .child(self.ob_demo_card(
+                                1,
+                                txt.ob_feat_nl,
+                                "Ctrl+K",
+                                accent,
+                                dark,
+                                card_surface,
+                                tile_surface,
+                                pal,
+                                vis_nl,
+                                cx,
+                            )),
                     )
                     .child(
                         h_flex()
                             .w_full()
                             .gap_3()
-                            .child(feature_card(
+                            .child(self.ob_demo_card(
+                                2,
                                 txt.ob_feat_resize,
                                 txt.ob_feat_resize_key,
+                                emerald,
+                                dark,
+                                card_surface,
+                                tile_surface,
+                                pal,
                                 vis_resize,
+                                cx,
                             ))
-                            .child(feature_card(
+                            .child(self.ob_demo_card(
+                                3,
                                 txt.ob_feat_focus,
                                 txt.ob_feat_focus_key,
+                                lav,
+                                dark,
+                                card_surface,
+                                tile_surface,
+                                pal,
                                 vis_focus,
+                                cx,
                             )),
                     ),
             )
             .child(self.render_onboarding_nav(
                 2,
+                f_y,
+                f_o,
+                accent,
+                card_surface,
+                txt.ob_continue,
+                pal,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_onboarding_workflow(
+        &self,
+        elapsed: Option<f32>,
+        time_s: f32,
+        card_origins: [f32; 8],
+        reduce: bool,
+        dark: bool,
+        accent: Hsla,
+        card_surface: Hsla,
+        tile_surface: Hsla,
+        txt: UiText,
+        pal: Day0Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (h_y, h_o) = cascade_in(elapsed, 0, 0.035, 10.0, reduce);
+        let (g_y, g_o) = cascade_in(elapsed, 1, 0.045, 12.0, reduce);
+        let (f_y, f_o) = cascade_in(elapsed, 2, 0.045, 8.0, reduce);
+
+        let t4 = if reduce { 1.4 } else { (time_s - card_origins[4]).max(0.0) };
+        let t5 = if reduce { 2.2 } else { (time_s - card_origins[5]).max(0.0) };
+        let t6 = if reduce { 1.6 } else { (time_s - card_origins[6]).max(0.0) };
+        let t7 = if reduce { 2.0 } else { (time_s - card_origins[7]).max(0.0) };
+
+        let sky = pal.card_styled(CalendarColor::Sky, dark, CardStyle::Solid).bg;
+        let amber = pal.card_styled(CalendarColor::Amber, dark, CardStyle::Solid).bg;
+        let mint = pal.card_styled(CalendarColor::Mint, dark, CardStyle::Solid).bg;
+
+        let vis_glide = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_demo_conveyor_zoom(bounds, t4, dark, pal, window);
+            },
+        )
+        .size_full()
+        .into_any_element();
+
+        let vis_month = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_demo_month_weather(bounds, t5, dark, pal, window);
+            },
+        )
+        .size_full()
+        .into_any_element();
+
+        let vis_sync = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_demo_sync_backup(bounds, t6, dark, pal, window);
+            },
+        )
+        .size_full()
+        .into_any_element();
+
+        let vis_compare = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_demo_focus_compare(bounds, t7, dark, pal, window);
+            },
+        )
+        .size_full()
+        .into_any_element();
+
+        v_flex()
+            .items_center()
+            .gap_3p5()
+            .child(
+                v_flex()
+                    .relative()
+                    .top(px(h_y))
+                    .opacity(h_o)
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(38.0))
+                            .h(px(38.0))
+                            .rounded(px(10.0))
+                            .shadow_md()
+                            .child(img(APP_ICON_ASSET).w(px(38.0)).h(px(38.0))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(21.0))
+                            .font_bold()
+                            .text_color(pal.text_primary)
+                            .child(txt.ob_workflow_title),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .relative()
+                    .top(px(g_y))
+                    .opacity(g_o)
+                    .w(px(580.0))
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .child(self.ob_demo_card(
+                                4,
+                                txt.ob_feat_glide,
+                                txt.ob_feat_glide_key,
+                                sky,
+                                dark,
+                                card_surface,
+                                tile_surface,
+                                pal,
+                                vis_glide,
+                                cx,
+                            ))
+                            .child(self.ob_demo_card(
+                                5,
+                                txt.ob_feat_month,
+                                txt.ob_feat_month_key,
+                                amber,
+                                dark,
+                                card_surface,
+                                tile_surface,
+                                pal,
+                                vis_month,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .child(self.ob_demo_card(
+                                6,
+                                txt.ob_feat_sync,
+                                txt.ob_feat_sync_key,
+                                mint,
+                                dark,
+                                card_surface,
+                                tile_surface,
+                                pal,
+                                vis_sync,
+                                cx,
+                            ))
+                            .child(self.ob_demo_card(
+                                7,
+                                txt.ob_feat_compare,
+                                txt.ob_feat_compare_key,
+                                accent,
+                                dark,
+                                card_surface,
+                                tile_surface,
+                                pal,
+                                vis_compare,
+                                cx,
+                            )),
+                    ),
+            )
+            .child(self.render_onboarding_nav(
+                3,
                 f_y,
                 f_o,
                 accent,
@@ -2613,6 +4411,7 @@ impl Day0App {
         pal: Day0Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let is_last = step + 1 >= ONBOARDING_STEP_COUNT;
         h_flex()
             .relative()
             .top(px(dy))
@@ -2660,7 +4459,7 @@ impl Day0App {
                     .font_semibold()
                     .text_color(gpui::white())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if step < 2 {
+                        if !is_last {
                             this.set_onboarding_step(step + 1, cx);
                         } else {
                             this.finish_onboarding(cx);

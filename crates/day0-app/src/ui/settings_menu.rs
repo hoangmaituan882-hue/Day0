@@ -13,6 +13,9 @@ use day0_core::model::AppLang;
 
 use crate::palette::Day0Palette;
 use crate::ui::app::Day0App;
+use crate::ui::glass::{
+    glass_capsule_shadows, glass_panel_shadows, render_glass_ambient_layer, render_glass_top_rim,
+};
 use crate::ui::i18n::UiText;
 use crate::ui::motion::{
     GLOBE_SPIN_SECS, LAND_AWAY, LAND_STAY, LAND_WAIT, SPRING_CONTROL, SPRING_OVER, SPRING_REEL,
@@ -660,18 +663,39 @@ impl Day0App {
             window.request_animation_frame();
         }
 
+        let is_glass = self.is_glass();
+        let g = pal.glass(self.prefs.dark_mode);
+        let btn_size = if is_glass { 31.0 } else { 28.0 };
+        let btn_bg = if is_glass {
+            if self.settings_open {
+                g.pill_track
+            } else {
+                g.button_bg
+            }
+        } else if self.settings_open {
+            pal.bg_pill
+        } else {
+            gpui::transparent_black()
+        };
+        let btn_hover = if is_glass {
+            g.button_hover
+        } else {
+            pal.bg_hover
+        };
+
         div()
             .id("toggle-settings-menu")
             .relative()
-            .w(px(28.0))
-            .h(px(28.0))
+            .w(px(btn_size))
+            .h(px(btn_size))
             .rounded(px(999.0))
-            .bg(if self.settings_open {
-                pal.bg_pill
-            } else {
-                gpui::transparent_black()
+            .bg(btn_bg)
+            .when(is_glass, |el| {
+                el.border_1()
+                    .border_color(g.border)
+                    .shadow(glass_capsule_shadows(&g))
             })
-            .hover(|s| s.bg(pal.bg_hover))
+            .hover(move |s| s.bg(btn_hover))
             .cursor_pointer()
             .occlude()
             .flex()
@@ -803,23 +827,38 @@ impl Day0App {
             cx,
         );
 
-        let card_bg = if dark { rgb(0x141414).into() } else { pal.bg_elevated };
-        let tint_bg: Hsla = if dark {
+        let is_glass = self.is_glass();
+        let g = pal.glass(dark);
+        let card_bg = if is_glass {
+            g.popover_bg
+        } else if dark {
+            rgb(0x141414).into()
+        } else {
+            pal.bg_elevated
+        };
+        let tint_bg: Hsla = if is_glass {
+            g.row_hover
+        } else if dark {
             gpui::white().alpha(0.07)
         } else {
             gpui::black().alpha(0.055)
         };
-        let solid_pill: Hsla = if dark {
+        let solid_pill: Hsla = if is_glass {
+            g.button_bg
+        } else if dark {
             rgb(0x242424).into()
         } else {
             rgb(0xf2f2f2).into()
         };
-        let thumb_bg: Hsla = if dark {
+        let thumb_bg: Hsla = if is_glass {
+            g.pill_thumb
+        } else if dark {
             gpui::white().alpha(0.16)
         } else {
             gpui::white().into()
         };
 
+        let is_open = self.settings_open;
         let slide_y = if reduce {
             0.0
         } else {
@@ -827,25 +866,37 @@ impl Day0App {
         };
         let nudge_y = card_nudge_y(elapsed, 1.0, reduce);
         let card_opacity = if reduce {
-            1.0
+            if is_open { 1.0 } else { 0.0 }
         } else {
-            open_t.clamp(0.12, 1.0)
+            smoothstep(0.0, 0.85, open_t.clamp(0.0, 1.0))
         };
 
         let show_land = !reduce && elapsed.is_some_and(|e| e < total_anim);
         let land_elapsed = elapsed.unwrap_or(99.0);
         let globe_deg = globe_turn_deg(elapsed, reduce);
 
-        let win_w = f32::from(window.viewport_size().width).max(600.0);
+        let win_size = window.viewport_size();
+        let win_w = f32::from(win_size.width).max(600.0);
+        let win_h = f32::from(win_size.height).max(460.0);
+        let est_menu_h = 290.0
+            + if self.shortcuts_expanded { 196.0 } else { 0.0 }
+            + if self.lang_reel_open { 44.0 } else { 0.0 };
+        let max_top = (win_h - est_menu_h - 12.0).max(46.0);
         let btn_bounds = self.settings_btn_bounds.get();
         let btn_w = f32::from(btn_bounds.size.width);
         let (card_left, card_top) = if btn_w > 1.0 {
             let right_edge = f32::from(btn_bounds.origin.x + btn_bounds.size.width);
             let left = (right_edge - MENU_W).clamp(12.0, (win_w - MENU_W - 12.0).max(12.0));
-            let top = f32::from(btn_bounds.origin.y + btn_bounds.size.height) + 8.0;
-            (left, top)
+            let raw_top = f32::from(btn_bounds.origin.y + btn_bounds.size.height) + 8.0;
+            (left, raw_top.clamp(46.0, max_top))
         } else {
-            ((win_w - MENU_W - 144.0).max(12.0), 40.0)
+            let left = if is_glass {
+                (win_w - MENU_W - 118.0).max(12.0)
+            } else {
+                (win_w - MENU_W - 144.0).max(12.0)
+            };
+            let raw_top: f32 = if is_glass { 52.0 } else { 40.0 };
+            (left, raw_top.clamp(46.0, max_top))
         };
 
         let row_y = |from_bottom: usize| row_wave_y(elapsed, from_bottom, reduce);
@@ -854,13 +905,14 @@ impl Day0App {
             .id("settings-menu-backdrop")
             .absolute()
             .inset_0()
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.close_settings_menu(window, cx);
-                }),
-            )
+            .when(is_open, |el| {
+                el.occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_settings_menu(window, cx);
+                    }),
+                )
+            })
             .child(
                 div()
                     .id("settings-menu-card")
@@ -872,24 +924,43 @@ impl Day0App {
                     .rounded(px(18.0))
                     .bg(card_bg)
                     .border_1()
-                    .border_color(if dark {
+                    .border_color(if is_glass {
+                        g.border
+                    } else if dark {
                         gpui::white().alpha(0.13)
                     } else {
                         gpui::black().alpha(0.10)
                     })
-                    .shadow_xl()
+                    .when(is_glass, |el| {
+                        el.shadow(glass_panel_shadows(&g)).child(
+                            render_glass_ambient_layer(
+                                card_left,
+                                card_top,
+                                MENU_W,
+                                est_menu_h,
+                                18.0,
+                                38.0,
+                                if dark { 0.30 } else { 0.34 },
+                                &self.glass_blobs.borrow(),
+                                reduce,
+                            ),
+                        )
+                        .child(render_glass_top_rim(12.0, g.rim_light))
+                    })
+                    .when(!is_glass, |el| el.shadow_xl())
                     .opacity(card_opacity)
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            if this.lang_reel_open {
-                                this.lang_reel_open = false;
-                                cx.notify();
-                            }
-                        }),
-                    )
+                    .when(is_open, |el| {
+                        el.occlude().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if this.lang_reel_open {
+                                    this.lang_reel_open = false;
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                    })
                     // 方案 B：上半区背景层极简国家剪影彩蛋（仅切换语言后 1.8s 浮现再退回分割线下）
                     .when(show_land, |el| {
                         el.child(
@@ -1379,8 +1450,12 @@ impl Day0App {
         let collapsed_shift = 14.0 - (active_idx as f32 * REEL_ROW_H + REEL_ROW_H * 0.5 + REEL_PAD);
         let list_y = collapsed_shift * (1.0 - t);
 
+        let is_glass = self.is_glass();
+        let g = pal.glass(dark);
         let reel_bg: Hsla = if t > 0.35 {
-            if dark {
+            if is_glass {
+                g.popover_bg
+            } else if dark {
                 rgb(0x1c1c1c).into()
             } else {
                 gpui::white().into()

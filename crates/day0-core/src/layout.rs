@@ -1,7 +1,7 @@
-use chrono::NaiveDate;
+use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{CalendarColor, CalendarEvent};
+use crate::model::{CalendarColor, CalendarEvent, MAX_DAY_END_MINS, MonthSortOrder};
 
 /// 跨天全天通栏条目的布局几何。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +11,10 @@ pub struct AllDaySpan {
     pub color: CalendarColor,
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
+    pub solid_accent: bool,
+    #[serde(default)]
+    pub striped: bool,
     pub col_start: usize,
     pub col_span: usize,
     pub lane: usize,
@@ -82,6 +86,8 @@ pub fn layout_all_day(events: &[CalendarEvent], days: &[NaiveDate]) -> (Vec<AllD
                         title: ev.title.clone(),
                         color: ev.color,
                         icon: ev.icon.clone(),
+                        solid_accent: ev.solid_accent,
+                        striped: ev.striped,
                         col_start: idx,
                         col_span: 1,
                         lane: 0,
@@ -108,6 +114,8 @@ pub fn layout_all_day(events: &[CalendarEvent], days: &[NaiveDate]) -> (Vec<AllD
             title: ev.title.clone(),
             color: ev.color,
             icon: ev.icon.clone(),
+            solid_accent: ev.solid_accent,
+            striped: ev.striped,
             col_start,
             col_span: col_end.saturating_sub(col_start) + 1,
             lane: 0,
@@ -146,97 +154,145 @@ pub fn layout_all_day(events: &[CalendarEvent], days: &[NaiveDate]) -> (Vec<AllD
     (raw, lane_ends.len())
 }
 
-/// 计算单日 `day` 的所有定时日程块（含重复展开、隐私折叠汇总块与重叠自动分列）。
+/// 计算单日 `day` 的所有定时日程块（标准 24 小时视图，向后兼容）。
 pub fn layout_day_timed(
     events: &[CalendarEvent],
     day: NaiveDate,
     focus_mask: bool,
 ) -> Vec<PlacedGridBlock> {
-    let mut day_events: Vec<CalendarEvent> = events
-        .iter()
-        .filter(|ev| !ev.all_day && ev.recurrence.matches_day(ev.start_date, day))
-        .cloned()
-        .collect();
+    layout_day_timed_ext(events, day, focus_mask, DAY_MINUTES)
+}
+
+/// 计算单日 `day` 的所有定时日程块（支持 `day_end_mins` 深夜延展至 `25:00..28:00`）：
+/// - 若跨午夜事件结束时间 `<= day_end_mins`，完整显示在开始日同一天，不拆到次日；
+/// - 若超过 `day_end_mins`（例如关闭延展 `24:00` 或通宵活动），按午夜切分到当日与次日 0:00 起。
+pub fn layout_day_timed_ext(
+    events: &[CalendarEvent],
+    day: NaiveDate,
+    focus_mask: bool,
+    day_end_mins: u16,
+) -> Vec<PlacedGridBlock> {
+    let limit = day_end_mins.clamp(DAY_MINUTES, MAX_DAY_END_MINS);
+    let prev_day = day - Duration::days(1);
+
+    let mut day_events: Vec<(CalendarEvent, u16, u16)> = Vec::new();
+    for ev in events {
+        if ev.all_day {
+            continue;
+        }
+        let eff_end = ev.effective_end_min();
+        if ev.recurrence.matches_day(ev.start_date, day) {
+            let disp_end = if eff_end <= limit {
+                eff_end
+            } else {
+                DAY_MINUTES.max(ev.start_min.saturating_add(15))
+            };
+            day_events.push((ev.clone(), ev.start_min, disp_end));
+        }
+        // 前一日跨午夜且超出单日结束上限的事件：在当日 0:00 起渲染剩余尾段
+        if eff_end > limit && ev.recurrence.matches_day(ev.start_date, prev_day) {
+            let tail_end = eff_end.saturating_sub(DAY_MINUTES).clamp(15, DAY_MINUTES);
+            day_events.push((ev.clone(), 0, tail_end));
+        }
+    }
 
     day_events.sort_by(|a, b| {
-        a.start_min
-            .cmp(&b.start_min)
-            .then_with(|| b.end_min.cmp(&a.end_min))
-            .then_with(|| a.title.cmp(&b.title))
+        a.1.cmp(&b.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.title.cmp(&b.0.title))
     });
 
-    // 当开启「聚焦/折叠次要事件」时，将连续或重叠的 secondary 事件聚合成灰色忙碌汇总块（类似参考图 29 Tue 的 `2 events · 9:30 - 12:00`）
+    // 当开启「聚焦/折叠次要事件」时，将连续或重叠的 secondary 事件聚合成灰色忙碌汇总块
     let mut blocks: Vec<PlacedGridBlock> = Vec::new();
     if focus_mask {
-        let mut secondary_bucket: Vec<CalendarEvent> = Vec::new();
-        for ev in day_events {
+        let mut secondary_bucket: Vec<(CalendarEvent, u16, u16)> = Vec::new();
+        for (ev, s, e) in day_events {
             if ev.secondary {
-                secondary_bucket.push(ev);
+                secondary_bucket.push((ev, s, e));
             } else {
                 blocks.push(PlacedGridBlock {
-                    start_min: ev.start_min,
-                    end_min: ev.end_min.max(ev.start_min + 15),
+                    start_min: s,
+                    end_min: e.max(s + 15),
                     kind: GridBlockKind::Event { event: ev },
                     sub_col: 0,
                     sub_cols: 1,
                 });
             }
         }
-        // 将时间接近（间隔 <= 30 分钟）的次要事件合并为灰色折叠块
-        let mut group: Vec<CalendarEvent> = Vec::new();
-        let mut group_end = 0u16;
-        let flush_group = |grp: &mut Vec<CalendarEvent>, out: &mut Vec<PlacedGridBlock>| {
-            if grp.is_empty() {
-                return;
-            }
-            if grp.len() == 1 {
-                let ev = grp.remove(0);
-                out.push(PlacedGridBlock {
-                    start_min: ev.start_min,
-                    end_min: ev.end_min.max(ev.start_min + 15),
-                    kind: GridBlockKind::Event { event: ev },
-                    sub_col: 0,
-                    sub_cols: 1,
-                });
+        // 按视觉起点（纳入准备/行程时间）排序，再合并间隔 <= 30 分钟的次要事件为灰色折叠块
+        secondary_bucket.sort_by(|a, b| {
+            let va = if a.1 == a.0.start_min {
+                a.1.saturating_sub(a.0.effective_prep_mins())
             } else {
-                let start_min = grp.iter().map(|e| e.start_min).min().unwrap_or(0);
-                let end_min = grp
-                    .iter()
-                    .map(|e| e.end_min.max(e.start_min + 15))
-                    .max()
-                    .unwrap_or(start_min + 30);
-                let count = grp.len();
-                grp.clear();
-                out.push(PlacedGridBlock {
-                    start_min,
-                    end_min,
-                    kind: GridBlockKind::Cluster { count },
-                    sub_col: 0,
-                    sub_cols: 1,
-                });
-            }
-        };
+                a.1
+            };
+            let vb = if b.1 == b.0.start_min {
+                b.1.saturating_sub(b.0.effective_prep_mins())
+            } else {
+                b.1
+            };
+            va.cmp(&vb).then_with(|| b.2.cmp(&a.2))
+        });
+        let mut group: Vec<(CalendarEvent, u16, u16)> = Vec::new();
+        let mut group_end = 0u16;
+        let flush_group =
+            |grp: &mut Vec<(CalendarEvent, u16, u16)>, out: &mut Vec<PlacedGridBlock>| {
+                if grp.is_empty() {
+                    return;
+                }
+                if grp.len() == 1 {
+                    let (ev, s, e) = grp.remove(0);
+                    out.push(PlacedGridBlock {
+                        start_min: s,
+                        end_min: e.max(s + 15),
+                        kind: GridBlockKind::Event { event: ev },
+                        sub_col: 0,
+                        sub_cols: 1,
+                    });
+                } else {
+                    let start_min = grp.iter().map(|(_, s, _)| *s).min().unwrap_or(0);
+                    let end_min = grp
+                        .iter()
+                        .map(|(_, s, e)| (*e).max(s + 15))
+                        .max()
+                        .unwrap_or(start_min + 30);
+                    let count = grp.len();
+                    grp.clear();
+                    out.push(PlacedGridBlock {
+                        start_min,
+                        end_min,
+                        kind: GridBlockKind::Cluster { count },
+                        sub_col: 0,
+                        sub_cols: 1,
+                    });
+                }
+            };
 
-        for ev in secondary_bucket {
+        for (ev, s, e) in secondary_bucket {
+            let v_start = if s == ev.start_min {
+                s.saturating_sub(ev.effective_prep_mins())
+            } else {
+                s
+            };
             if group.is_empty() {
-                group_end = ev.end_min.max(ev.start_min + 15);
-                group.push(ev);
-            } else if ev.start_min <= group_end.saturating_add(30) {
-                group_end = group_end.max(ev.end_min.max(ev.start_min + 15));
-                group.push(ev);
+                group_end = e.max(s + 15);
+                group.push((ev, s, e));
+            } else if v_start <= group_end.saturating_add(30) {
+                group_end = group_end.max(e.max(s + 15));
+                group.push((ev, s, e));
             } else {
                 flush_group(&mut group, &mut blocks);
-                group_end = ev.end_min.max(ev.start_min + 15);
-                group.push(ev);
+                group_end = e.max(s + 15);
+                group.push((ev, s, e));
             }
         }
         flush_group(&mut group, &mut blocks);
         blocks.sort_by(|a, b| a.start_min.cmp(&b.start_min).then_with(|| b.end_min.cmp(&a.end_min)));
     } else {
-        for ev in day_events {
+        for (ev, s, e) in day_events {
             blocks.push(PlacedGridBlock {
-                start_min: ev.start_min,
-                end_min: ev.end_min.max(ev.start_min + 15),
+                start_min: s,
+                end_min: e.max(s + 15),
                 kind: GridBlockKind::Event { event: ev },
                 sub_col: 0,
                 sub_cols: 1,
@@ -498,15 +554,31 @@ fn push_grouped_events(
     flush(&mut group, out);
 }
 
+/// 计算时间块用于重叠分列的视觉起点（包含附着于卡片上方的行程/准备时间，避免与前置日程遮挡）。
+#[inline]
+fn block_visual_start(blk: &PlacedGridBlock) -> u16 {
+    match &blk.kind {
+        GridBlockKind::Event { event } if blk.start_min == event.start_min => {
+            blk.start_min.saturating_sub(event.effective_prep_mins())
+        }
+        _ => blk.start_min,
+    }
+}
+
 /// 标准区间图连通分量分列算法：把重叠日程优雅拆成 2~N 个等宽子列（不遮挡、不浪费宽度）。
 fn assign_overlap_columns(blocks: &mut [PlacedGridBlock]) {
+    blocks.sort_by(|a, b| {
+        block_visual_start(a)
+            .cmp(&block_visual_start(b))
+            .then_with(|| b.end_min.cmp(&a.end_min))
+    });
     let n = blocks.len();
     let mut i = 0;
     while i < n {
         // 找到从 i 开始的连通重叠簇 [i..cluster_end)
         let mut cluster_end = i + 1;
         let mut max_end = blocks[i].end_min;
-        while cluster_end < n && blocks[cluster_end].start_min < max_end {
+        while cluster_end < n && block_visual_start(&blocks[cluster_end]) < max_end {
             max_end = max_end.max(blocks[cluster_end].end_min);
             cluster_end += 1;
         }
@@ -514,9 +586,10 @@ fn assign_overlap_columns(blocks: &mut [PlacedGridBlock]) {
         // 在簇内贪心分配最左空闲子列
         let mut col_ends: Vec<u16> = Vec::new();
         for blk in &mut blocks[i..cluster_end] {
+            let v_start = block_visual_start(blk);
             let mut placed = None;
             for (c_idx, c_end) in col_ends.iter_mut().enumerate() {
-                if *c_end <= blk.start_min {
+                if *c_end <= v_start {
                     *c_end = blk.end_min;
                     placed = Some(c_idx);
                     break;
@@ -545,28 +618,45 @@ pub const SNAP_FINE_MINS: u16 = 5;
 pub const MIN_EVENT_DURATION_MINS: u16 = 15;
 pub const DAY_MINUTES: u16 = 24 * 60;
 
-/// 按 `step`（默认 15 分钟，按住 Alt 为 5 分钟）四舍五入磁吸并钳制在 `[0, 1440]`。
-pub fn snap_minutes(raw_mins: f32, step: u16) -> u16 {
+/// 按 `step`（默认 15 分钟，按住 Alt 为 5 分钟）四舍五入磁吸并钳制在 `[0, max_mins]`。
+pub fn snap_minutes_max(raw_mins: f32, step: u16, max_mins: u16) -> u16 {
     let s = step.max(1) as f32;
+    let hi = max_mins.clamp(DAY_MINUTES, MAX_DAY_END_MINS) as f32;
     let snapped = (raw_mins / s).round() * s;
-    snapped.clamp(0.0, DAY_MINUTES as f32) as u16
+    snapped.clamp(0.0, hi) as u16
 }
 
-/// 将网格内容区局部 Y 像素转换为磁吸后的分钟数。
-pub fn y_to_minutes(local_y: f32, hour_height: f32, step: u16) -> u16 {
+/// 按 `step`（默认 15 分钟，按住 Alt 为 5 分钟）四舍五入磁吸并钳制在 `[0, 1440]`。
+pub fn snap_minutes(raw_mins: f32, step: u16) -> u16 {
+    snap_minutes_max(raw_mins, step, DAY_MINUTES)
+}
+
+/// 将网格内容区局部 Y 像素转换为磁吸后的分钟数（支持深夜延展上限 `max_mins`）。
+pub fn y_to_minutes_max(local_y: f32, hour_height: f32, step: u16, max_mins: u16) -> u16 {
     if hour_height <= 0.0 {
         return 0;
     }
     let raw = (local_y / hour_height) * 60.0;
-    snap_minutes(raw, step)
+    snap_minutes_max(raw, step, max_mins)
+}
+
+/// 将网格内容区局部 Y 像素转换为磁吸后的分钟数。
+pub fn y_to_minutes(local_y: f32, hour_height: f32, step: u16) -> u16 {
+    y_to_minutes_max(local_y, hour_height, step, DAY_MINUTES)
+}
+
+/// 将网格内容区局部 Y 像素转换为未磁吸的精确分钟数（支持深夜延展上限 `max_mins`）。
+pub fn y_to_exact_minutes_max(local_y: f32, hour_height: f32, max_mins: u16) -> f32 {
+    if hour_height <= 0.0 {
+        return 0.0;
+    }
+    let hi = max_mins.clamp(DAY_MINUTES, MAX_DAY_END_MINS) as f32;
+    ((local_y / hour_height) * 60.0).clamp(0.0, hi)
 }
 
 /// 将网格内容区局部 Y 像素转换为未磁吸的精确分钟数（用于计算抓取相对偏移）。
 pub fn y_to_exact_minutes(local_y: f32, hour_height: f32) -> f32 {
-    if hour_height <= 0.0 {
-        return 0.0;
-    }
-    ((local_y / hour_height) * 60.0).clamp(0.0, DAY_MINUTES as f32)
+    y_to_exact_minutes_max(local_y, hour_height, DAY_MINUTES)
 }
 
 /// 将多日容器局部 X 像素映射到可见列索引 `0..day_count`。
@@ -578,38 +668,75 @@ pub fn x_to_day_index(local_x: f32, total_width: f32, day_count: usize) -> usize
     ((ratio * day_count as f32).floor() as usize).min(day_count - 1)
 }
 
+/// 移动卡片时保持原始时长不变，在 `0:00` 与 `max_mins`（如次日 `+1:00`）边界优雅钳制，且开始时刻不晚于 `23:45`。
+pub fn clamp_move_range_max(
+    desired_start_min: i32,
+    duration: u16,
+    step: u16,
+    max_mins: u16,
+) -> (u16, u16) {
+    let hi = max_mins.clamp(DAY_MINUTES, MAX_DAY_END_MINS);
+    let dur = duration.clamp(MIN_EVENT_DURATION_MINS, hi);
+    let max_start = hi
+        .saturating_sub(dur)
+        .min(DAY_MINUTES.saturating_sub(MIN_EVENT_DURATION_MINS));
+    let snapped = snap_minutes_max(desired_start_min as f32, step, hi).min(max_start);
+    (snapped, (snapped + dur).min(hi))
+}
+
 /// 移动卡片时保持原始时长不变，在 0:00 与 24:00 边界优雅钳制。
 pub fn clamp_move_range(desired_start_min: i32, duration: u16, step: u16) -> (u16, u16) {
-    let dur = duration.clamp(MIN_EVENT_DURATION_MINS, DAY_MINUTES);
-    let max_start = DAY_MINUTES.saturating_sub(dur);
-    let snapped = snap_minutes(desired_start_min as f32, step).min(max_start);
-    (snapped, (snapped + dur).min(DAY_MINUTES))
+    clamp_move_range_max(desired_start_min, duration, step, DAY_MINUTES)
+}
+
+/// 拖拽底边调整结束时间（保持最小时长 15m，不超过 `max_mins`）。
+pub fn compute_resize_bottom_max(orig_start: u16, target_end_raw: u16, max_mins: u16) -> u16 {
+    let hi = max_mins.clamp(DAY_MINUTES, MAX_DAY_END_MINS);
+    let min_end = orig_start.saturating_add(MIN_EVENT_DURATION_MINS).min(hi);
+    target_end_raw.clamp(min_end, hi)
 }
 
 /// 拖拽底边调整结束时间（保持最小时长 15m，不超过 24:00）。
 pub fn compute_resize_bottom(orig_start: u16, target_end_raw: u16) -> u16 {
-    let min_end = orig_start.saturating_add(MIN_EVENT_DURATION_MINS).min(DAY_MINUTES);
-    target_end_raw.clamp(min_end, DAY_MINUTES)
+    compute_resize_bottom_max(orig_start, target_end_raw, DAY_MINUTES)
 }
 
 /// 拖拽顶边调整开始时间（保持最小时长 15m，不低于 0:00）。
 pub fn compute_resize_top(orig_end: u16, target_start_raw: u16) -> u16 {
-    let max_start = orig_end.saturating_sub(MIN_EVENT_DURATION_MINS);
+    let max_start = orig_end
+        .saturating_sub(MIN_EVENT_DURATION_MINS)
+        .min(DAY_MINUTES.saturating_sub(MIN_EVENT_DURATION_MINS));
     target_start_raw.min(max_start)
+}
+
+/// 空白时段按住拖拉创建（支持向下拉入次日深夜区间 `max_mins`）。
+pub fn compute_drag_create_range_max(
+    anchor_min: u16,
+    current_min: u16,
+    step: u16,
+    max_mins: u16,
+) -> (u16, u16) {
+    let hi = max_mins.clamp(DAY_MINUTES, MAX_DAY_END_MINS);
+    let min_dur = step.max(MIN_EVENT_DURATION_MINS);
+    if current_min >= anchor_min {
+        let start = anchor_min.min(
+            hi.saturating_sub(min_dur)
+                .min(DAY_MINUTES.saturating_sub(MIN_EVENT_DURATION_MINS)),
+        );
+        let end = current_min.max(start + min_dur).min(hi);
+        (start, end)
+    } else {
+        let end = anchor_min.clamp(min_dur, hi);
+        let start = current_min
+            .min(end.saturating_sub(min_dur))
+            .min(DAY_MINUTES.saturating_sub(MIN_EVENT_DURATION_MINS));
+        (start, end)
+    }
 }
 
 /// 空白时段按住拖拉创建：支持向下或向上双向拉框，最小生成 `step.max(15)` 分钟。
 pub fn compute_drag_create_range(anchor_min: u16, current_min: u16, step: u16) -> (u16, u16) {
-    let min_dur = step.max(MIN_EVENT_DURATION_MINS);
-    if current_min >= anchor_min {
-        let start = anchor_min.min(DAY_MINUTES.saturating_sub(min_dur));
-        let end = current_min.max(start + min_dur).min(DAY_MINUTES);
-        (start, end)
-    } else {
-        let end = anchor_min.clamp(min_dur, DAY_MINUTES);
-        let start = current_min.min(end.saturating_sub(min_dur));
-        (start, end)
-    }
+    compute_drag_create_range_max(anchor_min, current_min, step, DAY_MINUTES)
 }
 
 /// 拉伸全天通栏右边缘：结束日期不得早于起始日期。
@@ -646,6 +773,12 @@ mod tests {
             completed: false,
             secondary: false,
             icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: crate::model::PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
         }
     }
 
@@ -680,6 +813,37 @@ mod tests {
         assert_eq!(placed[1].sub_cols, 2);
         assert_ne!(placed[0].sub_col, placed[1].sub_col);
         assert_eq!(placed[2].sub_cols, 1);
+    }
+
+    #[test]
+    fn late_night_same_day_extension_merges_and_splits_cleanly() {
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        // 23:00 至次日 01:00（1380..1500）
+        let ev = sample_event("late", d1, d1, false, 23 * 60, 25 * 60, Recurrence::None);
+        let events = vec![ev];
+
+        // 开启「日终 +1:00 (25h)」：完整显示在 d1 同一天，d2 不重复出现
+        let d1_ext = layout_day_timed_ext(&events, d1, false, 25 * 60);
+        let d2_ext = layout_day_timed_ext(&events, d2, false, 25 * 60);
+        assert_eq!(d1_ext.len(), 1);
+        assert_eq!(d1_ext[0].start_min, 23 * 60);
+        assert_eq!(d1_ext[0].end_min, 25 * 60);
+        assert!(d2_ext.is_empty());
+
+        // 关闭延展「0:00 (24h)」：优雅拆分为 d1 23:00-24:00 与 d2 0:00-1:00
+        let d1_std = layout_day_timed_ext(&events, d1, false, 24 * 60);
+        let d2_std = layout_day_timed_ext(&events, d2, false, 24 * 60);
+        assert_eq!(d1_std.len(), 1);
+        assert_eq!(d1_std[0].start_min, 23 * 60);
+        assert_eq!(d1_std[0].end_min, 24 * 60);
+        assert_eq!(d2_std.len(), 1);
+        assert_eq!(d2_std[0].start_min, 0);
+        assert_eq!(d2_std[0].end_min, 60);
+
+        // 拖拽拉伸允许突破 24:00 到 +1:00
+        assert_eq!(compute_resize_bottom_max(23 * 60, 25 * 60, 25 * 60), 25 * 60);
+        assert_eq!(clamp_move_range_max(23 * 60, 120, 15, 25 * 60), (23 * 60, 25 * 60));
     }
 
     #[test]
@@ -752,5 +916,523 @@ mod tests {
             &narrow[0].kind,
             AdaptiveBlockKind::Cluster { count: 2, .. }
         ));
+    }
+
+    #[test]
+    fn month_grid_and_week_layout_handle_spans_and_focus_mask() {
+        let grid = month_grid_dates(2026, 12);
+        assert_eq!(grid.len() % 7, 0);
+        assert!(grid.len() >= 35);
+        assert_eq!(grid[0].weekday(), Weekday::Mon);
+        assert_eq!(grid.last().unwrap().weekday(), Weekday::Sun);
+
+        let w0: [NaiveDate; 7] = grid[0..7].try_into().unwrap();
+        let d_tue = w0[1];
+        let d_thu = w0[3];
+        let mut sec1 = sample_event("s1", d_tue, d_tue, false, 9 * 60, 10 * 60, Recurrence::None);
+        sec1.secondary = true;
+        let mut sec2 = sample_event("s2", d_tue, d_tue, false, 14 * 60, 15 * 60, Recurrence::None);
+        sec2.secondary = true;
+        let events = vec![
+            sample_event("trip", d_tue, d_thu, true, 0, 0, Recurrence::None),
+            sample_event("main", d_tue, d_tue, false, 11 * 60, 12 * 60, Recurrence::None),
+            sec1,
+            sec2,
+        ];
+
+        let week = layout_month_week(&events, w0, true);
+        assert_eq!(week.all_day_lanes, 1);
+        assert_eq!(week.all_day_spans.len(), 1);
+        assert_eq!(week.all_day_spans[0].col_start, 1);
+        assert_eq!(week.all_day_spans[0].col_span, 3);
+        // 1 主日程 + 1 次要折叠簇
+        assert_eq!(week.day_timed[1].len(), 2);
+        assert!(matches!(
+            &week.day_timed[1][0],
+            MonthTimedItem::SecondaryCluster { count: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn year_index_aggregates_bands_and_dots_fast() {
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let mut ev_band = sample_event("holiday", d1, d2, true, 0, 0, Recurrence::None);
+        ev_band.color = CalendarColor::Amber;
+        let mut ev_timed = sample_event("meet", d1, d1, false, 10 * 60, 11 * 60, Recurrence::None);
+        ev_timed.color = CalendarColor::Mint;
+        let mut ev_weekly = sample_event(
+            "standup",
+            NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            false,
+            9 * 60,
+            9 * 60 + 30,
+            Recurrence::Weekly,
+        );
+        ev_weekly.color = CalendarColor::Lavender;
+
+        let idx = build_year_index(2026, &[ev_band, ev_timed, ev_weekly], false);
+        assert_eq!(idx.months.len(), 12);
+        let dec = &idx.months[11];
+        assert_eq!(dec.month, 12);
+        assert_eq!(dec.days_in_month, 31);
+        let c23 = &dec.days[22];
+        let c24 = &dec.days[23];
+        let c25 = &dec.days[24];
+        assert!(c23.multi_day_band.is_some());
+        assert!(!c23.multi_day_band.as_ref().unwrap().continues_left);
+        assert!(c23.multi_day_band.as_ref().unwrap().continues_right);
+        assert!(c24.multi_day_band.as_ref().unwrap().continues_left);
+        assert!(c24.multi_day_band.as_ref().unwrap().continues_right);
+        assert!(c25.multi_day_band.as_ref().unwrap().continues_left);
+        assert!(!c25.multi_day_band.as_ref().unwrap().continues_right);
+        assert!(c23.dots.contains(&CalendarColor::Mint));
+        // Dec 7, 14, 21, 28 should have the weekly event
+        assert!(dec.days[6].dots.contains(&CalendarColor::Lavender));
+        assert!(dec.days[27].dots.contains(&CalendarColor::Lavender));
+    }
+
+    #[test]
+    fn focus_mask_groups_using_prep_time_and_events_for_day_sorted() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let mut s1 = sample_event("s1", d, d, false, 9 * 60, 10 * 60, Recurrence::None);
+        s1.secondary = true;
+        let mut s2 = sample_event("s2", d, d, false, 11 * 60, 12 * 60, Recurrence::None);
+        s2.secondary = true;
+        s2.prep_mins = 45;
+        s2.prep_kind = crate::model::PrepKind::Drive;
+        // s1 ends 10:00, s2 starts 11:00 (gap 60m > 30m), but prep starts 10:15 (gap 15m <= 30m)
+        let blocks = layout_day_timed_ext(&[s1.clone(), s2.clone()], d, true, 24 * 60);
+        assert_eq!(blocks.len(), 1);
+        assert!(matches!(blocks[0].kind, GridBlockKind::Cluster { count: 2 }));
+
+        let mut all_day = sample_event("ad", d, d, true, 0, 0, Recurrence::None);
+        all_day.title = "全天".into();
+        let mut b = sample_event("b", d, d, false, 8 * 60, 9 * 60, Recurrence::None);
+        b.title = "Zulu".into();
+        let mut a = sample_event("a", d, d, false, 10 * 60, 11 * 60, Recurrence::None);
+        a.title = "Alpha".into();
+        let sorted = events_for_day_sorted(&[b, a, all_day], d, MonthSortOrder::Title);
+        assert_eq!(sorted[0].id, "ad");
+        assert_eq!(sorted[1].id, "a");
+        assert_eq!(sorted[2].id, "b");
+    }
+}
+
+// ───────────────────────── 月视图与年视图核心布局与预聚合 ─────────────────────────
+
+/// 月视图单元格内的定时条目（单条日程或隐私模式下折叠后的次要簇）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum MonthTimedItem {
+    Event(CalendarEvent),
+    SecondaryCluster {
+        count: usize,
+        start_min: u16,
+        end_min: u16,
+    },
+}
+
+/// 月视图单周行（7 列）布局结果：顶部连贯跨天全天通道 + 每日有序定时日程列表。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MonthWeekLayout {
+    pub days: [NaiveDate; 7],
+    pub all_day_spans: Vec<AllDaySpan>,
+    pub all_day_lanes: usize,
+    pub day_timed: [Vec<MonthTimedItem>; 7],
+}
+
+/// 年视图单日上的跨多天全天事件连贯色带片段。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YearBandCell {
+    pub event_id: String,
+    pub color: CalendarColor,
+    pub continues_left: bool,
+    pub continues_right: bool,
+}
+
+/// 年视图单日预聚合模型（支持 O(1) 渲染查表）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YearDayCell {
+    pub date: NaiveDate,
+    pub event_count: usize,
+    /// 最多 3 颗按日程色系去重排序后的小圆点
+    pub dots: Vec<CalendarColor>,
+    /// 若当日命中跨多天全天事件，记录连贯水平色带信息
+    pub multi_day_band: Option<YearBandCell>,
+}
+
+/// 年视图单月卡片预聚合模型。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YearMonthModel {
+    pub year: i32,
+    pub month: u32,
+    /// 首日之前的周一对齐补空列数（0..=6）
+    pub leading_blanks: usize,
+    pub days_in_month: u32,
+    pub total_events: usize,
+    pub days: Vec<YearDayCell>,
+}
+
+/// 整年日历索引（供桌面年视图与移动端复用）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YearCalendarIndex {
+    pub year: i32,
+    pub total_events: usize,
+    pub months: Vec<YearMonthModel>,
+}
+
+/// 返回指定年月的完整周一对齐网格日期（完整 4–6 周，长度为 7 的倍数）。
+pub fn month_grid_dates(year: i32, month: u32) -> Vec<NaiveDate> {
+    let first = NaiveDate::from_ymd_opt(year, month, 1)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+    let next_month_first = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap()
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1).unwrap()
+    };
+    let last = next_month_first - Duration::days(1);
+
+    let lead = first.weekday().num_days_from_monday() as i64;
+    let start = first - Duration::days(lead);
+    let trail = (6 - last.weekday().num_days_from_monday()) as i64;
+    let end = last + Duration::days(trail);
+
+    let count = ((end - start).num_days() + 1).max(28) as usize;
+    (0..count)
+        .map(|i| start + Duration::days(i as i64))
+        .collect()
+}
+
+/// 列出命中指定日期 `day` 的全部日程（全天跨天置顶，定时按开始时间升序），供单日溢出/速览浮层使用。
+pub fn events_for_day(events: &[CalendarEvent], day: NaiveDate) -> Vec<CalendarEvent> {
+    events_for_day_sorted(events, day, MonthSortOrder::Time)
+}
+
+/// 列出命中指定日期 `day` 的全部日程（全天跨天置顶，定时按 `sort_order` 排序）。
+pub fn events_for_day_sorted(
+    events: &[CalendarEvent],
+    day: NaiveDate,
+    sort_order: MonthSortOrder,
+) -> Vec<CalendarEvent> {
+    let mut out: Vec<CalendarEvent> = events
+        .iter()
+        .filter(|ev| {
+            if ev.recurrence.is_recurring() {
+                ev.recurrence.matches_day(ev.start_date, day)
+            } else {
+                let end = ev.end_date.max(ev.start_date);
+                day >= ev.start_date && day <= end
+            }
+        })
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        b.all_day.cmp(&a.all_day).then_with(|| {
+            if a.all_day && b.all_day {
+                a.start_min
+                    .cmp(&b.start_min)
+                    .then_with(|| b.end_min.cmp(&a.end_min))
+                    .then_with(|| a.title.cmp(&b.title))
+            } else {
+                compare_month_timed_events(a, b, sort_order)
+            }
+        })
+    });
+    out
+}
+
+fn color_sort_rank(c: CalendarColor) -> usize {
+    CalendarColor::ALL
+        .iter()
+        .position(|&x| x == c)
+        .unwrap_or(CalendarColor::ALL.len())
+}
+
+fn calendar_source_sort_key(ev: &CalendarEvent) -> (u8, &str) {
+    match ev.external_source.as_deref() {
+        None | Some("") => (0, ""),
+        Some(s) if s.starts_with("gcal:") => (1, s),
+        Some(s) if s.starts_with("icloud:") => (2, s),
+        Some(s) => (3, s),
+    }
+}
+
+fn compare_month_timed_events(
+    a: &CalendarEvent,
+    b: &CalendarEvent,
+    sort_order: MonthSortOrder,
+) -> std::cmp::Ordering {
+    let time_cmp = || {
+        a.start_min
+            .cmp(&b.start_min)
+            .then_with(|| b.end_min.cmp(&a.end_min))
+            .then_with(|| a.title.cmp(&b.title))
+    };
+    match sort_order {
+        MonthSortOrder::Time => time_cmp(),
+        MonthSortOrder::Color => color_sort_rank(a.color)
+            .cmp(&color_sort_rank(b.color))
+            .then_with(time_cmp),
+        MonthSortOrder::Title => a
+            .title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then_with(time_cmp),
+        MonthSortOrder::Calendar => calendar_source_sort_key(a)
+            .cmp(&calendar_source_sort_key(b))
+            .then_with(|| color_sort_rank(a.color).cmp(&color_sort_rank(b.color)))
+            .then_with(time_cmp),
+    }
+}
+
+/// 计算月视图单周 7 天的全天跨天通道与每日定时日程列表（默认按时间排序）。
+pub fn layout_month_week(
+    events: &[CalendarEvent],
+    days: [NaiveDate; 7],
+    focus_mask: bool,
+) -> MonthWeekLayout {
+    layout_month_week_with_sort(events, days, focus_mask, MonthSortOrder::Time)
+}
+
+/// 计算月视图单周 7 天的全天跨天通道与每日定时日程列表（支持按时间/颜色/标题/日历排序）。
+pub fn layout_month_week_with_sort(
+    events: &[CalendarEvent],
+    days: [NaiveDate; 7],
+    focus_mask: bool,
+    sort_order: MonthSortOrder,
+) -> MonthWeekLayout {
+    let (all_day_spans, all_day_lanes) = layout_all_day(events, &days);
+    let mut day_timed: [Vec<MonthTimedItem>; 7] = std::array::from_fn(|_| Vec::new());
+
+    for (col, &day) in days.iter().enumerate() {
+        let mut timed: Vec<CalendarEvent> = events
+            .iter()
+            .filter(|ev| !ev.all_day && ev.recurrence.matches_day(ev.start_date, day))
+            .cloned()
+            .collect();
+        timed.sort_by(|a, b| compare_month_timed_events(a, b, sort_order));
+
+        if focus_mask {
+            let mut secondary: Vec<CalendarEvent> = Vec::new();
+            let mut primary: Vec<MonthTimedItem> = Vec::new();
+            for ev in timed {
+                if ev.secondary {
+                    secondary.push(ev);
+                } else {
+                    primary.push(MonthTimedItem::Event(ev));
+                }
+            }
+            if secondary.len() >= 2 {
+                let start_min = secondary.iter().map(|e| e.start_min).min().unwrap_or(0);
+                let end_min = secondary
+                    .iter()
+                    .map(|e| e.end_min.max(e.start_min + 15))
+                    .max()
+                    .unwrap_or(start_min + 30);
+                let cluster = MonthTimedItem::SecondaryCluster {
+                    count: secondary.len(),
+                    start_min,
+                    end_min,
+                };
+                if sort_order == MonthSortOrder::Time {
+                    let pos = primary
+                        .iter()
+                        .position(|item| match item {
+                            MonthTimedItem::Event(e) => e.start_min > start_min,
+                            MonthTimedItem::SecondaryCluster { start_min: s, .. } => *s > start_min,
+                        })
+                        .unwrap_or(primary.len());
+                    primary.insert(pos, cluster);
+                } else {
+                    primary.push(cluster);
+                }
+            } else if let Some(ev) = secondary.into_iter().next() {
+                if sort_order == MonthSortOrder::Time {
+                    let s = ev.start_min;
+                    let pos = primary
+                        .iter()
+                        .position(|item| match item {
+                            MonthTimedItem::Event(e) => e.start_min > s,
+                            MonthTimedItem::SecondaryCluster { start_min: sm, .. } => *sm > s,
+                        })
+                        .unwrap_or(primary.len());
+                    primary.insert(pos, MonthTimedItem::Event(ev));
+                } else {
+                    primary.push(MonthTimedItem::Event(ev));
+                }
+            }
+            day_timed[col] = primary;
+        } else {
+            day_timed[col] = timed.into_iter().map(MonthTimedItem::Event).collect();
+        }
+    }
+
+    MonthWeekLayout {
+        days,
+        all_day_spans,
+        all_day_lanes,
+        day_timed,
+    }
+}
+
+/// 单次扫描预聚合整年 12 个月的每日日程点与跨天全天色带（O(事件 × 活跃天数)，避免渲染期逐日扫全表）。
+pub fn build_year_index(
+    year: i32,
+    events: &[CalendarEvent],
+    focus_mask: bool,
+) -> YearCalendarIndex {
+    let jan1 = NaiveDate::from_ymd_opt(year, 1, 1)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+    let next_jan1 = NaiveDate::from_ymd_opt(year + 1, 1, 1)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
+    let dec31 = next_jan1 - Duration::days(1);
+    let total_days = (next_jan1 - jan1).num_days().max(365) as usize;
+
+    let mut cells: Vec<YearDayCell> = (0..total_days)
+        .map(|i| YearDayCell {
+            date: jan1 + Duration::days(i as i64),
+            event_count: 0,
+            dots: Vec::new(),
+            multi_day_band: None,
+        })
+        .collect();
+    // 记录每个格子当前色带的跨天数，优先保留跨度更长的全天周期（如长假/大项目）
+    let mut band_span_len: Vec<i64> = vec![0; total_days];
+
+    let push_dot = |dots: &mut Vec<CalendarColor>, color: CalendarColor| {
+        if dots.len() < 3 && !dots.contains(&color) {
+            dots.push(color);
+        }
+    };
+
+    for ev in events {
+        let dot_color = if focus_mask && ev.secondary {
+            CalendarColor::Slate
+        } else {
+            ev.color
+        };
+
+        if ev.recurrence.is_recurring() {
+            let start = ev.start_date.max(jan1);
+            if start > dec31 {
+                continue;
+            }
+            match ev.recurrence {
+                crate::model::Recurrence::Daily => {
+                    let mut d = start;
+                    while d <= dec31 {
+                        let idx = (d - jan1).num_days() as usize;
+                        cells[idx].event_count += 1;
+                        push_dot(&mut cells[idx].dots, dot_color);
+                        d += Duration::days(1);
+                    }
+                }
+                crate::model::Recurrence::Weekdays => {
+                    let mut d = start;
+                    while d <= dec31 {
+                        if d.weekday().num_days_from_monday() < 5 {
+                            let idx = (d - jan1).num_days() as usize;
+                            cells[idx].event_count += 1;
+                            push_dot(&mut cells[idx].dots, dot_color);
+                        }
+                        d += Duration::days(1);
+                    }
+                }
+                crate::model::Recurrence::Weekly => {
+                    let target_wd = ev.start_date.weekday().num_days_from_monday() as i64;
+                    let start_wd = start.weekday().num_days_from_monday() as i64;
+                    let diff = (target_wd - start_wd).rem_euclid(7);
+                    let mut d = start + Duration::days(diff);
+                    while d <= dec31 {
+                        let idx = (d - jan1).num_days() as usize;
+                        cells[idx].event_count += 1;
+                        push_dot(&mut cells[idx].dots, dot_color);
+                        d += Duration::days(7);
+                    }
+                }
+                crate::model::Recurrence::Monthly => {
+                    let target_day = ev.start_date.day();
+                    for m in 1..=12u32 {
+                        if let Some(d) = NaiveDate::from_ymd_opt(year, m, target_day) {
+                            if d >= start && d <= dec31 {
+                                let idx = (d - jan1).num_days() as usize;
+                                cells[idx].event_count += 1;
+                                push_dot(&mut cells[idx].dots, dot_color);
+                            }
+                        }
+                    }
+                }
+                crate::model::Recurrence::None => {}
+            }
+            continue;
+        }
+
+        let ev_end = ev.end_date.max(ev.start_date);
+        if ev_end < jan1 || ev.start_date > dec31 {
+            continue;
+        }
+        let clipped_start = ev.start_date.max(jan1);
+        let clipped_end = ev_end.min(dec31);
+        let span_days = (ev_end - ev.start_date).num_days() + 1;
+        let is_multi_day_band = ev.all_day && span_days >= 2;
+
+        let mut d = clipped_start;
+        while d <= clipped_end {
+            let idx = (d - jan1).num_days() as usize;
+            cells[idx].event_count += 1;
+            if is_multi_day_band {
+                if span_days > band_span_len[idx] {
+                    let prev_d = d - Duration::days(1);
+                    let next_d = d + Duration::days(1);
+                    let continues_left =
+                        d > ev.start_date && prev_d.month() == d.month() && d.weekday() != Weekday::Mon;
+                    let continues_right =
+                        d < ev_end && next_d.month() == d.month() && d.weekday() != Weekday::Sun;
+                    band_span_len[idx] = span_days;
+                    cells[idx].multi_day_band = Some(YearBandCell {
+                        event_id: ev.id.clone(),
+                        color: dot_color,
+                        continues_left,
+                        continues_right,
+                    });
+                }
+            } else {
+                push_dot(&mut cells[idx].dots, dot_color);
+            }
+            d += Duration::days(1);
+        }
+    }
+
+    let mut months = Vec::with_capacity(12);
+    let mut year_total = 0usize;
+    let mut cursor = 0usize;
+    for m in 1..=12u32 {
+        let first = NaiveDate::from_ymd_opt(year, m, 1).unwrap();
+        let next_first = if m == 12 {
+            next_jan1
+        } else {
+            NaiveDate::from_ymd_opt(year, m + 1, 1).unwrap()
+        };
+        let days_in_month = (next_first - first).num_days() as u32;
+        let leading_blanks = first.weekday().num_days_from_monday() as usize;
+        let slice = cells[cursor..cursor + days_in_month as usize].to_vec();
+        cursor += days_in_month as usize;
+        let m_total: usize = slice.iter().map(|c| c.event_count).sum();
+        year_total += m_total;
+        months.push(YearMonthModel {
+            year,
+            month: m,
+            leading_blanks,
+            days_in_month,
+            total_events: m_total,
+            days: slice,
+        });
+    }
+
+    YearCalendarIndex {
+        year,
+        total_events: year_total,
+        months,
     }
 }

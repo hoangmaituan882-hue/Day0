@@ -16,8 +16,10 @@ icon_assets!(
         ArrowLeft,
         ArrowRight,
         ArrowUp,
+        Bike,
         BookOpen,
         Briefcase,
+        Cake,
         Calendar,
         CalendarPlus,
         Camera,
@@ -28,6 +30,12 @@ icon_assets!(
         ChevronRight,
         ChevronsUpDown,
         Clock,
+        Cloud,
+        CloudFog,
+        CloudLightning,
+        CloudRain,
+        CloudSnow,
+        CloudSun,
         Code,
         Coffee,
         Columns2,
@@ -40,18 +48,22 @@ icon_assets!(
         Eye,
         EyeOff,
         Film,
+        Flag,
         FolderOpen,
         Footprints,
         Gift,
         Globe,
         GripVertical,
         Hand,
+        Heart,
         HouseHeart,
         Info,
         Keyboard,
         List,
         ListTodo,
+        Luggage,
         Mail,
+        MapPin,
         Moon,
         MountainSnow,
         MoveHorizontal,
@@ -70,8 +82,10 @@ icon_assets!(
         Settings,
         ShoppingBag,
         Sparkles,
+        Star,
         Stethoscope,
         Sun,
+        Tent,
         TrainFront,
         Trash,
         Trophy,
@@ -79,9 +93,54 @@ icon_assets!(
         Users,
         Utensils,
         WavesLadder,
+        Wind,
         X,
     ]
 );
+
+/// 将行程/准备类型映射为对应的 Lucide 矢量图标。
+pub fn prep_kind_icon(kind: day0_core::model::PrepKind) -> Option<IconName> {
+    match kind {
+        day0_core::model::PrepKind::None => None,
+        day0_core::model::PrepKind::Drive => Some(IconName::Car),
+        day0_core::model::PrepKind::Bike => Some(IconName::Bike),
+        day0_core::model::PrepKind::Walk => Some(IconName::Footprints),
+        day0_core::model::PrepKind::Transit => Some(IconName::TrainFront),
+        day0_core::model::PrepKind::Prep => Some(IconName::Clock),
+    }
+}
+
+/// 精选 16 个日期场景标记图标（4×4 矩阵，覆盖出行、里程碑、纪念日、生活与健康，供右键日期快速贴标）。
+pub const DAY_ICON_CATALOG: [(&str, IconName); 16] = [
+    ("plane", IconName::Plane),
+    ("train", IconName::TrainFront),
+    ("car", IconName::Car),
+    ("luggage", IconName::Luggage),
+    ("tent", IconName::Tent),
+    ("map_pin", IconName::MapPin),
+    ("briefcase", IconName::Briefcase),
+    ("flag", IconName::Flag),
+    ("cake", IconName::Cake),
+    ("party", IconName::PartyPopper),
+    ("gift", IconName::Gift),
+    ("heart", IconName::Heart),
+    ("family", IconName::HouseHeart),
+    ("meal", IconName::Utensils),
+    ("gym", IconName::Dumbbell),
+    ("medical", IconName::Stethoscope),
+];
+
+/// 按持久化键解析日期标记图标。
+pub fn day_icon_by_key(key: &str) -> Option<IconName> {
+    if key.is_empty() {
+        return None;
+    }
+    DAY_ICON_CATALOG
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, icon)| *icon)
+        .or_else(|| event_icon_by_key(key))
+}
 
 /// 精选 24 个日程场景图标（6×4 整齐矩阵，覆盖工作、运动、餐饮、生活、出行、健康、影音）。
 pub const EVENT_ICON_CATALOG: [(&str, IconName); 24] = [

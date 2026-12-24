@@ -1,4 +1,4 @@
-use chrono::Datelike;
+use chrono::{Datelike, Duration};
 use gpui::{
     Bounds, Context, CursorStyle, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, PathBuilder, Pixels, ScrollDelta, ScrollEvent,
@@ -11,18 +11,23 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
+    scroll::ScrollableElement,
     v_flex,
 };
 use gpui_kit_assets::IconName;
 
 use day0_core::model::{
-    CalendarColor, Recurrence, format_duration_short, weekday_short,
+    CalendarColor, MAX_DAY_END_MINS, PrepKind, Recurrence, UiTheme, format_duration_short,
+    weekday_short,
 };
 
-use crate::assets::{EVENT_ICON_CATALOG, resolve_event_icon};
+use crate::assets::{EVENT_ICON_CATALOG, prep_kind_icon, resolve_event_icon};
 use crate::palette::Day0Palette;
 use crate::ui::app::{Day0App, RulerDrag};
 use crate::ui::editor::EventDraft;
+use crate::ui::glass::{
+    glass_panel_shadows, render_glass_ambient_layer, render_glass_top_rim,
+};
 use crate::ui::i18n::UiText;
 use crate::ui::motion::{
     SPRING_CONTROL, SPRING_OVER, SPRING_REEL, card_nudge_y, cascade_in, estimate_pill_width,
@@ -33,8 +38,13 @@ const POPOVER_W: f32 = 368.0;
 const POPOVER_EST_H: f32 = 430.0;
 
 fn format_time_padded(mins: u16) -> String {
-    let clamped = mins.min(24 * 60);
-    format!("{:02}:{:02}", clamped / 60, clamped % 60)
+    let clamped = mins.min(MAX_DAY_END_MINS);
+    if clamped <= 24 * 60 {
+        format!("{:02}:{:02}", clamped / 60, clamped % 60)
+    } else {
+        let over = clamped - 24 * 60;
+        format!("+{:02}:{:02}", over / 60, over % 60)
+    }
 }
 
 fn scroll_step_sign(ev: &ScrollEvent) -> i32 {
@@ -167,13 +177,22 @@ impl Day0App {
         let lang = self.prefs.lang;
         let txt = UiText::of(lang);
         let dark = self.prefs.dark_mode;
+        let is_glass = self.prefs.ui_theme == UiTheme::Glass;
+        let glass_tokens = is_glass.then(|| pal.glass(dark));
         let reduce = cx.reduce_motion();
         let is_edit = draft.id.is_some();
         let all_day = draft.all_day;
         let selected_color = draft.color;
         let selected_rec = draft.recurrence;
         let is_secondary = draft.secondary;
-        let cc_sel = pal.card_styled(selected_color, dark, self.prefs.card_style);
+        let draft_prep_mins = if all_day { 0 } else { draft.prep_mins };
+        let draft_prep_kind = if draft_prep_mins == 0 {
+            PrepKind::None
+        } else {
+            draft.prep_kind.or_default_prep()
+        };
+        let draft_card_style = self.prefs.card_style.resolve_for(draft.solid_accent);
+        let cc_sel = pal.card_styled(selected_color, dark, draft_card_style);
         let duration = draft.duration_mins();
         let scrubbing = self.ruler_drag.is_some();
         let ruler_active = scrubbing || self.ruler_expanded;
@@ -182,7 +201,7 @@ impl Day0App {
         let icon_picker_open = self.popover_icon_picker;
         let live_title = self.draft_title_input.read(cx).value().to_string();
         let resolved_icon = resolve_event_icon(draft.icon.as_deref(), &live_title);
-        let solid_style = self.prefs.card_style == day0_core::model::CardStyle::Solid;
+        let solid_style = draft_card_style == day0_core::model::CardStyle::Solid;
 
         // 驱动级联入场与触感微回弹（仅动画活跃期内请求帧，静止零开销）
         let open_elapsed = self.popover_opened_at.map(|t| t.elapsed().as_secs_f32());
@@ -330,27 +349,43 @@ impl Day0App {
         } else {
             ruler_t.clamp(0.0, 1.0)
         };
+        let day_end_h = self.prefs.clamped_day_end_hour() as u16;
+        let day_end_mins = self.prefs.day_end_mins();
+        let has_late_picker_row = matches!(time_picker_mode, 2 | 3) && day_end_h > 24;
+        let picker_outer_h = if has_late_picker_row { 193.0_f32 } else { 164.0_f32 };
+        let picker_inner_h = if has_late_picker_row { 185.0_f32 } else { 156.0_f32 };
+        let prep_extra_h = if !all_day && draft_prep_mins > 0 {
+            28.0
+        } else {
+            0.0
+        };
         let dynamic_est_h = POPOVER_EST_H
-            + 164.0 * pt_height_t
+            + picker_outer_h * pt_height_t
             + 164.0 * ip_height_t
-            + 18.0 * rt_height_t;
+            + 18.0 * rt_height_t
+            + prep_extra_h;
+        let card_max_h = (win_h - 68.0).max(320.0);
+        let body_max_h = (card_max_h - 72.0).max(240.0);
+        let clamped_est_h = dynamic_est_h.min(card_max_h);
 
+        let is_open = self.draft.is_some();
         let (left, top) = match draft.anchor {
             Some(pt) => {
                 let ax = f32::from(pt.x);
                 let ay = f32::from(pt.y);
                 let prefer_right = ax + 24.0 + POPOVER_W <= win_w - 14.0;
-                let x = if prefer_right {
+                let raw_x = if prefer_right {
                     ax + 24.0
                 } else {
-                    (ax - POPOVER_W - 24.0).max(14.0)
+                    ax - POPOVER_W - 24.0
                 };
-                let y = (ay - 48.0).clamp(44.0, (win_h - dynamic_est_h - 14.0).max(44.0));
+                let x = raw_x.clamp(14.0, (win_w - POPOVER_W - 14.0).max(14.0));
+                let y = (ay - 48.0).clamp(52.0, (win_h - clamped_est_h - 14.0).max(52.0));
                 (x, y)
             }
             None => (
                 ((win_w - POPOVER_W) * 0.5).max(14.0),
-                ((win_h - dynamic_est_h) * 0.40).max(48.0),
+                ((win_h - clamped_est_h) * 0.40).max(48.0),
             ),
         };
 
@@ -361,9 +396,9 @@ impl Day0App {
         };
         let nudge_y = card_nudge_y(nudge_elapsed, 0.55, reduce);
         let card_opacity = if reduce {
-            1.0
+            if is_open { 1.0 } else { 0.0 }
         } else {
-            pop_t.clamp(0.15, 1.0)
+            smoothstep(0.0, 0.82, pop_t.clamp(0.0, 1.0))
         };
         let pill_surface = if dark {
             gpui::white().alpha(0.06)
@@ -408,22 +443,28 @@ impl Day0App {
             .id("popover-backdrop")
             .absolute()
             .inset_0()
-            .occlude()
             .when(scrubbing, |el| el.cursor(CursorStyle::ResizeLeftRight))
             .bg(if draft.anchor.is_some() {
                 gpui::transparent_black()
             } else {
-                gpui::black().alpha(if dark { 0.34 } else { 0.12 })
+                gpui::black().alpha(if dark {
+                    0.34 * card_opacity
+                } else {
+                    0.12 * card_opacity
+                })
             })
-            .on_mouse_move(cx.listener(Self::on_ruler_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_ruler_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_ruler_mouse_up))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.close_draft(window, cx);
-                }),
-            )
+            .when(is_open, |el| {
+                el.occlude()
+                    .on_mouse_move(cx.listener(Self::on_ruler_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_ruler_mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_ruler_mouse_up))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_draft(window, cx);
+                        }),
+                    )
+            })
             .child(
                 v_flex()
                     .id("editor-card")
@@ -431,23 +472,50 @@ impl Day0App {
                     .left(px(left))
                     .top(px(top + slide_y + nudge_y))
                     .w(px(POPOVER_W))
+                    .max_h(px(card_max_h))
                     .p_4()
                     .rounded(px(18.0))
-                    .bg(pal.bg_elevated)
-                    .border_1()
-                    .border_color(pal.border)
-                    .shadow_xl()
+                    .when_some(glass_tokens, |el, g| {
+                        el.bg(g.popover_bg)
+                            .border_1()
+                            .border_color(g.border)
+                            .shadow(glass_panel_shadows(&g))
+                    })
+                    .when(glass_tokens.is_none(), |el| {
+                        el.bg(pal.bg_elevated)
+                            .border_1()
+                            .border_color(pal.border)
+                            .shadow_xl()
+                    })
                     .opacity(card_opacity)
-                    .occlude()
                     .when(scrubbing, |el| el.cursor(CursorStyle::ResizeLeftRight))
                     .gap_3()
-                    .on_mouse_move(cx.listener(Self::on_ruler_mouse_move))
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_ruler_mouse_up))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .when(is_open, |el| {
+                        el.occlude()
+                            .on_mouse_move(cx.listener(Self::on_ruler_mouse_move))
+                            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_ruler_mouse_up))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                    })
+                    .when_some(glass_tokens, |el, g| {
+                        let blobs = self.glass_blobs.borrow();
+                        el.child(render_glass_ambient_layer(
+                            left,
+                            top + slide_y + nudge_y,
+                            POPOVER_W,
+                            clamped_est_h,
+                            18.0,
+                            40.0,
+                            if dark { 0.30 } else { 0.36 },
+                            &blobs,
+                            reduce,
+                        ))
+                        .child(render_glass_top_rim(12.0, g.rim_light))
+                    })
                     // ─── 1. 极简顶栏：左上圆形 ×（编辑态附红垃圾桶）/ 右上珊瑚橙 ↑ 确认 ───
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
                             .justify_between()
                             .child(
@@ -461,14 +529,16 @@ impl Day0App {
                                             .h(px(28.0))
                                             .rounded(px(999.0))
                                             .bg(pill_surface)
-                                            .hover(|s| s.bg(pal.bg_hover))
-                                            .cursor_pointer()
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.close_draft(window, cx);
-                                            }))
+                                            .when(is_open, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.bg(pal.bg_hover))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.close_draft(window, cx);
+                                                    }))
+                                            })
                                             .child(
                                                 Icon::new(IconName::X)
                                                     .size(px(14.0))
@@ -483,14 +553,18 @@ impl Day0App {
                                                 .h(px(28.0))
                                                 .rounded(px(999.0))
                                                 .bg(pill_surface)
-                                                .hover(|s| s.bg(pal.now_red.alpha(0.14)))
-                                                .cursor_pointer()
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.delete_draft(window, cx);
-                                                }))
+                                                .when(is_open, |e| {
+                                                    e.cursor_pointer()
+                                                        .hover(|s| s.bg(pal.now_red.alpha(0.14)))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.delete_draft(window, cx);
+                                                            },
+                                                        ))
+                                                })
                                                 .child(
                                                     Icon::new(IconName::Trash)
                                                         .size(px(13.0))
@@ -506,15 +580,17 @@ impl Day0App {
                                     .h(px(28.0))
                                     .rounded(px(999.0))
                                     .bg(pal.today_badge_bg)
-                                    .hover(|s| s.bg(pal.today_badge_bg.alpha(0.88)))
-                                    .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .shadow_xs()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_draft(window, cx);
-                                    }))
+                                    .when(is_open, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.bg(pal.today_badge_bg.alpha(0.88)))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_draft(window, cx);
+                                            }))
+                                    })
                                     .child(
                                         Icon::new(IconName::ArrowUp)
                                             .size(px(14.0))
@@ -522,6 +598,17 @@ impl Day0App {
                                     ),
                             ),
                     )
+                    .child(
+                        div()
+                            .id("editor-body-scroll")
+                            .w_full()
+                            .max_h(px(body_max_h))
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_3()
+                                    .pb(px(1.0))
                     // ─── 2. 内联图标徽标 + 标题直输（贴合行内表情/图标输入感）+ 零抽搐图标选择器 ───
                     .child(
                         v_flex()
@@ -566,33 +653,36 @@ impl Day0App {
                                             } else {
                                                 gpui::transparent_black()
                                             })
-                                            .hover(move |s| {
-                                                if icon_picker_open {
-                                                    s
-                                                } else {
-                                                    s.bg(chip_hover_bg)
-                                                }
-                                            })
-                                            .cursor_pointer()
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
+                                            .when(is_open, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(move |s| {
+                                                        if icon_picker_open {
+                                                            s
+                                                        } else {
+                                                            s.bg(chip_hover_bg)
+                                                        }
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.popover_icon_picker =
+                                                            !this.popover_icon_picker;
+                                                        if this.popover_icon_picker {
+                                                            this.ruler_expanded = false;
+                                                            if this.popover_time_picker == 2 {
+                                                                this.popover_time_picker = 3;
+                                                            } else if this.popover_time_picker == 1
+                                                            {
+                                                                this.popover_time_picker = 0;
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    }))
                                             })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.popover_icon_picker =
-                                                    !this.popover_icon_picker;
-                                                if this.popover_icon_picker {
-                                                    this.ruler_expanded = false;
-                                                    if this.popover_time_picker == 2 {
-                                                        this.popover_time_picker = 3;
-                                                    } else if this.popover_time_picker == 1 {
-                                                        this.popover_time_picker = 0;
-                                                    }
-                                                }
-                                                cx.notify();
-                                            }))
                                             .child(match resolved_icon {
                                                 Some(ic) => Icon::new(ic)
                                                     .size(px(13.5))
@@ -601,7 +691,7 @@ impl Day0App {
                                                     } else {
                                                         cc_sel.bar
                                                     }),
-                                                None => Icon::new(IconName::Sparkles)
+                                                None => Icon::new(IconName::Palette)
                                                     .size(px(12.5))
                                                     .text_color(if draft.icon.as_deref() == Some("") {
                                                         pal.text_muted.alpha(0.7)
@@ -668,16 +758,10 @@ impl Day0App {
                                                                         .items_center()
                                                                         .justify_center()
                                                                         .gap_1()
-                                                                        .cursor_pointer()
                                                                         .bg(if icon_is_auto {
                                                                             pal.today_badge_bg
                                                                         } else {
                                                                             pal.bg_elevated
-                                                                        })
-                                                                        .when(!icon_is_auto, |el| {
-                                                                            el.hover(|s| {
-                                                                                s.bg(pal.bg_hover)
-                                                                            })
                                                                         })
                                                                         .text_size(px(11.0))
                                                                         .font_semibold()
@@ -686,19 +770,27 @@ impl Day0App {
                                                                         } else {
                                                                             pal.text_secondary
                                                                         })
-                                                                        .on_click(cx.listener(
-                                                                            |this, _, _, cx| {
-                                                                                if let Some(d) =
-                                                                                    &mut this.draft
-                                                                                {
-                                                                                    d.icon = None;
-                                                                                    cx.notify();
-                                                                                }
-                                                                            },
-                                                                        ))
+                                                                        .when(is_open, |el| {
+                                                                            el.cursor_pointer()
+                                                                                .when(!icon_is_auto, |e| {
+                                                                                    e.hover(|s| {
+                                                                                        s.bg(pal.bg_hover)
+                                                                                    })
+                                                                                })
+                                                                                .on_click(cx.listener(
+                                                                                    |this, _, _, cx| {
+                                                                                        if let Some(d) =
+                                                                                            &mut this.draft
+                                                                                        {
+                                                                                            d.icon = None;
+                                                                                            cx.notify();
+                                                                                        }
+                                                                                    },
+                                                                                ))
+                                                                        })
                                                                         .child(
                                                                             Icon::new(
-                                                                                IconName::Sparkles,
+                                                                                IconName::Palette,
                                                                             )
                                                                             .size(px(11.5)),
                                                                         )
@@ -713,16 +805,10 @@ impl Day0App {
                                                                         .items_center()
                                                                         .justify_center()
                                                                         .gap_1()
-                                                                        .cursor_pointer()
                                                                         .bg(if icon_is_none {
                                                                             pal.today_badge_bg
                                                                         } else {
                                                                             pal.bg_elevated
-                                                                        })
-                                                                        .when(!icon_is_none, |el| {
-                                                                            el.hover(|s| {
-                                                                                s.bg(pal.bg_hover)
-                                                                            })
                                                                         })
                                                                         .text_size(px(11.0))
                                                                         .font_semibold()
@@ -731,19 +817,26 @@ impl Day0App {
                                                                         } else {
                                                                             pal.text_secondary
                                                                         })
-                                                                        .on_click(cx.listener(
-                                                                            |this, _, _, cx| {
-                                                                                if let Some(d) =
-                                                                                    &mut this.draft
-                                                                                {
-                                                                                    d.icon = Some(
-                                                                                        String::new(
-                                                                                        ),
-                                                                                    );
-                                                                                    cx.notify();
-                                                                                }
-                                                                            },
-                                                                        ))
+                                                                        .when(is_open, |el| {
+                                                                            el.cursor_pointer()
+                                                                                .when(!icon_is_none, |e| {
+                                                                                    e.hover(|s| {
+                                                                                        s.bg(pal.bg_hover)
+                                                                                    })
+                                                                                })
+                                                                                .on_click(cx.listener(
+                                                                                    |this, _, _, cx| {
+                                                                                        if let Some(d) =
+                                                                                            &mut this.draft
+                                                                                        {
+                                                                                            d.icon = Some(
+                                                                                                String::new(),
+                                                                                            );
+                                                                                            cx.notify();
+                                                                                        }
+                                                                                    },
+                                                                                ))
+                                                                        })
                                                                         .child(
                                                                             Icon::new(IconName::X)
                                                                                 .size(px(11.5)),
@@ -777,34 +870,36 @@ impl Day0App {
                                                                             } else {
                                                                                 gpui::transparent_black()
                                                                             })
-                                                                            .when(!sel, |el| {
-                                                                                el.hover(|s| {
-                                                                                    s.bg(
-                                                                                        pal.bg_elevated,
-                                                                                    )
-                                                                                })
-                                                                            })
                                                                             .flex()
                                                                             .items_center()
                                                                             .justify_center()
-                                                                            .cursor_pointer()
-                                                                            .on_click(cx.listener(
-                                                                                move |this,
-                                                                                      _,
-                                                                                      _,
-                                                                                      cx| {
-                                                                                    if let Some(d) =
-                                                                                        &mut this
-                                                                                            .draft
-                                                                                    {
-                                                                                        d.icon =
-                                                                                            Some(
-                                                                                                key.to_string(),
-                                                                                            );
-                                                                                        cx.notify();
-                                                                                    }
-                                                                                },
-                                                                            ))
+                                                                            .when(is_open, |el| {
+                                                                                el.cursor_pointer()
+                                                                                    .when(!sel, |e| {
+                                                                                        e.hover(|s| {
+                                                                                            s.bg(
+                                                                                                pal.bg_elevated,
+                                                                                            )
+                                                                                        })
+                                                                                    })
+                                                                                    .on_click(cx.listener(
+                                                                                        move |this,
+                                                                                              _,
+                                                                                              _,
+                                                                                              cx| {
+                                                                                            if let Some(d) =
+                                                                                                &mut this
+                                                                                                    .draft
+                                                                                            {
+                                                                                                d.icon =
+                                                                                                    Some(
+                                                                                                        key.to_string(),
+                                                                                                    );
+                                                                                                cx.notify();
+                                                                                            }
+                                                                                        },
+                                                                                    ))
+                                                                            })
                                                                             .child(
                                                                                 Icon::new(ic)
                                                                                     .size(px(14.5))
@@ -841,6 +936,17 @@ impl Day0App {
                             draft.start_date.day(),
                             weekday_short(draft.start_date, lang)
                         );
+                        let end_display_date = if draft.end_min > 24 * 60 {
+                            draft.start_date + Duration::days(1)
+                        } else {
+                            draft.start_date
+                        };
+                        let end_date_text = format!(
+                            "{}/{} {}",
+                            end_display_date.month(),
+                            end_display_date.day(),
+                            weekday_short(end_display_date, lang)
+                        );
                         let start_active = time_picker_mode == 1;
                         let end_active = time_picker_mode == 2;
                         let picker_is_end = matches!(time_picker_mode, 2 | 3);
@@ -857,7 +963,7 @@ impl Day0App {
                         } else {
                             0
                         };
-                        let end_base_hour = (draft.end_min / 60).min(23);
+                        let end_base_hour = (draft.end_min / 60).min(day_end_h);
 
                         el.child(
                             v_flex()
@@ -888,63 +994,78 @@ impl Day0App {
                                                 } else {
                                                     gpui::transparent_black()
                                                 })
-                                                .hover(|s| {
-                                                    if start_active {
-                                                        s
-                                                    } else {
-                                                        s.bg(pill_surface)
-                                                    }
-                                                })
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.popover_time_picker =
-                                                        if this.popover_time_picker == 1 {
-                                                            0
-                                                        } else {
-                                                            1
-                                                        };
-                                                    this.popover_icon_picker = false;
-                                                    this.ruler_expanded = false;
-                                                    cx.notify();
-                                                }))
-                                                .on_scroll(cx.listener(
-                                                    |this, ev: &ScrollEvent, _, cx| {
-                                                        let sign = scroll_step_sign(ev);
-                                                        if sign != 0 {
-                                                            let step =
-                                                                if ev.modifiers.alt { 5 } else { 15 };
-                                                            if let Some(d) = &mut this.draft {
-                                                                d.shift_start_min(sign * step);
-                                                                cx.notify();
+                                                .when(is_open, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| {
+                                                            if start_active {
+                                                                s
+                                                            } else {
+                                                                s.bg(pill_surface)
                                                             }
-                                                        }
-                                                    },
-                                                ))
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.popover_time_picker =
+                                                                if this.popover_time_picker == 1 {
+                                                                    0
+                                                                } else {
+                                                                    1
+                                                                };
+                                                            this.popover_icon_picker = false;
+                                                            this.ruler_expanded = false;
+                                                            cx.notify();
+                                                        }))
+                                                        .on_scroll(cx.listener(
+                                                            |this, ev: &ScrollEvent, _, cx| {
+                                                                let sign = scroll_step_sign(ev);
+                                                                if sign != 0 {
+                                                                    let step = if ev.modifiers.alt {
+                                                                        5
+                                                                    } else {
+                                                                        15
+                                                                    };
+                                                                    if let Some(d) = &mut this.draft
+                                                                    {
+                                                                        let lim =
+                                                                            this.prefs.day_end_mins();
+                                                                        d.shift_start_min(
+                                                                            sign * step,
+                                                                            lim,
+                                                                        );
+                                                                        cx.notify();
+                                                                    }
+                                                                }
+                                                            },
+                                                        ))
+                                                })
                                                 .child(
                                                     h_flex()
                                                         .h(px(22.0))
                                                         .items_center()
                                                         .gap_0p5()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            |_, _, cx| cx.stop_propagation(),
-                                                        )
+                                                        .when(is_open, |el| {
+                                                            el.on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                        })
                                                         .child(
                                                             Button::new("ed-day-prev")
                                                                 .ghost()
                                                                 .xsmall()
                                                                 .icon(IconName::ChevronLeft)
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        if let Some(d) =
-                                                                            &mut this.draft
-                                                                        {
-                                                                            d.shift_date(-1);
-                                                                            cx.notify();
-                                                                        }
-                                                                    },
-                                                                )),
+                                                                .when(is_open, |b| {
+                                                                    b.on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            if let Some(d) =
+                                                                                &mut this.draft
+                                                                            {
+                                                                                d.shift_date(-1);
+                                                                                cx.notify();
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                                }),
                                                         )
                                                         .child(
                                                             div()
@@ -958,17 +1079,19 @@ impl Day0App {
                                                                 .ghost()
                                                                 .xsmall()
                                                                 .icon(IconName::ChevronRight)
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        if let Some(d) =
-                                                                            &mut this.draft
-                                                                        {
-                                                                            d.shift_date(1);
-                                                                            cx.notify();
-                                                                        }
-                                                                    },
-                                                                )),
+                                                                .when(is_open, |b| {
+                                                                    b.on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            if let Some(d) =
+                                                                                &mut this.draft
+                                                                            {
+                                                                                d.shift_date(1);
+                                                                                cx.notify();
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                                }),
                                                         ),
                                                 )
                                                 .child(
@@ -1005,38 +1128,49 @@ impl Day0App {
                                                 } else {
                                                     gpui::transparent_black()
                                                 })
-                                                .hover(|s| {
-                                                    if end_active {
-                                                        s
-                                                    } else {
-                                                        s.bg(pill_surface)
-                                                    }
-                                                })
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.popover_time_picker =
-                                                        if this.popover_time_picker == 2 {
-                                                            3
-                                                        } else {
-                                                            2
-                                                        };
-                                                    this.popover_icon_picker = false;
-                                                    this.ruler_expanded = false;
-                                                    cx.notify();
-                                                }))
-                                                .on_scroll(cx.listener(
-                                                    |this, ev: &ScrollEvent, _, cx| {
-                                                        let sign = scroll_step_sign(ev);
-                                                        if sign != 0 {
-                                                            let step =
-                                                                if ev.modifiers.alt { 5 } else { 15 };
-                                                            if let Some(d) = &mut this.draft {
-                                                                d.shift_end_min(sign * step);
-                                                                cx.notify();
+                                                .when(is_open, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| {
+                                                            if end_active {
+                                                                s
+                                                            } else {
+                                                                s.bg(pill_surface)
                                                             }
-                                                        }
-                                                    },
-                                                ))
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.popover_time_picker =
+                                                                if this.popover_time_picker == 2 {
+                                                                    3
+                                                                } else {
+                                                                    2
+                                                                };
+                                                            this.popover_icon_picker = false;
+                                                            this.ruler_expanded = false;
+                                                            cx.notify();
+                                                        }))
+                                                        .on_scroll(cx.listener(
+                                                            |this, ev: &ScrollEvent, _, cx| {
+                                                                let sign = scroll_step_sign(ev);
+                                                                if sign != 0 {
+                                                                    let step = if ev.modifiers.alt {
+                                                                        5
+                                                                    } else {
+                                                                        15
+                                                                    };
+                                                                    if let Some(d) = &mut this.draft
+                                                                    {
+                                                                        let lim =
+                                                                            this.prefs.day_end_mins();
+                                                                        d.shift_end_min(
+                                                                            sign * step,
+                                                                            lim,
+                                                                        );
+                                                                        cx.notify();
+                                                                    }
+                                                                }
+                                                            },
+                                                        ))
+                                                })
                                                 .child(
                                                     h_flex()
                                                         .h(px(22.0))
@@ -1057,8 +1191,12 @@ impl Day0App {
                                                             div()
                                                                 .text_xs()
                                                                 .font_medium()
-                                                                .text_color(pal.text_muted)
-                                                                .child(date_text)
+                                                                .text_color(if draft.end_min > 24 * 60 {
+                                                                    pal.today_badge_bg
+                                                                } else {
+                                                                    pal.text_muted
+                                                                })
+                                                                .child(end_date_text)
                                                         }),
                                                 )
                                                 .child(
@@ -1076,20 +1214,20 @@ impl Day0App {
                                     col.child(
                                         div()
                                             .w_full()
-                                            .h(px(164.0 * pt_val))
+                                            .h(px(picker_outer_h * pt_val))
                                             .overflow_hidden()
                                             .child(
                                                 div()
                                                     .relative()
                                                     .top(px(inner_slide_y))
                                                     .w_full()
-                                                    .h(px(164.0))
+                                                    .h(px(picker_outer_h))
                                                     .pt(px(8.0))
                                                     .opacity(inner_opacity)
                                                     .child(
                                                         v_flex()
                                                             .w_full()
-                                                            .h(px(156.0))
+                                                            .h(px(picker_inner_h))
                                                             .p_2()
                                                             .rounded(px(12.0))
                                                             .bg(pill_surface)
@@ -1109,36 +1247,49 @@ impl Day0App {
                                                             .h_full()
                                                             .rounded(px(7.0))
                                                             .bg(pal.bg_elevated)
-                                                            .hover(|s| s.bg(pal.bg_hover))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
-                                                            .cursor_pointer()
                                                             .text_size(px(10.5))
                                                             .font_semibold()
                                                             .text_color(pal.text_secondary)
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if let Some(d) = &mut this.draft
-                                                                    {
-                                                                        if picker_is_end {
-                                                                            d.shift_end_min(-15);
-                                                                        } else {
-                                                                            d.shift_start_min(-15);
-                                                                        }
-                                                                        cx.notify();
-                                                                    }
-                                                                },
-                                                            ))
+                                                            .when(is_open, |el| {
+                                                                el.cursor_pointer()
+                                                                    .hover(|s| s.bg(pal.bg_hover))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            let lim = this
+                                                                                .prefs
+                                                                                .day_end_mins();
+                                                                            if let Some(d) =
+                                                                                &mut this.draft
+                                                                            {
+                                                                                if picker_is_end {
+                                                                                    d.shift_end_min(
+                                                                                        -15, lim,
+                                                                                    );
+                                                                                } else {
+                                                                                    d.shift_start_min(
+                                                                                        -15, lim,
+                                                                                    );
+                                                                                }
+                                                                                cx.notify();
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                            })
                                                             .child("-15m"),
                                                     )
                                                     .children(
                                                         [0_u16, 15, 30, 45].into_iter().map(|m| {
-                                                            let sel = active_mins < 24 * 60
-                                                                && active_rem_min == m;
+                                                            let sel = active_mins <= day_end_mins
+                                                                && active_rem_min == m
+                                                                && !(active_mins == day_end_mins && m > 0);
                                                             let disabled = picker_is_end
-                                                                && (end_base_hour * 60 + m)
-                                                                    < draft.start_min + 15;
+                                                                && ((end_base_hour * 60 + m)
+                                                                    < draft.start_min + 15
+                                                                    || (end_base_hour * 60 + m)
+                                                                        > day_end_mins);
                                                             div()
                                                                 .id(("ed-tp-min", m as usize))
                                                                 .flex_1()
@@ -1149,7 +1300,7 @@ impl Day0App {
                                                                 } else {
                                                                     pal.bg_elevated
                                                                 })
-                                                                .when(!sel && !disabled, |el| {
+                                                                .when(is_open && !sel && !disabled, |el| {
                                                                     el.hover(|s| {
                                                                         s.bg(pal.bg_hover)
                                                                     })
@@ -1157,7 +1308,7 @@ impl Day0App {
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
-                                                                .when(!disabled, |el| {
+                                                                .when(is_open && !disabled, |el| {
                                                                     el.cursor_pointer()
                                                                 })
                                                                 .opacity(if disabled {
@@ -1172,9 +1323,11 @@ impl Day0App {
                                                                 } else {
                                                                     pal.text_primary
                                                                 })
-                                                                .when(!disabled, |el| {
+                                                                .when(is_open && !disabled, |el| {
                                                                     el.on_click(cx.listener(
                                                                         move |this, _, _, cx| {
+                                                                            let lim = this.prefs.day_end_mins();
+                                                                            let max_h = this.prefs.clamped_day_end_hour() as u16;
                                                                             if let Some(d) =
                                                                                 &mut this.draft
                                                                             {
@@ -1182,14 +1335,14 @@ impl Day0App {
                                                                                     let h =
                                                                                         (d.end_min
                                                                                             / 60)
-                                                                                            .min(23);
+                                                                                            .min(max_h);
                                                                                     let next = (h
                                                                                         * 60
                                                                                         + m)
                                                                                         .clamp(
                                                                                             d.start_min
                                                                                                 + 15,
-                                                                                            24 * 60,
+                                                                                            lim,
                                                                                         );
                                                                                     d.end_min =
                                                                                         next;
@@ -1211,9 +1364,7 @@ impl Day0App {
                                                                                         next;
                                                                                     d.end_min =
                                                                                         (next + dur)
-                                                                                            .min(
-                                                                                                24 * 60,
-                                                                                            );
+                                                                                            .min(lim);
                                                                                 }
                                                                                 cx.notify();
                                                                             }
@@ -1230,33 +1381,43 @@ impl Day0App {
                                                             .h_full()
                                                             .rounded(px(7.0))
                                                             .bg(pal.bg_elevated)
-                                                            .hover(|s| s.bg(pal.bg_hover))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
-                                                            .cursor_pointer()
                                                             .text_size(px(10.5))
                                                             .font_semibold()
                                                             .text_color(pal.text_secondary)
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if let Some(d) = &mut this.draft
-                                                                    {
-                                                                        if picker_is_end {
-                                                                            d.shift_end_min(15);
-                                                                        } else {
-                                                                            d.shift_start_min(15);
-                                                                        }
-                                                                        cx.notify();
-                                                                    }
-                                                                },
-                                                            ))
+                                                            .when(is_open, |el| {
+                                                                el.cursor_pointer()
+                                                                    .hover(|s| s.bg(pal.bg_hover))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            let lim = this
+                                                                                .prefs
+                                                                                .day_end_mins();
+                                                                            if let Some(d) =
+                                                                                &mut this.draft
+                                                                            {
+                                                                                if picker_is_end {
+                                                                                    d.shift_end_min(
+                                                                                        15, lim,
+                                                                                    );
+                                                                                } else {
+                                                                                    d.shift_start_min(
+                                                                                        15, lim,
+                                                                                    );
+                                                                                }
+                                                                                cx.notify();
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                            })
                                                             .child("+15m"),
                                                     ),
                                             )
-                                            // 6×4 小时直选矩阵（00..23）
+                                            // 6×4 小时直选矩阵（00..23）+ 可选深夜延展行（24..=day_end_h）
                                             .children({
-                                                let mut hour_rows = Vec::with_capacity(4);
+                                                let mut hour_rows = Vec::with_capacity(5);
                                                 for row in 0_u16..4 {
                                                     let mut cells = Vec::with_capacity(6);
                                                     for col_i in 0_u16..6 {
@@ -1275,7 +1436,7 @@ impl Day0App {
                                                                 } else {
                                                                     gpui::transparent_black()
                                                                 })
-                                                                .when(!sel && !disabled, |el| {
+                                                                .when(is_open && !sel && !disabled, |el| {
                                                                     el.hover(|s| {
                                                                         s.bg(pal.bg_elevated)
                                                                     })
@@ -1283,7 +1444,7 @@ impl Day0App {
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
-                                                                .when(!disabled, |el| {
+                                                                .when(is_open && !disabled, |el| {
                                                                     el.cursor_pointer()
                                                                 })
                                                                 .opacity(if disabled {
@@ -1298,9 +1459,10 @@ impl Day0App {
                                                                 } else {
                                                                     pal.text_primary
                                                                 })
-                                                                .when(!disabled, |el| {
+                                                                .when(is_open && !disabled, |el| {
                                                                     el.on_click(cx.listener(
                                                                         move |this, _, _, cx| {
+                                                                            let lim = this.prefs.day_end_mins();
                                                                             if let Some(d) =
                                                                                 &mut this.draft
                                                                             {
@@ -1314,7 +1476,7 @@ impl Day0App {
                                                                                         .clamp(
                                                                                             d.start_min
                                                                                                 + 15,
-                                                                                            24 * 60,
+                                                                                            lim,
                                                                                         );
                                                                                     d.end_min =
                                                                                         next;
@@ -1335,9 +1497,7 @@ impl Day0App {
                                                                                         next;
                                                                                     d.end_min =
                                                                                         (next + dur)
-                                                                                            .min(
-                                                                                                24 * 60,
-                                                                                            );
+                                                                                            .min(lim);
                                                                                 }
                                                                                 cx.notify();
                                                                             }
@@ -1353,6 +1513,85 @@ impl Day0App {
                                                             .h(px(25.0))
                                                             .gap_1()
                                                             .children(cells),
+                                                    );
+                                                }
+                                                if has_late_picker_row {
+                                                    let mut late_cells = Vec::new();
+                                                    for h in 24_u16..=day_end_h {
+                                                        let sel = active_hour == h;
+                                                        let lbl = if h == 24 {
+                                                            "24:00".to_string()
+                                                        } else {
+                                                            format!("+{:02}", h - 24)
+                                                        };
+                                                        late_cells.push(
+                                                            div()
+                                                                .id(("ed-tp-late-hr", h as usize))
+                                                                .flex_1()
+                                                                .h_full()
+                                                                .rounded(px(6.5))
+                                                                .bg(if sel {
+                                                                    pal.today_badge_bg
+                                                                } else {
+                                                                    pal.bg_elevated.alpha(0.65)
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(10.5))
+                                                                .font_semibold()
+                                                                .text_color(if sel {
+                                                                    gpui::white().into()
+                                                                } else {
+                                                                    pal.today_badge_bg
+                                                                })
+                                                                .when(is_open, |el| {
+                                                                    el.cursor_pointer()
+                                                                        .when(!sel, |e| {
+                                                                            e.hover(|s| {
+                                                                                s.bg(
+                                                                                    pal.bg_elevated,
+                                                                                )
+                                                                            })
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                let lim = this
+                                                                                    .prefs
+                                                                                    .day_end_mins();
+                                                                                if let Some(d) =
+                                                                                    &mut this.draft
+                                                                                {
+                                                                                    let rem = if h
+                                                                                        == day_end_h
+                                                                                    {
+                                                                                        0
+                                                                                    } else {
+                                                                                        d.end_min
+                                                                                            % 60
+                                                                                    };
+                                                                                    d.end_min = (h
+                                                                                        * 60
+                                                                                        + rem)
+                                                                                        .clamp(
+                                                                                            d.start_min
+                                                                                                + 15,
+                                                                                            lim,
+                                                                                        );
+                                                                                    cx.notify();
+                                                                                }
+                                                                            },
+                                                                        ))
+                                                                })
+                                                                .child(lbl),
+                                                        );
+                                                    }
+                                                    hour_rows.push(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .h(px(25.0))
+                                                            .gap_1()
+                                                            .children(late_cells),
                                                     );
                                                 }
                                                 hour_rows
@@ -1386,12 +1625,14 @@ impl Day0App {
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(IconName::ChevronLeft)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(d) = &mut this.draft {
-                                                        d.shift_date(-1);
-                                                        cx.notify();
-                                                    }
-                                                })),
+                                                .when(is_open, |b| {
+                                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(d) = &mut this.draft {
+                                                            d.shift_date(-1);
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -1420,12 +1661,14 @@ impl Day0App {
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(IconName::ChevronRight)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(d) = &mut this.draft {
-                                                        d.shift_date(1);
-                                                        cx.notify();
-                                                    }
-                                                })),
+                                                .when(is_open, |b| {
+                                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(d) = &mut this.draft {
+                                                            d.shift_date(1);
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                }),
                                         ),
                                 )
                                 .child(
@@ -1437,12 +1680,14 @@ impl Day0App {
                                                 .ghost()
                                                 .xsmall()
                                                 .label(UiText::day_minus_one(lang))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(d) = &mut this.draft {
-                                                        d.adjust_end_span(-1);
-                                                        cx.notify();
-                                                    }
-                                                })),
+                                                .when(is_open, |b| {
+                                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(d) = &mut this.draft {
+                                                            d.adjust_end_span(-1);
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -1456,12 +1701,14 @@ impl Day0App {
                                                 .ghost()
                                                 .xsmall()
                                                 .label(UiText::day_plus_one(lang))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(d) = &mut this.draft {
-                                                        d.adjust_end_span(1);
-                                                        cx.notify();
-                                                    }
-                                                })),
+                                                .when(is_open, |b| {
+                                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(d) = &mut this.draft {
+                                                            d.adjust_end_span(1);
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                }),
                                         ),
                                 ),
                         )
@@ -1503,7 +1750,6 @@ impl Day0App {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .cursor_pointer()
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(if active {
@@ -1511,21 +1757,26 @@ impl Day0App {
                                         } else {
                                             pal.text_secondary
                                         })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(d) = &mut this.draft {
-                                                d.all_day = false;
-                                                d.set_duration(mins);
-                                                this.ruler_expanded = false;
-                                                this.popover_icon_picker = false;
-                                                if this.popover_time_picker == 2 {
-                                                    this.popover_time_picker = 3;
-                                                } else {
-                                                    this.popover_time_picker = 0;
-                                                }
-                                                this.trigger_popover_nudge();
-                                                cx.notify();
-                                            }
-                                        }))
+                                        .when(is_open, |el| {
+                                            el.cursor_pointer().on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    let lim = this.prefs.day_end_mins();
+                                                    if let Some(d) = &mut this.draft {
+                                                        d.all_day = false;
+                                                        d.set_duration(mins, lim);
+                                                        this.ruler_expanded = false;
+                                                        this.popover_icon_picker = false;
+                                                        if this.popover_time_picker == 2 {
+                                                            this.popover_time_picker = 3;
+                                                        } else {
+                                                            this.popover_time_picker = 0;
+                                                        }
+                                                        this.trigger_popover_nudge();
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                        })
                                         .child(label)
                                 },
                             ))
@@ -1539,7 +1790,6 @@ impl Day0App {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .cursor_pointer()
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(if all_day {
@@ -1547,16 +1797,20 @@ impl Day0App {
                                     } else {
                                         pal.text_secondary
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(d) = &mut this.draft {
-                                            d.all_day = !d.all_day;
-                                            this.ruler_expanded = false;
-                                            this.popover_time_picker = 0;
-                                            this.popover_icon_picker = false;
-                                            this.trigger_popover_nudge();
-                                            cx.notify();
-                                        }
-                                    }))
+                                    .when(is_open, |el| {
+                                        el.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                if let Some(d) = &mut this.draft {
+                                                    d.all_day = !d.all_day;
+                                                    this.ruler_expanded = false;
+                                                    this.popover_time_picker = 0;
+                                                    this.popover_icon_picker = false;
+                                                    this.trigger_popover_nudge();
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                    })
                                     .child(txt.all_day),
                             ),
                     )
@@ -1583,43 +1837,46 @@ impl Day0App {
                                 } else {
                                     gpui::transparent_black()
                                 })
-                                .hover(|s| {
-                                    if rt <= 0.25 {
-                                        s.bg(pal.bg_hover)
-                                    } else {
-                                        s
-                                    }
-                                })
-                                .cursor(CursorStyle::ResizeLeftRight)
                                 .overflow_hidden()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.popover_icon_picker = false;
-                                        if this.popover_time_picker == 2 {
-                                            this.popover_time_picker = 3;
-                                        } else if this.popover_time_picker == 1 {
-                                            this.popover_time_picker = 0;
-                                        }
-                                        this.ruler_drag = Some(RulerDrag {
-                                            origin_x: f32::from(ev.position.x),
-                                            origin_duration: duration,
-                                            moved: false,
-                                        });
-                                        cx.notify();
-                                    }),
-                                )
-                                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                                    let sign = scroll_step_sign(ev);
-                                    if sign != 0 {
-                                        let step = if ev.modifiers.alt { 5 } else { 15 };
-                                        if let Some(d) = &mut this.draft {
-                                            d.adjust_duration(-sign * step);
-                                            cx.notify();
-                                        }
-                                    }
-                                }))
+                                .when(is_open, |el| {
+                                    el.cursor(CursorStyle::ResizeLeftRight)
+                                        .hover(|s| {
+                                            if rt <= 0.25 {
+                                                s.bg(pal.bg_hover)
+                                            } else {
+                                                s
+                                            }
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.popover_icon_picker = false;
+                                                if this.popover_time_picker == 2 {
+                                                    this.popover_time_picker = 3;
+                                                } else if this.popover_time_picker == 1 {
+                                                    this.popover_time_picker = 0;
+                                                }
+                                                this.ruler_drag = Some(RulerDrag {
+                                                    origin_x: f32::from(ev.position.x),
+                                                    origin_duration: duration,
+                                                    moved: false,
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                            let sign = scroll_step_sign(ev);
+                                            if sign != 0 {
+                                                let step = if ev.modifiers.alt { 5 } else { 15 };
+                                                let lim = this.prefs.day_end_mins();
+                                                if let Some(d) = &mut this.draft {
+                                                    d.adjust_duration(-sign * step, lim);
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }))
+                                })
                                 // 展开态精密机械刻度尺 + 顶部整点刻度标签（仅在淡出收起标签后出现，零重叠）
                                 .when(dial_alpha > 0.01, |r| {
                                     r.child(
@@ -1715,15 +1972,14 @@ impl Day0App {
                                             .text_color(pal.text_secondary)
                                             .child(txt.color_label),
                                     )
-                                    .child(h_flex().gap_1p5().children(
+                                    .child(h_flex().gap(px(5.0)).children(
                                         CalendarColor::ALL.into_iter().enumerate().map(
                                             |(c_idx, col)| {
-                                                let solid_mode =
-                                                    self.prefs.card_style == day0_core::model::CardStyle::Solid;
+                                                let solid_mode = solid_style;
                                                 let cc = pal.card_styled(
                                                     col,
                                                     dark,
-                                                    self.prefs.card_style,
+                                                    draft_card_style,
                                                 );
                                                 let active = selected_color == col;
                                                 let ring_col = if active {
@@ -1744,8 +2000,8 @@ impl Day0App {
                                                 };
                                                 div()
                                                     .id(("ed-col", c_idx))
-                                                    .w(px(20.0))
-                                                    .h(px(20.0))
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
                                                     .rounded(px(999.0))
                                                     .bg(cc.bg)
                                                     .border_2()
@@ -1753,19 +2009,22 @@ impl Day0App {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(d) = &mut this.draft {
-                                                            d.color = col;
-                                                            this.trigger_popover_nudge();
-                                                            cx.notify();
-                                                        }
-                                                    }))
+                                                    .when(is_open, |el| {
+                                                        el.cursor_pointer().on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(d) = &mut this.draft {
+                                                                    d.color = col;
+                                                                    this.trigger_popover_nudge();
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                    })
                                                     .when(active, |el| {
                                                         el.child(
                                                             div()
-                                                                .w(px(7.0))
-                                                                .h(px(7.0))
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
                                                                 .rounded(px(999.0))
                                                                 .bg(dot_col),
                                                         )
@@ -1774,6 +2033,217 @@ impl Day0App {
                                         ),
                                     )),
                             )
+                            // 开始前行程 / 准备时间（仅定时事件显示，附属于当前事项）
+                            .when(!all_day, |col| {
+                                col.child(
+                                    v_flex()
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_2()
+                                        .rounded(px(12.0))
+                                        .bg(pill_surface)
+                                        .gap_1p5()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(pal.text_secondary)
+                                                        .child(txt.prep_label),
+                                                )
+                                                .child(h_flex().gap(px(3.0)).children(
+                                                    PrepKind::ALL.into_iter().enumerate().map(
+                                                        |(p_idx, kind)| {
+                                                            let active = draft_prep_kind == kind;
+                                                            let ic_opt = prep_kind_icon(kind);
+                                                            h_flex()
+                                                                .id(("ed-prep-kind", p_idx))
+                                                                .h(px(24.0))
+                                                                .px(px(if ic_opt.is_some() {
+                                                                    6.5
+                                                                } else {
+                                                                    8.0
+                                                                }))
+                                                                .rounded(px(7.0))
+                                                                .items_center()
+                                                                .gap(px(3.0))
+                                                                .bg(if active {
+                                                                    pal.bg_pill_active
+                                                                } else {
+                                                                    gpui::transparent_black()
+                                                                })
+                                                                .when(active, |el| el.shadow_xs())
+                                                                .when(is_open, |el| {
+                                                                    el.cursor_pointer().hover(|s| {
+                                                                        s.bg(if active {
+                                                                            pal.bg_pill_active
+                                                                        } else {
+                                                                            pal.bg_hover
+                                                                        })
+                                                                    })
+                                                                })
+                                                                .when_some(ic_opt, |r, ic| {
+                                                                    r.child(
+                                                                        Icon::new(ic)
+                                                                            .size(px(11.0))
+                                                                            .text_color(if active {
+                                                                                cc_sel.bar
+                                                                            } else {
+                                                                                pal.text_muted
+                                                                            }),
+                                                                    )
+                                                                })
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.5))
+                                                                        .font_medium()
+                                                                        .text_color(if active {
+                                                                            pal.text_primary
+                                                                        } else {
+                                                                            pal.text_secondary
+                                                                        })
+                                                                        .child(
+                                                                            kind.label_for(lang),
+                                                                        ),
+                                                                )
+                                                                .when(is_open, |el| {
+                                                                    el.on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if let Some(d) =
+                                                                                &mut this.draft
+                                                                            {
+                                                                                if kind
+                                                                                    == PrepKind::None
+                                                                                    || (d.prep_kind
+                                                                                        == kind
+                                                                                        && d.prep_mins
+                                                                                            > 0)
+                                                                                {
+                                                                                    d.prep_mins = 0;
+                                                                                    d.prep_kind =
+                                                                                        PrepKind::None;
+                                                                                } else {
+                                                                                    d.prep_kind =
+                                                                                        kind;
+                                                                                    if d.prep_mins
+                                                                                        == 0
+                                                                                    {
+                                                                                        d.prep_mins =
+                                                                                            30;
+                                                                                    }
+                                                                                }
+                                                                                this.trigger_popover_nudge();
+                                                                                cx.notify();
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                                })
+                                                        },
+                                                    ),
+                                                )),
+                                        )
+                                        .when(draft_prep_mins > 0, |box_col| {
+                                            const PREP_PRESETS: [u16; 5] = [15, 30, 45, 60, 90];
+                                            let custom_active =
+                                                !PREP_PRESETS.contains(&draft_prep_mins);
+                                            box_col.child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .gap(px(4.0))
+                                                    .when(custom_active, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .h(px(22.0))
+                                                                .px_2()
+                                                                .rounded(px(6.5))
+                                                                .bg(cc_sel.bar.alpha(0.16))
+                                                                .flex()
+                                                                .items_center()
+                                                                .text_size(px(10.5))
+                                                                .font_semibold()
+                                                                .text_color(cc_sel.bar)
+                                                                .child(format_duration_short(
+                                                                    draft_prep_mins,
+                                                                )),
+                                                        )
+                                                    })
+                                                    .children(
+                                                        PREP_PRESETS.into_iter().enumerate().map(
+                                                            |(idx, mins)| {
+                                                                let active =
+                                                                    draft_prep_mins == mins;
+                                                                div()
+                                                                    .id(("ed-prep-dur", idx))
+                                                                    .h(px(22.0))
+                                                                    .px_2()
+                                                                    .rounded(px(6.5))
+                                                                    .bg(if active {
+                                                                        pal.bg_pill_active
+                                                                    } else {
+                                                                        gpui::transparent_black()
+                                                                    })
+                                                                    .when(active, |el| {
+                                                                        el.shadow_xs()
+                                                                    })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .text_size(px(10.5))
+                                                                    .font_medium()
+                                                                    .text_color(if active {
+                                                                        pal.text_primary
+                                                                    } else {
+                                                                        pal.text_muted
+                                                                    })
+                                                                    .when(is_open, |el| {
+                                                                        el.cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(if active {
+                                                                                    pal.bg_pill_active
+                                                                                } else {
+                                                                                    pal.bg_hover
+                                                                                })
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      _,
+                                                                                      cx| {
+                                                                                    if let Some(d) =
+                                                                                        &mut this
+                                                                                            .draft
+                                                                                    {
+                                                                                        d.prep_mins =
+                                                                                            mins;
+                                                                                        if !d
+                                                                                            .prep_kind
+                                                                                            .is_active()
+                                                                                        {
+                                                                                            d.prep_kind =
+                                                                                                PrepKind::Prep;
+                                                                                        }
+                                                                                        this.trigger_popover_nudge();
+                                                                                        cx.notify();
+                                                                                    }
+                                                                                },
+                                                                            ))
+                                                                    })
+                                                                    .child(format_duration_short(
+                                                                        mins,
+                                                                    ))
+                                                            },
+                                                        ),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                            })
                             // 重复频率五段弹簧滑动胶囊 + 次要折叠胶囊
                             .child(
                                 h_flex()
@@ -1814,7 +2284,6 @@ impl Day0App {
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
-                                                            .cursor_pointer()
                                                             .text_size(px(11.0))
                                                             .font_medium()
                                                             .text_color(if active {
@@ -1822,15 +2291,20 @@ impl Day0App {
                                                             } else {
                                                                 pal.text_secondary
                                                             })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if let Some(d) = &mut this.draft
-                                                                    {
-                                                                        d.recurrence = rec;
-                                                                        cx.notify();
-                                                                    }
-                                                                },
-                                                            ))
+                                                            .when(is_open, |el| {
+                                                                el.cursor_pointer().on_click(
+                                                                    cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if let Some(d) =
+                                                                                &mut this.draft
+                                                                            {
+                                                                                d.recurrence = rec;
+                                                                                cx.notify();
+                                                                            }
+                                                                        },
+                                                                    ),
+                                                                )
+                                                            })
                                                             .child(rec.label_for(lang))
                                                     },
                                                 ),
@@ -1849,7 +2323,6 @@ impl Day0App {
                                             })
                                             .flex()
                                             .items_center()
-                                            .cursor_pointer()
                                             .text_size(px(11.0))
                                             .font_medium()
                                             .text_color(if is_secondary {
@@ -1857,12 +2330,16 @@ impl Day0App {
                                             } else {
                                                 pal.text_muted
                                             })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(d) = &mut this.draft {
-                                                    d.secondary = !d.secondary;
-                                                    cx.notify();
-                                                }
-                                            }))
+                                            .when(is_open, |el| {
+                                                el.cursor_pointer().on_click(cx.listener(
+                                                    |this, _, _, cx| {
+                                                        if let Some(d) = &mut this.draft {
+                                                            d.secondary = !d.secondary;
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                ))
+                                            })
                                             .child(txt.fold_in_focus),
                                     ),
                             )
@@ -1878,6 +2355,8 @@ impl Day0App {
                                             .appearance(false)
                                             .small(),
                                     ),
+                            ),
+                    ),
                             ),
                     ),
             )

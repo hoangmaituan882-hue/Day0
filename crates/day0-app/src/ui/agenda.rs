@@ -13,14 +13,15 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use day0_core::layout::{GridBlockKind, layout_day_timed};
+use day0_core::layout::{GridBlockKind, layout_day_timed_ext};
 use day0_core::lunar::lunar_short_label;
 use day0_core::model::{
-    CalendarEvent, CardStyle, format_duration_short, format_minutes, weekday_long, weekday_short,
+    CalendarEvent, format_duration_short, format_minutes, weekday_long, weekday_short,
 };
 
 use crate::palette::Day0Palette;
 use crate::ui::app::Day0App;
+use crate::ui::grid::paint_diagonal_card_stripes;
 use crate::ui::i18n::UiText;
 use crate::ui::motion::{SPRING_PANEL, cascade_in, smoothstep};
 
@@ -93,19 +94,27 @@ impl Day0App {
         if !reduce && peek_elapsed.is_some_and(|e| e < 0.45) {
             window.request_animation_frame();
         }
+        let (nav_x, nav_op) = self.evaluate_nav_slide(reduce, window);
         let zoom_hud_overlay = self.render_zoom_hud_overlay(pal, window, cx);
 
         // 找出今天即将开始的第一场日程（贴 Up Next 珊瑚红小标）
         let today_up_next_id: Option<String> = {
-            let today_blocks = layout_day_timed(&visible_events, self.today, false);
+            let today_blocks = layout_day_timed_ext(
+                &visible_events,
+                self.today,
+                self.prefs.focus_mask,
+                self.prefs.day_end_mins(),
+            );
             today_blocks
                 .into_iter()
                 .filter_map(|b| match b.kind {
-                    GridBlockKind::Event { event } if event.end_min > self.now_mins => Some(event),
+                    GridBlockKind::Event { event } if b.end_min > self.now_mins => {
+                        Some((event.id, b.start_min))
+                    }
                     _ => None,
                 })
-                .min_by_key(|e| e.start_min)
-                .map(|e| e.id)
+                .min_by_key(|(_, start_min)| *start_min)
+                .map(|(id, _)| id)
         };
 
         h_flex()
@@ -125,6 +134,9 @@ impl Day0App {
                     .overflow_y_scrollbar()
                     .child(
                         v_flex()
+                            .relative()
+                            .left(px(nav_x))
+                            .opacity(nav_op)
                             .max_w(px(680.0))
                             .mx_auto()
                             .px_6()
@@ -207,22 +219,30 @@ impl Day0App {
             })
             .collect();
 
-        let mut timed_events: Vec<CalendarEvent> = layout_day_timed(visible_events, day, false)
-            .into_iter()
-            .filter_map(|b| match b.kind {
-                GridBlockKind::Event { event } => Some(event),
-                GridBlockKind::Cluster { .. } => None,
-            })
-            .collect();
-        timed_events.sort_by_key(|e| (e.start_min, e.end_min));
+        let mut timed_blocks: Vec<(CalendarEvent, u16, u16)> = layout_day_timed_ext(
+            visible_events,
+            day,
+            self.prefs.focus_mask,
+            self.prefs.day_end_mins(),
+        )
+        .into_iter()
+        .filter_map(|b| match b.kind {
+            GridBlockKind::Event { event } => Some((event, b.start_min, b.end_min)),
+            GridBlockKind::Cluster { .. } => None,
+        })
+        .collect();
+        timed_blocks.sort_by_key(|(_, s, e)| (*s, *e));
 
         // 今日已结束日程自动收折（与 Calico `Ended Events >` 一致）
-        let (ended_events, active_events): (Vec<CalendarEvent>, Vec<CalendarEvent>) = if is_today {
-            timed_events
+        let (ended_events, active_events): (
+            Vec<(CalendarEvent, u16, u16)>,
+            Vec<(CalendarEvent, u16, u16)>,
+        ) = if is_today {
+            timed_blocks
                 .into_iter()
-                .partition(|e| e.end_min <= self.now_mins)
+                .partition(|(_, _, end_min)| *end_min <= self.now_mins)
         } else {
-            (Vec::new(), timed_events)
+            (Vec::new(), timed_blocks)
         };
         let ended_count = ended_events.len();
 
@@ -230,8 +250,11 @@ impl Day0App {
 
         // 全天事件极简条
         for (i, ev) in allday.iter().enumerate() {
-            let cc = pal.card(ev.color, self.prefs.dark_mode);
+            let dark = self.prefs.dark_mode;
+            let cc = pal.card(ev.color, dark);
             let id = ev.id.clone();
+            let id_rc = ev.id.clone();
+            let is_striped = ev.striped;
             let is_peeked = self
                 .agenda_peek
                 .as_ref()
@@ -239,10 +262,23 @@ impl Day0App {
             rows.push(
                 h_flex()
                     .id(("ag-ad", d_idx * 50 + i))
+                    .relative()
+                    .overflow_hidden()
                     .h(px(32.0))
                     .px_2p5()
-                    .rounded(px(9.0))
-                    .bg(if is_peeked { cc.bg_hover } else { cc.bg.alpha(0.72) })
+                    .rounded(px(self.prefs.card_radius(9.0)))
+                    .bg(if is_peeked {
+                        cc.bg_hover
+                    } else if is_striped {
+                        cc.bg.alpha(if dark { 0.36 } else { 0.42 })
+                    } else {
+                        cc.bg.alpha(0.72)
+                    })
+                    .when(is_striped, |el| {
+                        el.child(paint_diagonal_card_stripes(
+                            cc.bar.alpha(if dark { 0.22 } else { 0.14 }),
+                        ))
+                    })
                     .hover(|s| s.bg(cc.bg_hover))
                     .cursor_pointer()
                     .items_center()
@@ -250,6 +286,13 @@ impl Day0App {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_agenda_peek(id.clone(), day, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.cycle_event_card_visual(&id_rc, cx);
+                        }),
+                    )
                     .child(
                         div()
                             .w(px(46.0))
@@ -258,7 +301,13 @@ impl Day0App {
                             .text_color(cc.meta)
                             .child(txt.all_day),
                     )
-                    .child(div().w(px(3.5)).h(px(14.0)).rounded(px(999.0)).bg(cc.bar))
+                    .child(
+                        div()
+                            .w(px(3.5))
+                            .h(px(14.0))
+                            .rounded(px(self.prefs.card_radius(999.0)))
+                            .bg(cc.bar),
+                    )
                     .child(
                         div()
                             .text_sm()
@@ -297,11 +346,14 @@ impl Day0App {
                                     .text_color(pal.text_muted),
                             )
                             .child(
-                                div()
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
                                     .text_xs()
                                     .font_medium()
                                     .text_color(pal.text_muted)
-                                    .child(format!("{} · {}", txt.agenda_ended, ended_count)),
+                                    .child(txt.agenda_ended)
+                                    .child(format!("{ended_count}")),
                             ),
                     )
                     .child(
@@ -317,9 +369,11 @@ impl Day0App {
             );
 
             if self.agenda_show_ended {
-                for (i, ev) in ended_events.into_iter().enumerate() {
+                for (i, (ev, b_start, b_end)) in ended_events.into_iter().enumerate() {
                     rows.push(self.render_calico_agenda_row(
                         ev,
+                        b_start,
+                        b_end,
                         day,
                         d_idx * 200 + 100 + i,
                         true,
@@ -334,12 +388,12 @@ impl Day0App {
 
         // 活跃定时日程流 + 空闲间隙自动标注（>= 30m）
         let mut prev_end: Option<u16> = None;
-        for (i, ev) in active_events.into_iter().enumerate() {
+        for (i, (ev, b_start, b_end)) in active_events.into_iter().enumerate() {
             if let Some(pe) = prev_end {
-                let gap = ev.start_min.saturating_sub(pe);
+                let gap = b_start.saturating_sub(pe);
                 if gap >= 30 {
                     let gap_start = pe;
-                    let gap_end = (pe + 60).min(ev.start_min);
+                    let gap_end = (pe + 60).min(b_start);
                     rows.push(
                         div()
                             .id(("ag-gap", d_idx * 100 + i))
@@ -371,9 +425,11 @@ impl Day0App {
                 }
             }
             let is_up_next = is_today && today_up_next_id == Some(ev.id.as_str());
-            prev_end = Some(prev_end.map_or(ev.end_min, |m| m.max(ev.end_min)));
+            prev_end = Some(prev_end.map_or(b_end, |m| m.max(b_end)));
             rows.push(self.render_calico_agenda_row(
                 ev,
+                b_start,
+                b_end,
                 day,
                 d_idx * 200 + i,
                 false,
@@ -466,6 +522,8 @@ impl Day0App {
     fn render_calico_agenda_row(
         &self,
         event: CalendarEvent,
+        block_start: u16,
+        block_end: u16,
         day: NaiveDate,
         uid: usize,
         faded: bool,
@@ -474,11 +532,14 @@ impl Day0App {
         pal: Day0Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let cc = pal.card(event.color, self.prefs.dark_mode);
+        let dark = self.prefs.dark_mode;
+        let cc = pal.card(event.color, dark);
         let id_peek = event.id.clone();
         let id_chk = event.id.clone();
+        let id_rc = event.id.clone();
         let is_todo = event.todo_id.is_some();
         let is_done = event.completed;
+        let is_striped = event.striped;
         let is_peeked = self
             .agenda_peek
             .as_ref()
@@ -486,14 +547,23 @@ impl Day0App {
 
         h_flex()
             .id(("ag-ev", uid))
+            .relative()
+            .overflow_hidden()
             .w_full()
             .px_2p5()
             .py_2()
-            .rounded(px(10.0))
+            .rounded(px(self.prefs.card_radius(10.0)))
             .bg(if is_peeked {
                 pal.bg_pill
+            } else if is_striped {
+                cc.bg.alpha(if dark { 0.30 } else { 0.36 })
             } else {
                 gpui::transparent_black()
+            })
+            .when(is_striped, |el| {
+                el.child(paint_diagonal_card_stripes(
+                    cc.bar.alpha(if dark { 0.20 } else { 0.13 }),
+                ))
             })
             .hover(|s| s.bg(pal.bg_hover))
             .cursor_pointer()
@@ -503,6 +573,13 @@ impl Day0App {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_agenda_peek(id_peek.clone(), day, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.cycle_event_card_visual(&id_rc, cx);
+                }),
+            )
             // 左侧竖排起止时间（52px，上方可挂 Up Next 珊瑚红小标）
             .child(
                 v_flex()
@@ -528,13 +605,13 @@ impl Day0App {
                             .text_xs()
                             .font_medium()
                             .text_color(pal.text_secondary)
-                            .child(format_minutes(event.start_min)),
+                            .child(format_minutes(block_start)),
                     )
                     .child(
                         div()
                             .text_size(px(11.0))
                             .text_color(pal.text_muted)
-                            .child(format_minutes(event.end_min)),
+                            .child(format_minutes(block_end)),
                     ),
             )
             // 3.5px 竖向日历色条
@@ -542,7 +619,7 @@ impl Day0App {
                 div()
                     .w(px(3.5))
                     .h(px(34.0))
-                    .rounded(px(999.0))
+                    .rounded(px(self.prefs.card_radius(999.0)))
                     .flex_shrink_0()
                     .bg(cc.bar),
             )
@@ -610,7 +687,9 @@ impl Day0App {
                             .text_size(px(11.0))
                             .text_color(pal.text_muted)
                             .flex_shrink_0()
-                            .child(format_duration_short(event.duration_mins())),
+                            .child(format_duration_short(
+                                block_end.saturating_sub(block_start).max(15),
+                            )),
                     ),
             )
             .into_any_element()
@@ -629,6 +708,8 @@ impl Day0App {
         let lang = self.prefs.lang;
         let txt = UiText::of(lang);
         let dark = self.prefs.dark_mode;
+        let is_glass = self.is_glass();
+        let g = pal.glass(dark);
         let reduce = cx.reduce_motion();
         let (p0_y, p0_o) = cascade_in(peek_elapsed, 0, 0.032, 6.0, reduce);
         let (p1_y, p1_o) = cascade_in(peek_elapsed, 1, 0.032, 6.0, reduce);
@@ -639,26 +720,35 @@ impl Day0App {
             .h_full()
             .flex_shrink_0()
             .overflow_hidden()
-            .bg(pal.bg_sidebar)
+            .bg(if is_glass {
+                g.drawer_bg
+            } else {
+                pal.bg_sidebar
+            })
             .border_l_1()
-            .border_color(pal.border)
+            .border_color(if is_glass { g.border } else { pal.border })
             .when_some(peeked, |el, (event, day)| {
                 let cc = pal.card(event.color, dark);
                 let id_edit = event.id.clone();
                 let id_del = event.id.clone();
+                let eff_end = event.effective_end_min();
+                let day_end_h = self.prefs.clamped_day_end_hour() as u16;
+                let day_end_mins = self.prefs.day_end_mins();
 
                 // 局部上下文时间轴：围绕当前事件前后各留 1 小时（至少 3 小时视窗）
-                let win_start_h = (event.start_min / 60).saturating_sub(1).min(20);
-                let win_end_h = ((event.end_min + 59) / 60 + 1)
+                let win_start_h = (event.start_min / 60)
+                    .saturating_sub(1)
+                    .min(day_end_h.saturating_sub(3));
+                let win_end_h = ((eff_end + 59) / 60 + 1)
                     .max(win_start_h + 3)
-                    .min(24);
+                    .min(day_end_h);
                 let span_mins = ((win_end_h - win_start_h) * 60).max(60) as f32;
                 let mini_h = 148.0_f32;
-                let day_neighbors: Vec<CalendarEvent> =
-                    layout_day_timed(visible_events, *day, false)
+                let day_neighbors: Vec<(CalendarEvent, u16, u16)> =
+                    layout_day_timed_ext(visible_events, *day, self.prefs.focus_mask, day_end_mins)
                         .into_iter()
                         .filter_map(|b| match b.kind {
-                            GridBlockKind::Event { event: e } => Some(e),
+                            GridBlockKind::Event { event: e } => Some((e, b.start_min, b.end_min)),
                             GridBlockKind::Cluster { .. } => None,
                         })
                         .collect();
@@ -688,7 +778,7 @@ impl Day0App {
                                             div()
                                                 .w(px(4.0))
                                                 .h(px(22.0))
-                                                .rounded(px(999.0))
+                                                .rounded(px(self.prefs.card_radius(999.0)))
                                                 .flex_shrink_0()
                                                 .bg(cc.bar),
                                         )
@@ -779,7 +869,7 @@ impl Day0App {
                                                 .text_size(px(22.0))
                                                 .font_bold()
                                                 .text_color(pal.text_primary)
-                                                .child(format_minutes(event.end_min)),
+                                                .child(format_minutes(eff_end)),
                                         ),
                                     )
                                 }),
@@ -808,6 +898,13 @@ impl Day0App {
                                                 let y = ((h - win_start_h) as f32 * 60.0
                                                     / span_mins)
                                                     * (mini_h - 18.0);
+                                                let h_label = if h == 24 {
+                                                    "0:00".to_string()
+                                                } else if h > 24 {
+                                                    format!("+{}:00", h - 24)
+                                                } else {
+                                                    format!("{h}:00")
+                                                };
                                                 h_flex()
                                                     .absolute()
                                                     .top(px(y))
@@ -820,7 +917,7 @@ impl Day0App {
                                                             .w(px(30.0))
                                                             .text_size(px(9.5))
                                                             .text_color(pal.text_muted)
-                                                            .child(format!("{h}:00")),
+                                                            .child(h_label),
                                                     )
                                                     .child(
                                                         div()
@@ -830,62 +927,66 @@ impl Day0App {
                                                     )
                                             }))
                                             // 当日邻近日程 + 当前高亮焦点块
-                                            .children(day_neighbors.into_iter().filter_map(|ne| {
-                                                if ne.end_min <= win_start_m
-                                                    || ne.start_min >= win_end_m
-                                                {
-                                                    return None;
-                                                }
-                                                let cs = ne.start_min.max(win_start_m);
-                                                let ce = ne.end_min.min(win_end_m);
-                                                let top_y = ((cs - win_start_m) as f32 / span_mins)
-                                                    * (mini_h - 18.0)
-                                                    + 5.0;
-                                                let h = (((ce - cs) as f32 / span_mins)
-                                                    * (mini_h - 18.0))
-                                                    .max(18.0);
-                                                let is_self = ne.id == event.id;
-                                                let ncc = pal.card_styled(
-                                                    ne.color,
-                                                    dark,
-                                                    self.prefs.card_style,
-                                                );
-                                                Some(
-                                                    div()
-                                                        .absolute()
-                                                        .top(px(top_y))
-                                                        .left(px(36.0))
-                                                        .right(px(4.0))
-                                                        .h(px(h))
-                                                        .px_2()
-                                                        .rounded(px(6.0))
-                                                        .bg(if is_self {
-                                                            ncc.bar
-                                                        } else {
-                                                            ncc.bg.alpha(0.75)
-                                                        })
-                                                        .flex()
-                                                        .items_center()
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(10.5))
-                                                                .font_semibold()
-                                                                .text_color(if is_self {
-                                                                    if self.prefs.card_style
-                                                                        == CardStyle::Solid
-                                                                    {
-                                                                        ncc.title
+                                            .children(day_neighbors.into_iter().filter_map(
+                                                |(ne, nb_start, nb_end)| {
+                                                    if nb_end <= win_start_m
+                                                        || nb_start >= win_end_m
+                                                    {
+                                                        return None;
+                                                    }
+                                                    let cs = nb_start.max(win_start_m);
+                                                    let ce = nb_end.min(win_end_m);
+                                                    let top_y = ((cs - win_start_m) as f32
+                                                        / span_mins)
+                                                        * (mini_h - 18.0)
+                                                        + 5.0;
+                                                    let h = (((ce - cs) as f32 / span_mins)
+                                                        * (mini_h - 18.0))
+                                                        .max(18.0);
+                                                    let is_self = ne.id == event.id;
+                                                    let ne_style = self
+                                                        .prefs
+                                                        .card_style
+                                                        .resolve_for(ne.solid_accent);
+                                                    let ncc =
+                                                        pal.card_styled(ne.color, dark, ne_style);
+                                                    let (pill_bg, pill_fg, _) = pal
+                                                        .liquid_pill_colors(
+                                                            ne.color, dark, ne_style,
+                                                        );
+                                                    Some(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(top_y))
+                                                            .left(px(36.0))
+                                                            .right(px(4.0))
+                                                            .h(px(h))
+                                                            .px_2()
+                                                            .rounded(px(self
+                                                                .prefs
+                                                                .card_radius(6.0)))
+                                                            .bg(if is_self {
+                                                                pill_bg
+                                                            } else {
+                                                                ncc.bg.alpha(0.75)
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.5))
+                                                                    .font_semibold()
+                                                                    .text_color(if is_self {
+                                                                        pill_fg
                                                                     } else {
-                                                                        gpui::white()
-                                                                    }
-                                                                } else {
-                                                                    ncc.title.alpha(0.75)
-                                                                })
-                                                                .truncate()
-                                                                .child(ne.title),
-                                                        ),
-                                                )
-                                            })),
+                                                                        ncc.title.alpha(0.75)
+                                                                    })
+                                                                    .truncate()
+                                                                    .child(ne.title),
+                                                            ),
+                                                    )
+                                                },
+                                            )),
                                     ),
                             )
                         })
