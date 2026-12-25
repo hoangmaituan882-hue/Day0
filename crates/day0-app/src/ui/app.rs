@@ -12,11 +12,11 @@ use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{Datelike, Duration, Local, NaiveDate, Timelike};
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    WindowBackgroundAppearance, div, img, point, prelude::FluentBuilder, px,
+    AnyElement, AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta,
+    ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window, WindowBackgroundAppearance, div, img, point, prelude::FluentBuilder, px, rgb,
 };
 use crate::kit::{
     Icon, Sizable, StyledExt, Theme, ThemeMode, TitleBar,
@@ -29,8 +29,9 @@ use crate::kit::{
 use gpui_kit_assets::IconName;
 
 use day0_core::backup::{
-    BackupConfig, BackupInterval, RestoreMode, build_backup_envelope, compute_data_fingerprint,
-    serialize_backup_envelope,
+    BackupConfig, BackupEnvelope, BackupInterval, RestoreMode, ServerSyncDecision,
+    build_backup_envelope_with_screen_time, compute_data_fingerprint,
+    compute_screen_time_checksum, decide_server_sync, serialize_backup_envelope,
 };
 use day0_core::google_cal::{GoogleCalendarConfig, IcsFeedConfig};
 use day0_core::history::{HistoryStack, UndoAction};
@@ -51,18 +52,26 @@ use day0_core::nlp::{
     CandidateTier, NlTargetKind, NlTokenKind, ParsedSchedule, SlotCandidate, parse_nl_schedule,
     parse_nl_schedule_at, solve_candidates,
 };
+use day0_core::screen_time_sync::{ScreenTimeSyncSnapshot, merge_screen_time_snapshots};
 use day0_core::storage::{
     Day0Store, default_data_dir, env_data_dir_override, set_custom_data_dir, verify_dir_writable,
+};
+use day0_core::sync_diff::{
+    GlobalResolutionOverride, ResolutionRequest, SyncBaseSnapshot, SyncDiffReport,
+    apply_sync_resolution, compute_sync_diff,
 };
 
 use crate::assets::APP_ICON_ASSET;
 use crate::palette::Day0Palette;
 use crate::ui::backup_sync::{
-    BackupRuntime, PendingBackupRestore, fetch_latest_backup_from_server,
-    list_local_backup_snapshots, pick_backup_open_path, pick_backup_save_path, pick_folder_path,
-    prune_local_backup_snapshots, read_and_verify_backup_file, resolve_backups_dir_for_db,
-    upload_backup_to_server, write_backup_to_path, write_local_backup_snapshot,
+    BackupRuntime, LocalBackupEntry, PendingBackupRestore, PendingServerConflict,
+    UploadServerError, build_desktop_screen_time_snapshot, fetch_latest_backup_from_server,
+    fetch_server_head_rev, list_local_backup_snapshots, pick_backup_open_path,
+    pick_backup_save_path, pick_folder_path, prune_local_backup_snapshots,
+    read_and_verify_backup_file, resolve_backups_dir_for_db, upload_backup_to_server_checked,
+    write_backup_to_path, write_local_backup_snapshot, write_local_backup_snapshot_with_screen_time,
 };
+use crate::ui::conflict_sheet::{CONFLICT_AMBER, CONFLICT_SHEET_SPRING};
 use crate::ui::drag::{AUTO_SCROLL_EDGE_PX, BoundsTracker, DragKind, DragSession};
 use crate::ui::editor::EventDraft;
 use crate::ui::glass::{
@@ -239,6 +248,184 @@ pub(crate) struct RulerDrag {
     pub origin_x: f32,
     pub origin_duration: u16,
     pub moved: bool,
+}
+
+enum RemoteBackupOutcome {
+    Skipped,
+    UpToDate {
+        rev: u64,
+    },
+    Pushed {
+        rev: u64,
+        st_checksum: Option<String>,
+        synced_events: Vec<CalendarEvent>,
+        synced_todos: Vec<TodoItem>,
+    },
+    AutoPull {
+        remote_rev: u64,
+        envelope: BackupEnvelope,
+        local_st: Option<(ScreenTimeSyncSnapshot, String)>,
+    },
+    AutoMerge {
+        remote_rev: u64,
+        envelope: BackupEnvelope,
+        diff: SyncDiffReport,
+        local_st: Option<(ScreenTimeSyncSnapshot, String)>,
+    },
+    Conflict {
+        remote_rev: u64,
+        envelope: BackupEnvelope,
+        diff: SyncDiffReport,
+    },
+    Failed(String),
+}
+
+struct BackupSyncJobOutput {
+    local_written: bool,
+    snapshots: Option<Vec<LocalBackupEntry>>,
+    now_ts: i64,
+    remote: RemoteBackupOutcome,
+}
+
+fn classify_remote_divergence(
+    cfg: &BackupConfig,
+    sync_base: Option<&SyncBaseSnapshot>,
+    events: &[CalendarEvent],
+    todos: &[TodoItem],
+    remote_rev: u64,
+    envelope: BackupEnvelope,
+    local_st: Option<(ScreenTimeSyncSnapshot, String)>,
+) -> RemoteBackupOutcome {
+    let diff = compute_sync_diff(
+        sync_base,
+        events,
+        todos,
+        cfg.last_local_edit_ts,
+        &envelope,
+        remote_rev,
+        cfg.last_remote_rev,
+    );
+    if diff.can_auto_merge {
+        RemoteBackupOutcome::AutoMerge {
+            remote_rev,
+            envelope,
+            diff,
+            local_st,
+        }
+    } else {
+        RemoteBackupOutcome::Conflict {
+            remote_rev,
+            envelope,
+            diff,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_remote_3way_sync(
+    cfg: &BackupConfig,
+    events: &[CalendarEvent],
+    todos: &[TodoItem],
+    prefs: &AppPrefs,
+    sync_base: Option<&SyncBaseSnapshot>,
+    pre_serialized_json: Option<String>,
+    local_fp_hex: &str,
+    local_empty: bool,
+    st_opt: Option<(ScreenTimeSyncSnapshot, String)>,
+) -> RemoteBackupOutcome {
+    let remote_head_rev = match fetch_server_head_rev(&cfg.server_url, &cfg.server_token) {
+        Ok(rev) => rev,
+        Err(e) => return RemoteBackupOutcome::Failed(e),
+    };
+    let has_fresh_st = st_opt
+        .as_ref()
+        .is_some_and(|(_, cs)| !cs.is_empty() && cs != &cfg.last_screen_time_checksum);
+    match decide_server_sync(
+        remote_head_rev,
+        cfg.last_remote_rev,
+        local_fp_hex,
+        &cfg.last_synced_fingerprint,
+        local_empty,
+        has_fresh_st,
+    ) {
+        ServerSyncDecision::UpToDate => RemoteBackupOutcome::UpToDate {
+            rev: remote_head_rev,
+        },
+        ServerSyncDecision::Push => {
+            let json = match pre_serialized_json {
+                Some(j) => j,
+                None => match build_backup_envelope_with_screen_time(
+                    events,
+                    todos,
+                    prefs,
+                    &cfg.device_name,
+                    st_opt.as_ref().map(|(st, _)| st.clone()),
+                )
+                .and_then(|env| serialize_backup_envelope(&env))
+                {
+                    Ok(j) => j,
+                    Err(e) => return RemoteBackupOutcome::Failed(e),
+                },
+            };
+            match upload_backup_to_server_checked(
+                &cfg.server_url,
+                &cfg.server_token,
+                &json,
+                Some(remote_head_rev),
+            ) {
+                Ok(new_rev) => RemoteBackupOutcome::Pushed {
+                    rev: new_rev,
+                    st_checksum: st_opt.map(|(_, cs)| cs),
+                    synced_events: events.to_vec(),
+                    synced_todos: todos.to_vec(),
+                },
+                Err(UploadServerError::Conflict { head_rev }) => {
+                    let resolved_rev = if head_rev > 0 {
+                        head_rev
+                    } else {
+                        fetch_server_head_rev(&cfg.server_url, &cfg.server_token).unwrap_or(0)
+                    };
+                    match fetch_latest_backup_from_server(&cfg.server_url, &cfg.server_token) {
+                        Ok(envelope) => classify_remote_divergence(
+                            cfg,
+                            sync_base,
+                            events,
+                            todos,
+                            resolved_rev,
+                            envelope,
+                            st_opt,
+                        ),
+                        Err(e) => RemoteBackupOutcome::Failed(e),
+                    }
+                }
+                Err(UploadServerError::Failed(e)) => RemoteBackupOutcome::Failed(e),
+            }
+        }
+        ServerSyncDecision::Pull => {
+            match fetch_latest_backup_from_server(&cfg.server_url, &cfg.server_token) {
+                Ok(envelope) => RemoteBackupOutcome::AutoPull {
+                    remote_rev: remote_head_rev,
+                    envelope,
+                    local_st: st_opt,
+                },
+                Err(e) => RemoteBackupOutcome::Failed(e),
+            }
+        }
+        ServerSyncDecision::Conflict => {
+            match fetch_latest_backup_from_server(&cfg.server_url, &cfg.server_token) {
+                Ok(envelope) => classify_remote_divergence(
+                    cfg,
+                    sync_base,
+                    events,
+                    todos,
+                    remote_head_rev,
+                    envelope,
+                    st_opt,
+                ),
+                Err(e) => RemoteBackupOutcome::Failed(e),
+            }
+        }
+    }
 }
 
 /// 零额外线程、零轮询的异步唤醒原语：后台 `ScreenTimeWorker` 写入结果后立即唤醒 GPUI 前台协程。
@@ -462,6 +649,7 @@ pub struct Day0App {
     pub(crate) now_mins: u16,
     pub(crate) today: NaiveDate,
 
+    pub(crate) main_window_handle: AnyWindowHandle,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) grid_scroll: ScrollHandle,
     pub(crate) st_scroll: ScrollHandle,
@@ -476,6 +664,9 @@ pub struct Day0App {
     pub(crate) view_menu_btn_bounds: BoundsTracker,
     pub(crate) st_bucket_btn_bounds: BoundsTracker,
     pub(crate) zoom_slider: Entity<SliderState>,
+    pub(crate) density_slider: Entity<SliderState>,
+    pub(crate) day_end_slider: Entity<SliderState>,
+    pub(crate) prep_slider: Entity<SliderState>,
     pub(crate) todo_input: Entity<InputState>,
     pub(crate) editing_todo_id: Option<String>,
     pub(crate) editing_todo_title_input: Entity<InputState>,
@@ -536,6 +727,27 @@ impl Day0App {
                 .max(MAX_HOUR_HEIGHT)
                 .step(2.0)
                 .default_value(prefs.hour_height)
+        });
+        let density_slider = cx.new(|_| {
+            SliderState::new()
+                .min(MIN_HOUR_HEIGHT)
+                .max(MAX_HOUR_HEIGHT)
+                .step(2.0)
+                .default_value(prefs.hour_height)
+        });
+        let day_end_slider = cx.new(|_| {
+            SliderState::new()
+                .min(24.0)
+                .max(day0_core::model::MAX_DAY_END_HOUR as f32)
+                .step(1.0)
+                .default_value(prefs.clamped_day_end_hour() as f32)
+        });
+        let prep_slider = cx.new(|_| {
+            SliderState::new()
+                .min(5.0)
+                .max(MAX_PREP_MINS as f32)
+                .step(5.0)
+                .default_value(30.0)
         });
 
         let init_txt = UiText::of(prefs.lang);
@@ -599,6 +811,8 @@ impl Day0App {
             if (this.prefs.hour_height - next_h).abs() > 0.1 {
                 this.zoom_anchor_y = None;
                 this.prefs.hour_height = next_h;
+                this.density_slider
+                    .update(cx, |s, cx| s.sync_value(next_h, cx));
                 this.schedule_prefs_save(cx);
                 let ratio = (next_h / DEFAULT_HOUR_HEIGHT).clamp(0.4, 2.0);
                 this.flash_zoom_hud(
@@ -609,6 +823,50 @@ impl Day0App {
                     cx,
                 );
                 cx.notify();
+            }
+        }));
+
+        subscriptions.push(cx.subscribe(&density_slider, |this, _, event: &SliderEvent, cx| {
+            let SliderEvent::Change(val) = event;
+            let next_h = val.start().clamp(MIN_HOUR_HEIGHT, MAX_HOUR_HEIGHT);
+            if (this.prefs.hour_height - next_h).abs() > 0.1 {
+                this.zoom_anchor_y = None;
+                this.prefs.hour_height = next_h;
+                this.zoom_slider
+                    .update(cx, |s, cx| s.sync_value(next_h, cx));
+                this.schedule_prefs_save(cx);
+                let ratio = (next_h / DEFAULT_HOUR_HEIGHT).clamp(0.4, 2.0);
+                this.flash_zoom_hud(
+                    true,
+                    format!("{ratio:.1}×"),
+                    (ratio * 10.0).round() as i32,
+                    0.0,
+                    cx,
+                );
+                cx.notify();
+            }
+        }));
+
+        subscriptions.push(cx.subscribe(&day_end_slider, |this, _, event: &SliderEvent, cx| {
+            let SliderEvent::Change(val) = event;
+            let end_h = val
+                .start()
+                .round()
+                .clamp(24.0, day0_core::model::MAX_DAY_END_HOUR as f32) as u8;
+            this.set_day_end_hour(end_h, cx);
+        }));
+
+        subscriptions.push(cx.subscribe(&prep_slider, |this, _, event: &SliderEvent, cx| {
+            let SliderEvent::Change(val) = event;
+            let mins = val.start().round().clamp(5.0, MAX_PREP_MINS as f32) as u16;
+            if let Some(d) = &mut this.draft {
+                if d.prep_mins != mins || !d.prep_kind.is_active() {
+                    d.prep_mins = mins;
+                    if !d.prep_kind.is_active() {
+                        d.prep_kind = PrepKind::Prep;
+                    }
+                    cx.notify();
+                }
             }
         }));
 
@@ -762,13 +1020,13 @@ impl Day0App {
         let st_scroll = ScrollHandle::new();
 
         // 每 30 秒后台刷新一次当前红线时刻，并在 ClipFlow 后续启动或迁移目录时自动重连
-        cx.spawn(async move |weak, cx| {
+        cx.spawn_in(window, async move |weak, cx| {
             loop {
                 cx.background_executor()
                     .timer(StdDuration::from_secs(30))
                     .await;
                 let alive = weak
-                    .update(cx, |this, cx| {
+                    .update_in(cx, |this, window, cx| {
                         let now = Local::now();
                         let next_today = now.date_naive();
                         let next_mins = (now.hour() * 60 + now.minute()) as u16;
@@ -807,7 +1065,7 @@ impl Day0App {
                         if this.icloud_sync.needs_auto_sync(&this.icloud_cfg) {
                             this.sync_icloud_now(cx);
                         }
-                        this.maybe_run_auto_backup(cx);
+                        this.maybe_run_auto_backup(window, cx);
                         if changed {
                             cx.notify();
                         }
@@ -884,7 +1142,8 @@ impl Day0App {
         })
         .detach();
 
-        let backup_runtime = BackupRuntime::default();
+        let mut backup_runtime = BackupRuntime::default();
+        backup_runtime.last_fingerprint = compute_data_fingerprint(&events, &todos);
         let show_whats_new_on_boot = !show_onboarding
             && prefs.last_seen_announcement_version != CURRENT_VERSION;
         let auto_check_on_boot = prefs.auto_check_updates && !show_onboarding;
@@ -920,6 +1179,23 @@ impl Day0App {
             });
         })
         .detach();
+        // 启动 1.2s 后静默检查云端同步新鲜度（解耦于本地 1h/24h 自动备份间隔）
+        cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor()
+                .timer(StdDuration::from_millis(1200))
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.check_server_sync_freshness(false, window, cx);
+            });
+        })
+        .detach();
+        // 窗口重新获得焦点时轻量检查云端新鲜度（内置 15s 冷却）
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.check_server_sync_freshness(false, window, cx);
+            }
+        }));
+        let main_window_handle = window.window_handle();
         Self {
             store,
             events,
@@ -1033,6 +1309,7 @@ impl Day0App {
             glass_blobs: RefCell::new(Vec::new()),
             now_mins,
             today,
+            main_window_handle,
             focus_handle,
             grid_scroll,
             st_scroll,
@@ -1047,6 +1324,9 @@ impl Day0App {
             view_menu_btn_bounds: BoundsTracker::default(),
             st_bucket_btn_bounds: BoundsTracker::default(),
             zoom_slider,
+            density_slider,
+            day_end_slider,
+            prep_slider,
             todo_input,
             editing_todo_id: None,
             editing_todo_title_input,
@@ -1399,6 +1679,7 @@ impl Day0App {
     ) {
         if self.onboarding_open
             || self.updater.modal_open
+            || self.is_conflict_sheet_open()
             || self.prefs_window_open
             || self.view_menu_open
             || self.draft.is_some()
@@ -1492,6 +1773,8 @@ impl Day0App {
     }
 
     pub(crate) fn open_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_slider.update(cx, |s, cx| s.cancel_drag(cx));
+        self.prep_slider.update(cx, |s, cx| s.cancel_drag(cx));
         self.settings_open = false;
         self.lang_reel_open = false;
         self.shortcuts_expanded = false;
@@ -1509,6 +1792,8 @@ impl Day0App {
     }
 
     pub(crate) fn close_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.density_slider.update(cx, |s, cx| s.cancel_drag(cx));
+        self.day_end_slider.update(cx, |s, cx| s.cancel_drag(cx));
         self.prefs_drag = None;
         self.sync_backup_server_inputs(cx);
         if self.prefs_window_open {
@@ -1520,6 +1805,8 @@ impl Day0App {
 
     pub(crate) fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         if self.prefs_tab != tab {
+            self.density_slider.update(cx, |s, cx| s.cancel_drag(cx));
+            self.day_end_slider.update(cx, |s, cx| s.cancel_drag(cx));
             if self.prefs_tab == SettingsTab::Data {
                 self.sync_backup_server_inputs(cx);
             }
@@ -1582,6 +1869,8 @@ impl Day0App {
         if self.settings_open {
             self.close_settings_menu(window, cx);
         } else {
+            self.zoom_slider.update(cx, |s, cx| s.cancel_drag(cx));
+            self.prep_slider.update(cx, |s, cx| s.cancel_drag(cx));
             self.span_menu_open = false;
             self.screen_time.inspected = None;
             self.screen_time.bucket_menu_open = false;
@@ -1673,6 +1962,8 @@ impl Day0App {
         self.prefs.hour_height = next_h;
         self.store.save_prefs(&self.prefs);
         self.zoom_slider
+            .update(cx, |s, cx| s.set_value(next_h, window, cx));
+        self.density_slider
             .update(cx, |s, cx| s.set_value(next_h, window, cx));
         let ratio = (next_h / DEFAULT_HOUR_HEIGHT).clamp(0.4, 2.0);
         self.flash_zoom_hud(
@@ -1774,6 +2065,7 @@ impl Day0App {
         if prev_mode == mode {
             return;
         }
+        self.zoom_slider.update(cx, |s, cx| s.cancel_drag(cx));
         self.prefs.view_mode = mode;
         if prev_mode == ViewMode::Year {
             self.year_index_cache.borrow_mut().take();
@@ -2060,6 +2352,8 @@ impl Day0App {
             self.prefs.hour_height = clamped;
             self.zoom_slider
                 .update(cx, |s, cx| s.set_value(clamped, window, cx));
+            self.density_slider
+                .update(cx, |s, cx| s.set_value(clamped, window, cx));
             self.schedule_prefs_save(cx);
         }
         let ratio = (clamped / DEFAULT_HOUR_HEIGHT).clamp(0.4, 2.0);
@@ -2084,6 +2378,7 @@ impl Day0App {
     ) {
         if self.onboarding_open
             || self.updater.modal_open
+            || self.is_conflict_sheet_open()
             || self.prefs_window_open
             || self.view_menu_open
             || self.draft.is_some()
@@ -2238,6 +2533,7 @@ impl Day0App {
     ) {
         if self.onboarding_open
             || self.updater.modal_open
+            || self.is_conflict_sheet_open()
             || self.prefs_window_open
             || self.draft.is_some()
             || self.nl_mode == NlMode::Composing
@@ -2686,6 +2982,10 @@ impl Day0App {
     // ───────────────────────── 自然语言约束排期引擎 ─────────────────────────
 
     pub(crate) fn open_nl_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_slider.update(cx, |s, cx| s.cancel_drag(cx));
+        self.density_slider.update(cx, |s, cx| s.cancel_drag(cx));
+        self.day_end_slider.update(cx, |s, cx| s.cancel_drag(cx));
+        self.prep_slider.update(cx, |s, cx| s.cancel_drag(cx));
         self.settings_open = false;
         self.lang_reel_open = false;
         self.span_menu_open = false;
@@ -2883,6 +3183,8 @@ impl Day0App {
 
     pub(crate) fn set_day_end_hour(&mut self, end_hour: u8, cx: &mut Context<Self>) {
         let clamped = end_hour.clamp(24, day0_core::model::MAX_DAY_END_HOUR);
+        self.day_end_slider
+            .update(cx, |s, cx| s.sync_value(clamped as f32, cx));
         if self.prefs.day_end_hour == clamped {
             return;
         }
@@ -3117,6 +3419,7 @@ impl Day0App {
         if self.store.upsert_todo(&todo).is_ok() {
             self.todos.insert(0, todo.clone());
             self.bump_todos_rev();
+            self.note_local_data_edit(cx);
             self.todo_arrival = Some((todo_id, Instant::now()));
             self.todo_filter = TodoFilter::Active;
             if !self.prefs.todo_open {
@@ -3238,6 +3541,7 @@ impl Day0App {
             }
         }
         if !saved.is_empty() {
+            self.note_local_data_edit(cx);
             self.history.push(UndoAction::CreateBatch {
                 label: "自然语言新建",
                 created: saved,
@@ -3253,6 +3557,7 @@ impl Day0App {
     // ───────────────────────── 日程编辑与撤销/重做 ─────────────────────────
 
     pub(crate) fn close_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prep_slider.update(cx, |s, cx| s.cancel_drag(cx));
         self.ruler_drag = None;
         self.ruler_expanded = false;
         self.popover_time_picker = 0;
@@ -3365,6 +3670,7 @@ impl Day0App {
                     self.agenda_peek = None;
                 }
                 self.delete_event_from_google_if_connected(&removed, cx);
+                self.note_local_data_edit(cx);
                 self.history.push(UndoAction::DeleteEvent {
                     label: "删除日程",
                     removed,
@@ -3384,6 +3690,8 @@ impl Day0App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.zoom_slider.update(cx, |s, cx| s.cancel_drag(cx));
+        self.prep_slider.update(cx, |s, cx| s.cancel_drag(cx));
         self.span_menu_open = false;
         self.screen_time.inspected = None;
         self.screen_time.bucket_menu_open = false;
@@ -3400,6 +3708,8 @@ impl Day0App {
         self.numeric_rolls.reset("ed-dur-row");
         let max_end = self.prefs.day_end_mins();
         self.draft = Some(EventDraft::new_range(date, start_min, end_min, max_end, anchor));
+        self.prep_slider
+            .update(cx, |s, cx| s.set_value(30.0, window, cx));
         self.draft_title_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.draft_notes_input
@@ -3419,6 +3729,8 @@ impl Day0App {
         let Some(ev) = self.events.iter().find(|e| e.id == id).cloned() else {
             return;
         };
+        self.zoom_slider.update(cx, |s, cx| s.cancel_drag(cx));
+        self.prep_slider.update(cx, |s, cx| s.cancel_drag(cx));
         self.span_menu_open = false;
         self.screen_time.inspected = None;
         self.screen_time.bucket_menu_open = false;
@@ -3433,6 +3745,13 @@ impl Day0App {
         self.numeric_rolls.reset("ed-dur-pill");
         self.numeric_rolls.reset("ed-dur-row");
         self.draft = Some(EventDraft::from_event(&ev, anchor));
+        let init_prep = if ev.prep_mins > 0 {
+            (ev.prep_mins.min(MAX_PREP_MINS) as f32).clamp(5.0, MAX_PREP_MINS as f32)
+        } else {
+            30.0
+        };
+        self.prep_slider
+            .update(cx, |s, cx| s.set_value(init_prep, window, cx));
         self.draft_title_input
             .update(cx, |s, cx| s.set_value(ev.title.clone(), window, cx));
         self.draft_notes_input
@@ -3474,6 +3793,7 @@ impl Day0App {
         if self.store.upsert_event(&next).is_ok() {
             self.apply_event_upsert_in_mem(next.clone());
             self.push_event_to_google_if_connected(next.clone(), cx);
+            self.note_local_data_edit(cx);
             self.history.push(UndoAction::UpsertEvent {
                 label,
                 before,
@@ -3523,6 +3843,7 @@ impl Day0App {
             if status_changed {
                 self.push_event_to_google_if_connected(after.clone(), cx);
             }
+            self.note_local_data_edit(cx);
             self.history.push(UndoAction::UpsertEvent {
                 label: "切换卡片样式",
                 before: Some(before),
@@ -3585,6 +3906,7 @@ impl Day0App {
         if !self.view_menu_open {
             self.view_menu_sub = None;
         } else {
+            self.zoom_slider.update(cx, |s, cx| s.cancel_drag(cx));
             self.span_menu_open = false;
             self.settings_open = false;
             self.day_peek = None;
@@ -4720,6 +5042,11 @@ impl Day0App {
         let restored_h = self.prefs.hour_height;
         self.zoom_slider
             .update(cx, |s, cx| s.set_value(restored_h, window, cx));
+        self.density_slider
+            .update(cx, |s, cx| s.set_value(restored_h, window, cx));
+        let restored_end_h = self.prefs.clamped_day_end_hour() as f32;
+        self.day_end_slider
+            .update(cx, |s, cx| s.set_value(restored_end_h, window, cx));
 
         if self.prefs.lang != prev_lang {
             let txt = UiText::of(self.prefs.lang);
@@ -4934,6 +5261,9 @@ impl Day0App {
         self.backup_runtime.local_snapshots = list_local_backup_snapshots(&bdir);
         self.backup_runtime.last_fingerprint = compute_data_fingerprint(&self.events, &self.todos);
         self.backup_runtime.pending_restore = None;
+        self.backup_runtime.pending_conflict = None;
+        self.backup_runtime.pending_post_edit_sync = false;
+        self.backup_runtime.last_local_attempt_ts = 0;
         self.backup_runtime.error = None;
         self.backup_runtime.status_msg = None;
 
@@ -4972,6 +5302,7 @@ impl Day0App {
                         this.backup_cfg.local_dir = dir.to_string_lossy().to_string();
                         this.store.save_backup_config(&this.backup_cfg);
                         this.backup_runtime.local_snapshots = list_local_backup_snapshots(&dir);
+                        this.backup_runtime.last_local_attempt_ts = 0;
                         this.backup_runtime.error = None;
                         this.flash_hint(UiText::of(this.prefs.lang).hint_backup_dir_changed, cx);
                     }
@@ -4988,6 +5319,7 @@ impl Day0App {
             self.store.save_backup_config(&self.backup_cfg);
             let dir = self.active_backups_dir();
             self.backup_runtime.local_snapshots = list_local_backup_snapshots(&dir);
+            self.backup_runtime.last_local_attempt_ts = 0;
             self.backup_runtime.error = None;
             self.flash_hint(UiText::of(self.prefs.lang).hint_backup_dir_changed, cx);
             cx.notify();
@@ -5007,12 +5339,329 @@ impl Day0App {
     }
 
     fn sync_backup_server_inputs(&mut self, cx: &Context<Self>) {
+        let prev_normalized_url = self.backup_cfg.normalized_server_url();
         let url = self.backup_server_url_input.read(cx).value().trim().to_string();
         let token = self.backup_server_token_input.read(cx).value().trim().to_string();
         if self.backup_cfg.server_url != url || self.backup_cfg.server_token != token {
             self.backup_cfg.server_url = url;
             self.backup_cfg.server_token = token;
+            if self.backup_cfg.normalized_server_url() != prev_normalized_url {
+                self.backup_cfg.last_remote_rev = 0;
+                self.backup_cfg.last_synced_fingerprint.clear();
+                self.backup_cfg.last_screen_time_checksum.clear();
+                self.backup_runtime.pending_conflict = None;
+                self.store.clear_sync_base();
+            }
             self.store.save_backup_config(&self.backup_cfg);
+        }
+    }
+
+    fn load_valid_sync_base(&self) -> Option<SyncBaseSnapshot> {
+        let rev = self.backup_cfg.last_remote_rev;
+        if rev == 0 {
+            return None;
+        }
+        self.store.load_sync_base().filter(|b| b.rev == rev)
+    }
+
+    fn persist_current_sync_base(&self, rev: u64) {
+        if rev > 0 {
+            self.store.save_sync_base(&SyncBaseSnapshot {
+                rev,
+                events: self.events.clone(),
+                todos: self.todos.clone(),
+            });
+        } else {
+            self.store.clear_sync_base();
+        }
+    }
+
+    pub(crate) fn refresh_pending_conflict_diff(&mut self) -> bool {
+        let live_base = self.load_valid_sync_base();
+        let events = &self.events;
+        let todos = &self.todos;
+        let local_edit_ts = self.backup_cfg.last_local_edit_ts;
+        let last_remote_rev = self.backup_cfg.last_remote_rev;
+        if let Some(conflict) = self.backup_runtime.pending_conflict.as_mut() {
+            let live_diff = compute_sync_diff(
+                live_base.as_ref(),
+                events,
+                todos,
+                local_edit_ts,
+                &conflict.envelope,
+                conflict.remote_rev,
+                last_remote_rev,
+            );
+            conflict.refresh_diff(live_diff)
+        } else {
+            false
+        }
+    }
+
+    fn maybe_flush_pending_post_edit_sync(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.backup_runtime.busy
+            && std::mem::take(&mut self.backup_runtime.pending_post_edit_sync)
+            && self.backup_runtime.pending_conflict.is_none()
+            && self.backup_cfg.has_valid_server()
+        {
+            self.check_server_sync_freshness(true, window, cx);
+        }
+    }
+
+    /// 记录用户本地增删改时间戳，并在配置了有效备份服务器时防抖 4 秒触发静默同步。
+    pub(crate) fn note_local_data_edit(&mut self, cx: &mut Context<Self>) {
+        self.backup_cfg.last_local_edit_ts = chrono::Utc::now().timestamp();
+        self.store.save_backup_config(&self.backup_cfg);
+        if !self.backup_cfg.has_valid_server() || self.backup_runtime.pending_conflict.is_some() {
+            return;
+        }
+        self.backup_runtime.edit_sync_gen = self.backup_runtime.edit_sync_gen.wrapping_add(1);
+        let sync_gen = self.backup_runtime.edit_sync_gen;
+        let win_handle = self.main_window_handle;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(StdDuration::from_secs(4))
+                .await;
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.backup_runtime.edit_sync_gen == sync_gen {
+                        if this.backup_runtime.busy {
+                            this.backup_runtime.pending_post_edit_sync = true;
+                        } else {
+                            this.check_server_sync_freshness(true, window, cx);
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 轻量检查自托管云端修订新鲜度（解耦于本地 1h/24h 备份周期，默认带 15 秒冷却）。
+    pub(crate) fn check_server_sync_freshness(
+        &mut self,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_backup_server_inputs(cx);
+        if !self.backup_cfg.has_valid_server()
+            || self.backup_runtime.busy
+            || self.backup_runtime.dialog_open
+            || self.backup_runtime.pending_restore.is_some()
+            || self.backup_runtime.pending_conflict.is_some()
+        {
+            return;
+        }
+        let now_ts = chrono::Utc::now().timestamp();
+        if !force && now_ts - self.backup_runtime.last_freshness_check_ts < 15 {
+            return;
+        }
+        self.backup_runtime.last_freshness_check_ts = now_ts;
+        self.backup_runtime.busy = true;
+        let req_gen = self.backup_runtime.backup_gen;
+        let events = self.events.clone();
+        let todos = self.todos.clone();
+        let prefs = self.prefs.clone();
+        let cfg = self.backup_cfg.clone();
+        let sync_base = self.load_valid_sync_base();
+        let fp = compute_data_fingerprint(&events, &todos);
+        let local_fp_hex = format!("{fp:016x}");
+        let local_empty = events.is_empty() && todos.is_empty();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let local_fp_bg = local_fp_hex.clone();
+            let (done_ts, remote) = cx
+                .background_executor()
+                .spawn(async move {
+                    let st_opt = if prefs.screen_time_enabled {
+                        build_desktop_screen_time_snapshot(
+                            prefs.clipflow_data_dir.as_deref(),
+                            prefs.lang,
+                            &cfg.device_name,
+                        )
+                    } else {
+                        None
+                    };
+                    let outcome = execute_remote_3way_sync(
+                        &cfg,
+                        &events,
+                        &todos,
+                        &prefs,
+                        sync_base.as_ref(),
+                        None,
+                        &local_fp_bg,
+                        local_empty,
+                        st_opt,
+                    );
+                    (chrono::Utc::now().timestamp(), outcome)
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this.backup_runtime.backup_gen != req_gen {
+                    return;
+                }
+                this.backup_runtime.busy = false;
+                this.backup_runtime.last_freshness_check_ts = done_ts;
+                this.handle_remote_backup_outcome(
+                    remote,
+                    done_ts,
+                    &local_fp_hex,
+                    false,
+                    true,
+                    window,
+                    cx,
+                );
+                this.maybe_flush_pending_post_edit_sync(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn merge_screen_time_for_sync(
+        &self,
+        local_st: Option<(ScreenTimeSyncSnapshot, String)>,
+        remote_st: Option<&ScreenTimeSyncSnapshot>,
+    ) -> Option<(ScreenTimeSyncSnapshot, String)> {
+        let local_eff = local_st.or_else(|| self.store.load_screen_time_snapshot());
+        match (local_eff, remote_st) {
+            (Some((lst, _)), Some(rst)) => {
+                let merged = merge_screen_time_snapshots(&lst, rst);
+                compute_screen_time_checksum(&merged)
+                    .ok()
+                    .map(|cs| (merged, cs))
+            }
+            (Some(pair), None) => Some(pair),
+            (None, Some(rst)) => compute_screen_time_checksum(rst)
+                .ok()
+                .map(|cs| (rst.clone(), cs)),
+            (None, None) => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_auto_merge_and_push(
+        &mut self,
+        remote_rev: u64,
+        envelope: BackupEnvelope,
+        diff: SyncDiffReport,
+        local_st: Option<(ScreenTimeSyncSnapshot, String)>,
+        local_fp_hex: &str,
+        is_manual: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live_base = self.load_valid_sync_base();
+        let cur_fp = compute_data_fingerprint(&self.events, &self.todos);
+        let cur_fp_hex = format!("{cur_fp:016x}");
+        let effective_diff = if cur_fp_hex != local_fp_hex {
+            let re_diff = compute_sync_diff(
+                live_base.as_ref(),
+                &self.events,
+                &self.todos,
+                self.backup_cfg.last_local_edit_ts,
+                &envelope,
+                remote_rev,
+                self.backup_cfg.last_remote_rev,
+            );
+            if !re_diff.can_auto_merge {
+                self.backup_runtime.pending_conflict =
+                    Some(PendingServerConflict::from_diff(remote_rev, envelope, re_diff));
+                self.backup_runtime.error = None;
+                self.backup_runtime.status_msg = None;
+                self.store.save_backup_config(&self.backup_cfg);
+                return;
+            }
+            re_diff
+        } else {
+            diff
+        };
+
+        let cur_empty = self.events.is_empty() && self.todos.is_empty();
+        if !cur_empty {
+            let bdir = self.active_backups_dir();
+            if let Err(e) = write_local_backup_snapshot(
+                &bdir,
+                &self.events,
+                &self.todos,
+                &self.prefs,
+                &self.backup_cfg.device_name,
+                true,
+            ) {
+                self.backup_runtime.error = Some(format!("写入恢复前安全快照失败：{e}"));
+                self.store.save_backup_config(&self.backup_cfg);
+                return;
+            }
+        }
+
+        let resolved = apply_sync_resolution(
+            live_base.as_ref(),
+            &self.events,
+            &self.todos,
+            &self.prefs,
+            &envelope,
+            &effective_diff,
+            &ResolutionRequest::default(),
+        );
+        let merged_st_opt =
+            self.merge_screen_time_for_sync(local_st, envelope.screen_time.as_ref());
+        let resolved_env = match build_backup_envelope_with_screen_time(
+            &resolved.events,
+            &resolved.todos,
+            &resolved.prefs,
+            &self.backup_cfg.device_name,
+            merged_st_opt.as_ref().map(|(st, _)| st.clone()),
+        ) {
+            Ok(env) => env,
+            Err(e) => {
+                self.backup_runtime.error = Some(e);
+                self.store.save_backup_config(&self.backup_cfg);
+                return;
+            }
+        };
+
+        match self
+            .store
+            .apply_backup_restore(&resolved_env, RestoreMode::Replace)
+        {
+            Ok((_ev_n, _td_n)) => {
+                self.apply_reloaded_state_after_restore(RestoreMode::Replace, window, cx);
+                let remote_fp =
+                    compute_data_fingerprint(&envelope.data.events, &envelope.data.todos);
+                self.backup_cfg.last_remote_rev = remote_rev;
+                self.backup_cfg.last_synced_fingerprint = format!("{remote_fp:016x}");
+                if let Some(ref cs) = envelope.screen_time_checksum {
+                    self.backup_cfg.last_screen_time_checksum = cs.clone();
+                }
+                if remote_rev > 0 {
+                    self.store.save_sync_base(&SyncBaseSnapshot {
+                        rev: remote_rev,
+                        events: envelope.data.events,
+                        todos: envelope.data.todos,
+                    });
+                }
+                self.backup_runtime.pending_conflict = None;
+                self.backup_runtime.error = None;
+                self.store.save_backup_config(&self.backup_cfg);
+                self.spawn_server_push_checked(
+                    remote_rev,
+                    is_manual,
+                    merged_st_opt,
+                    false,
+                    window,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.backup_runtime.error = Some(e);
+                self.store.save_backup_config(&self.backup_cfg);
+            }
         }
     }
 
@@ -5020,27 +5669,10 @@ impl Day0App {
         if self.backup_runtime.dialog_open {
             return;
         }
-        let env = match build_backup_envelope(
-            &self.events,
-            &self.todos,
-            &self.prefs,
-            &self.backup_cfg.device_name,
-        ) {
-            Ok(e) => e,
-            Err(e) => {
-                self.backup_runtime.error = Some(e);
-                cx.notify();
-                return;
-            }
-        };
-        let json = match serialize_backup_envelope(&env) {
-            Ok(j) => j,
-            Err(e) => {
-                self.backup_runtime.error = Some(e);
-                cx.notify();
-                return;
-            }
-        };
+        let events = self.events.clone();
+        let todos = self.todos.clone();
+        let prefs = self.prefs.clone();
+        let device_name = self.backup_cfg.device_name.clone();
         let default_name = format!("day0-{}.day0backup", Local::now().format("%Y%m%d-%H%M"));
         self.backup_runtime.dialog_open = true;
         self.backup_runtime.error = None;
@@ -5052,6 +5684,24 @@ impl Day0App {
                     let Some(path) = pick_backup_save_path(&default_name) else {
                         return Ok(None);
                     };
+                    let st = if prefs.screen_time_enabled {
+                        build_desktop_screen_time_snapshot(
+                            prefs.clipflow_data_dir.as_deref(),
+                            prefs.lang,
+                            &device_name,
+                        )
+                        .map(|(snapshot, _)| snapshot)
+                    } else {
+                        None
+                    };
+                    let env = build_backup_envelope_with_screen_time(
+                        &events,
+                        &todos,
+                        &prefs,
+                        &device_name,
+                        st,
+                    )?;
+                    let json = serialize_backup_envelope(&env)?;
                     write_backup_to_path(&path, &json)?;
                     Ok(Some(path))
                 })
@@ -5169,6 +5819,46 @@ impl Day0App {
         .detach();
     }
 
+    fn apply_reloaded_state_after_restore(
+        &mut self,
+        mode: RestoreMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.backup_runtime.backup_gen = self.backup_runtime.backup_gen.wrapping_add(1);
+        self.backup_runtime.busy = false;
+        self.events = self.store.load_events();
+        self.todos = self.store.load_todos();
+        self.bump_events_rev();
+        self.bump_todos_rev();
+        self.last_backup_data_rev = self.data_rev();
+        if mode == RestoreMode::Replace {
+            let prev_lang = self.prefs.lang;
+            let mut next_prefs = self.store.load_prefs();
+            if !next_prefs.screen_time_enabled {
+                if next_prefs.view_mode == ViewMode::ScreenTime {
+                    next_prefs.view_mode = ViewMode::Grid;
+                }
+                next_prefs.grid_compare_screen_time = false;
+            }
+            self.prefs = next_prefs;
+            self.sync_ui_after_prefs_reload(prev_lang, window, cx);
+        }
+        self.history = HistoryStack::new();
+        self.draft = None;
+        self.draft_last = None;
+        self.day_peek = None;
+        self.day_peek_last = None;
+        self.agenda_peek = None;
+        self.month_dark_anims.clear();
+        self.year_index_cache.borrow_mut().take();
+        let new_fp = compute_data_fingerprint(&self.events, &self.todos);
+        self.backup_runtime.last_fingerprint = new_fp;
+        let bdir = self.active_backups_dir();
+        self.backup_runtime.local_snapshots = list_local_backup_snapshots(&bdir);
+        new_fp
+    }
+
     pub(crate) fn confirm_restore_backup(
         &mut self,
         mode: RestoreMode,
@@ -5197,37 +5887,12 @@ impl Day0App {
 
         match self.store.apply_backup_restore(&pending.envelope, mode) {
             Ok((ev_n, td_n)) => {
-                self.backup_runtime.backup_gen = self.backup_runtime.backup_gen.wrapping_add(1);
-                self.backup_runtime.busy = false;
-                self.events = self.store.load_events();
-                self.todos = self.store.load_todos();
-                self.bump_events_rev();
-                self.bump_todos_rev();
-                self.last_backup_data_rev = self.data_rev();
-                if mode == RestoreMode::Replace {
-                    let prev_lang = self.prefs.lang;
-                    let mut next_prefs = self.store.load_prefs();
-                    if !next_prefs.screen_time_enabled {
-                        if next_prefs.view_mode == ViewMode::ScreenTime {
-                            next_prefs.view_mode = ViewMode::Grid;
-                        }
-                        next_prefs.grid_compare_screen_time = false;
-                    }
-                    self.prefs = next_prefs;
-                    self.sync_ui_after_prefs_reload(prev_lang, window, cx);
-                }
-                self.history = HistoryStack::new();
-                self.draft = None;
-                self.draft_last = None;
-                self.day_peek = None;
-                self.day_peek_last = None;
-                self.agenda_peek = None;
-                self.month_dark_anims.clear();
-                self.year_index_cache.borrow_mut().take();
-                self.backup_runtime.last_fingerprint =
-                    compute_data_fingerprint(&self.events, &self.todos);
-                let bdir = self.active_backups_dir();
-                self.backup_runtime.local_snapshots = list_local_backup_snapshots(&bdir);
+                self.apply_reloaded_state_after_restore(mode, window, cx);
+                self.backup_cfg.last_synced_fingerprint.clear();
+                self.store.clear_sync_base();
+                self.store.save_backup_config(&self.backup_cfg);
+                self.backup_runtime.pending_conflict = None;
+                self.backup_runtime.pending_post_edit_sync = false;
                 self.backup_runtime.error = None;
                 let summary = match self.prefs.lang {
                     AppLang::Zh => format!("已恢复 {ev_n} 条日程 / {td_n} 项待办"),
@@ -5279,12 +5944,586 @@ impl Day0App {
             self.backup_cfg.server_enabled = enabled;
             self.backup_runtime.error = None;
             self.backup_runtime.status_msg = None;
+            if !enabled {
+                self.backup_runtime.pending_conflict = None;
+            }
             self.store.save_backup_config(&self.backup_cfg);
             cx.notify();
         }
     }
 
-    pub(crate) fn run_backup_now(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    #[allow(clippy::too_many_arguments)]
+    fn handle_remote_backup_outcome(
+        &mut self,
+        outcome: RemoteBackupOutcome,
+        now_ts: i64,
+        local_fp_hex: &str,
+        is_manual: bool,
+        allow_auto_merge: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            RemoteBackupOutcome::Skipped => {
+                self.store.save_backup_config(&self.backup_cfg);
+                if is_manual {
+                    let done = UiText::of(self.prefs.lang).hint_backup_done;
+                    self.backup_runtime.status_msg = Some(done.to_string());
+                    self.flash_hint(done, cx);
+                }
+            }
+            RemoteBackupOutcome::UpToDate { rev } => {
+                self.backup_runtime.error = None;
+                self.backup_runtime.pending_conflict = None;
+                if rev > 0 {
+                    self.backup_cfg.last_remote_rev = rev;
+                }
+                self.backup_cfg.last_remote_backup_ts = now_ts;
+                if self.backup_cfg.last_synced_fingerprint.trim().is_empty() {
+                    self.backup_cfg.last_synced_fingerprint = local_fp_hex.to_string();
+                }
+                if rev > 0 && self.load_valid_sync_base().is_none() {
+                    let cur_fp = compute_data_fingerprint(&self.events, &self.todos);
+                    if format!("{cur_fp:016x}") == local_fp_hex {
+                        self.persist_current_sync_base(rev);
+                    }
+                }
+                self.store.save_backup_config(&self.backup_cfg);
+                if is_manual {
+                    let up_to_date = UiText::of(self.prefs.lang).backup_up_to_date;
+                    self.backup_runtime.status_msg = Some(if rev > 0 {
+                        format!("Rev #{rev}")
+                    } else {
+                        up_to_date.to_string()
+                    });
+                    self.flash_hint(up_to_date, cx);
+                }
+            }
+            RemoteBackupOutcome::Pushed {
+                rev,
+                st_checksum,
+                synced_events,
+                synced_todos,
+            } => {
+                self.backup_runtime.error = None;
+                self.backup_runtime.pending_conflict = None;
+                if rev > 0 {
+                    self.backup_cfg.last_remote_rev = rev;
+                    self.store.save_sync_base(&SyncBaseSnapshot {
+                        rev,
+                        events: synced_events,
+                        todos: synced_todos,
+                    });
+                }
+                self.backup_cfg.last_remote_backup_ts = now_ts;
+                self.backup_cfg.last_synced_fingerprint = local_fp_hex.to_string();
+                if let Some(cs) = st_checksum {
+                    self.backup_cfg.last_screen_time_checksum = cs;
+                }
+                self.store.save_backup_config(&self.backup_cfg);
+                if is_manual {
+                    let done = UiText::of(self.prefs.lang).hint_backup_done;
+                    self.backup_runtime.status_msg = Some(if rev > 0 {
+                        format!("Rev #{rev}")
+                    } else {
+                        done.to_string()
+                    });
+                    self.flash_hint(done, cx);
+                }
+            }
+            RemoteBackupOutcome::AutoPull {
+                remote_rev,
+                envelope,
+                local_st,
+            } => {
+                // 若网络在途期间用户在本地做了新编辑，基于实时本地态重算三向差异：可静默合并且无冲突则自动合并，否则弹冲突提醒
+                let cur_fp = compute_data_fingerprint(&self.events, &self.todos);
+                let cur_fp_hex = format!("{cur_fp:016x}");
+                if cur_fp_hex != local_fp_hex {
+                    let live_base = self.load_valid_sync_base();
+                    let diff = compute_sync_diff(
+                        live_base.as_ref(),
+                        &self.events,
+                        &self.todos,
+                        self.backup_cfg.last_local_edit_ts,
+                        &envelope,
+                        remote_rev,
+                        self.backup_cfg.last_remote_rev,
+                    );
+                    if diff.can_auto_merge {
+                        self.apply_auto_merge_and_push(
+                            remote_rev,
+                            envelope,
+                            diff,
+                            local_st,
+                            &cur_fp_hex,
+                            is_manual,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        self.backup_runtime.pending_conflict =
+                            Some(PendingServerConflict::from_diff(remote_rev, envelope, diff));
+                        self.backup_runtime.error = None;
+                        self.backup_runtime.status_msg = None;
+                        self.store.save_backup_config(&self.backup_cfg);
+                    }
+                    return;
+                }
+
+                let cur_empty = self.events.is_empty() && self.todos.is_empty();
+                if !cur_empty {
+                    let bdir = self.active_backups_dir();
+                    if let Err(e) = write_local_backup_snapshot(
+                        &bdir,
+                        &self.events,
+                        &self.todos,
+                        &self.prefs,
+                        &self.backup_cfg.device_name,
+                        true,
+                    ) {
+                        self.backup_runtime.error = Some(format!("写入恢复前安全快照失败：{e}"));
+                        self.store.save_backup_config(&self.backup_cfg);
+                        return;
+                    }
+                }
+
+                match self
+                    .store
+                    .apply_backup_restore(&envelope, RestoreMode::Replace)
+                {
+                    Ok((_ev_n, _td_n)) => {
+                        let new_fp = self.apply_reloaded_state_after_restore(
+                            RestoreMode::Replace,
+                            window,
+                            cx,
+                        );
+                        self.backup_cfg.last_remote_rev = remote_rev;
+                        self.backup_cfg.last_remote_backup_ts = now_ts;
+                        self.backup_cfg.last_synced_fingerprint = format!("{new_fp:016x}");
+                        if let Some(ref cs) = envelope.screen_time_checksum {
+                            self.backup_cfg.last_screen_time_checksum = cs.clone();
+                        }
+                        self.persist_current_sync_base(remote_rev);
+                        self.backup_runtime.pending_conflict = None;
+                        self.backup_runtime.error = None;
+                        self.store.save_backup_config(&self.backup_cfg);
+                        if is_manual {
+                            let restored = UiText::of(self.prefs.lang).hint_backup_restored;
+                            self.backup_runtime.status_msg = Some(if remote_rev > 0 {
+                                format!("Rev #{remote_rev}")
+                            } else {
+                                restored.to_string()
+                            });
+                            self.flash_hint(restored, cx);
+                        }
+                        // 若桌面端有更新的屏幕时间快照且拉取后的配置仍开启屏幕时间，基于刚拉取的最新日历与 remote_rev 补推一次，不丢失移动端日历修改
+                        if self.prefs.screen_time_enabled {
+                            if let Some((st, st_cs)) = local_st {
+                                if envelope.screen_time_checksum.as_deref() != Some(st_cs.as_str())
+                                {
+                                    self.spawn_server_push_checked(
+                                        remote_rev,
+                                        is_manual,
+                                        Some((st, st_cs)),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.backup_runtime.error = Some(e);
+                        self.store.save_backup_config(&self.backup_cfg);
+                    }
+                }
+            }
+            RemoteBackupOutcome::AutoMerge {
+                remote_rev,
+                envelope,
+                diff,
+                local_st,
+            } => {
+                self.apply_auto_merge_and_push(
+                    remote_rev,
+                    envelope,
+                    diff,
+                    local_st,
+                    local_fp_hex,
+                    is_manual,
+                    window,
+                    cx,
+                );
+            }
+            RemoteBackupOutcome::Conflict {
+                remote_rev,
+                envelope,
+                diff,
+            } => {
+                let cur_fp = compute_data_fingerprint(&self.events, &self.todos);
+                let cur_fp_hex = format!("{cur_fp:016x}");
+                let final_diff = if cur_fp_hex != local_fp_hex {
+                    let live_base = self.load_valid_sync_base();
+                    let re_diff = compute_sync_diff(
+                        live_base.as_ref(),
+                        &self.events,
+                        &self.todos,
+                        self.backup_cfg.last_local_edit_ts,
+                        &envelope,
+                        remote_rev,
+                        self.backup_cfg.last_remote_rev,
+                    );
+                    if allow_auto_merge
+                        && remote_rev > self.backup_cfg.last_remote_rev
+                        && re_diff.can_auto_merge
+                    {
+                        self.apply_auto_merge_and_push(
+                            remote_rev,
+                            envelope,
+                            re_diff,
+                            None,
+                            &cur_fp_hex,
+                            is_manual,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    re_diff
+                } else {
+                    diff
+                };
+                self.backup_runtime.pending_conflict = Some(PendingServerConflict::from_diff(
+                    remote_rev, envelope, final_diff,
+                ));
+                self.backup_runtime.error = None;
+                self.backup_runtime.status_msg = None;
+                self.store.save_backup_config(&self.backup_cfg);
+            }
+            RemoteBackupOutcome::Failed(err) => {
+                self.backup_runtime.last_remote_attempt_ts = now_ts;
+                self.backup_runtime.error = Some(err);
+                self.store.save_backup_config(&self.backup_cfg);
+            }
+        }
+    }
+
+    fn spawn_server_push_checked(
+        &mut self,
+        expected_head_rev: u64,
+        is_manual: bool,
+        prebuilt_st: Option<(ScreenTimeSyncSnapshot, String)>,
+        allow_auto_merge: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.backup_runtime.busy = true;
+        self.backup_runtime.error = None;
+        if is_manual {
+            self.backup_runtime.status_msg = None;
+        }
+        let req_gen = self.backup_runtime.backup_gen;
+        let events = self.events.clone();
+        let todos = self.todos.clone();
+        let prefs = self.prefs.clone();
+        let cfg = self.backup_cfg.clone();
+        let sync_base = self.load_valid_sync_base();
+        let fp = compute_data_fingerprint(&events, &todos);
+        let local_fp_hex = format!("{fp:016x}");
+        cx.notify();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (now_ts, outcome) = cx
+                .background_executor()
+                .spawn(async move {
+                    let st_opt = if prefs.screen_time_enabled {
+                        let live_st = build_desktop_screen_time_snapshot(
+                            prefs.clipflow_data_dir.as_deref(),
+                            prefs.lang,
+                            &cfg.device_name,
+                        );
+                        match (prebuilt_st, live_st) {
+                            (Some((pre, pre_cs)), Some((live, _))) => {
+                                let merged = merge_screen_time_snapshots(&pre, &live);
+                                match compute_screen_time_checksum(&merged) {
+                                    Ok(cs) => Some((merged, cs)),
+                                    Err(_) => Some((pre, pre_cs)),
+                                }
+                            }
+                            (None, Some(pair)) => Some(pair),
+                            (Some(pair), None) => Some(pair),
+                            (None, None) => None,
+                        }
+                    } else {
+                        prebuilt_st
+                    };
+                    let outcome = match build_backup_envelope_with_screen_time(
+                        &events,
+                        &todos,
+                        &prefs,
+                        &cfg.device_name,
+                        st_opt.as_ref().map(|(st, _)| st.clone()),
+                    )
+                    .and_then(|env| serialize_backup_envelope(&env))
+                    {
+                        Ok(json) => match upload_backup_to_server_checked(
+                            &cfg.server_url,
+                            &cfg.server_token,
+                            &json,
+                            Some(expected_head_rev),
+                        ) {
+                            Ok(new_rev) => RemoteBackupOutcome::Pushed {
+                                rev: new_rev,
+                                st_checksum: st_opt.map(|(_, cs)| cs),
+                                synced_events: events,
+                                synced_todos: todos,
+                            },
+                            Err(UploadServerError::Conflict { head_rev }) => {
+                                let resolved_rev = if head_rev > 0 {
+                                    head_rev
+                                } else {
+                                    fetch_server_head_rev(&cfg.server_url, &cfg.server_token)
+                                        .unwrap_or(0)
+                                };
+                                match fetch_latest_backup_from_server(
+                                    &cfg.server_url,
+                                    &cfg.server_token,
+                                ) {
+                                    Ok(envelope) => {
+                                        let classified = classify_remote_divergence(
+                                            &cfg,
+                                            sync_base.as_ref(),
+                                            &events,
+                                            &todos,
+                                            resolved_rev,
+                                            envelope,
+                                            st_opt,
+                                        );
+                                        if !allow_auto_merge || resolved_rev <= expected_head_rev {
+                                            match classified {
+                                                RemoteBackupOutcome::AutoMerge {
+                                                    remote_rev,
+                                                    envelope,
+                                                    diff,
+                                                    ..
+                                                } => RemoteBackupOutcome::Conflict {
+                                                    remote_rev,
+                                                    envelope,
+                                                    diff,
+                                                },
+                                                other => other,
+                                            }
+                                        } else {
+                                            classified
+                                        }
+                                    }
+                                    Err(e) => RemoteBackupOutcome::Failed(e),
+                                }
+                            }
+                            Err(UploadServerError::Failed(e)) => RemoteBackupOutcome::Failed(e),
+                        },
+                        Err(e) => RemoteBackupOutcome::Failed(e),
+                    };
+                    (chrono::Utc::now().timestamp(), outcome)
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this.backup_runtime.backup_gen != req_gen {
+                    return;
+                }
+                this.backup_runtime.busy = false;
+                this.handle_remote_backup_outcome(
+                    outcome,
+                    now_ts,
+                    &local_fp_hex,
+                    is_manual,
+                    allow_auto_merge,
+                    window,
+                    cx,
+                );
+                this.maybe_flush_pending_post_edit_sync(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_conflict_resolution(
+        &mut self,
+        override_opt: Option<GlobalResolutionOverride>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backup_runtime.busy {
+            return;
+        }
+        self.sync_backup_server_inputs(cx);
+        let Some(mut conflict) = self.backup_runtime.pending_conflict.take() else {
+            return;
+        };
+
+        let live_base = self.load_valid_sync_base();
+        let effective_diff = if override_opt.is_none() {
+            let live_diff = compute_sync_diff(
+                live_base.as_ref(),
+                &self.events,
+                &self.todos,
+                self.backup_cfg.last_local_edit_ts,
+                &conflict.envelope,
+                conflict.remote_rev,
+                self.backup_cfg.last_remote_rev,
+            );
+            let has_unseen_conflict = live_diff
+                .event_conflicts
+                .iter()
+                .any(|ec| !conflict.choices.contains_key(&ec.conflict_id))
+                || live_diff
+                    .todo_conflicts
+                    .iter()
+                    .any(|tc| !conflict.choices.contains_key(&tc.conflict_id));
+            if has_unseen_conflict {
+                conflict.refresh_diff(live_diff);
+                conflict.sheet_open = true;
+                conflict.overflow_open = false;
+                self.backup_runtime.pending_conflict = Some(conflict);
+                cx.notify();
+                return;
+            }
+            live_diff
+        } else {
+            conflict.diff.clone()
+        };
+
+        let cur_empty = self.events.is_empty() && self.todos.is_empty();
+        if !cur_empty {
+            let bdir = self.active_backups_dir();
+            if let Err(e) = write_local_backup_snapshot(
+                &bdir,
+                &self.events,
+                &self.todos,
+                &self.prefs,
+                &self.backup_cfg.device_name,
+                true,
+            ) {
+                self.backup_runtime.error = Some(format!("写入恢复前安全快照失败：{e}"));
+                self.backup_runtime.pending_conflict = Some(conflict);
+                cx.notify();
+                return;
+            }
+        }
+
+        let req = ResolutionRequest {
+            choices: conflict.choices.clone(),
+            excluded_safe_ids: conflict.excluded_safe_ids.clone(),
+            global_override: override_opt,
+        };
+        let resolved = apply_sync_resolution(
+            live_base.as_ref(),
+            &self.events,
+            &self.todos,
+            &self.prefs,
+            &conflict.envelope,
+            &effective_diff,
+            &req,
+        );
+
+        let (restore_st_opt, push_st_opt): (
+            Option<ScreenTimeSyncSnapshot>,
+            Option<(ScreenTimeSyncSnapshot, String)>,
+        ) = match override_opt {
+            Some(GlobalResolutionOverride::UseAllLocal) => (None, None),
+            Some(GlobalResolutionOverride::UseAllRemote) => {
+                (conflict.envelope.screen_time.clone(), None)
+            }
+            None => {
+                let merged =
+                    self.merge_screen_time_for_sync(None, conflict.envelope.screen_time.as_ref());
+                (merged.as_ref().map(|(st, _)| st.clone()), merged)
+            }
+        };
+
+        let resolved_env = match build_backup_envelope_with_screen_time(
+            &resolved.events,
+            &resolved.todos,
+            &resolved.prefs,
+            &self.backup_cfg.device_name,
+            restore_st_opt,
+        ) {
+            Ok(env) => env,
+            Err(e) => {
+                self.backup_runtime.error = Some(e);
+                self.backup_runtime.pending_conflict = Some(conflict);
+                cx.notify();
+                return;
+            }
+        };
+
+        match self
+            .store
+            .apply_backup_restore(&resolved_env, RestoreMode::Replace)
+        {
+            Ok((_ev_n, _td_n)) => {
+                let new_fp =
+                    self.apply_reloaded_state_after_restore(RestoreMode::Replace, window, cx);
+                if override_opt == Some(GlobalResolutionOverride::UseAllRemote) {
+                    let now_ts = chrono::Utc::now().timestamp();
+                    self.backup_cfg.last_remote_rev = conflict.remote_rev;
+                    self.backup_cfg.last_remote_backup_ts = now_ts;
+                    self.backup_cfg.last_synced_fingerprint = format!("{new_fp:016x}");
+                    if let Some(ref cs) = conflict.envelope.screen_time_checksum {
+                        self.backup_cfg.last_screen_time_checksum = cs.clone();
+                    }
+                    self.persist_current_sync_base(conflict.remote_rev);
+                    self.store.save_backup_config(&self.backup_cfg);
+                    self.backup_runtime.error = None;
+                    let resolved_msg = UiText::of(self.prefs.lang).conflict_resolved_hint;
+                    self.backup_runtime.status_msg = Some(if conflict.remote_rev > 0 {
+                        format!("Rev #{}", conflict.remote_rev)
+                    } else {
+                        resolved_msg.to_string()
+                    });
+                    self.flash_hint(resolved_msg, cx);
+                    cx.notify();
+                } else {
+                    let remote_fp = compute_data_fingerprint(
+                        &conflict.envelope.data.events,
+                        &conflict.envelope.data.todos,
+                    );
+                    self.backup_cfg.last_remote_rev = conflict.remote_rev;
+                    self.backup_cfg.last_synced_fingerprint = format!("{remote_fp:016x}");
+                    if let Some(ref cs) = conflict.envelope.screen_time_checksum {
+                        self.backup_cfg.last_screen_time_checksum = cs.clone();
+                    }
+                    if conflict.remote_rev > 0 {
+                        self.store.save_sync_base(&SyncBaseSnapshot {
+                            rev: conflict.remote_rev,
+                            events: conflict.envelope.data.events,
+                            todos: conflict.envelope.data.todos,
+                        });
+                    }
+                    self.store.save_backup_config(&self.backup_cfg);
+                    self.spawn_server_push_checked(
+                        conflict.remote_rev,
+                        true,
+                        push_st_opt,
+                        false,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Err(e) => {
+                self.backup_runtime.error = Some(e);
+                self.backup_runtime.pending_conflict = Some(conflict);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn run_backup_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.backup_runtime.busy {
             return;
         }
@@ -5299,76 +6538,93 @@ impl Day0App {
         let todos = self.todos.clone();
         let prefs = self.prefs.clone();
         let cfg = self.backup_cfg.clone();
+        let sync_base = self.load_valid_sync_base();
         let backup_dir = self.active_backups_dir();
+        let cur_data_rev = self.data_rev();
         let fp = compute_data_fingerprint(&events, &todos);
+        let local_fp_hex = format!("{fp:016x}");
+        let local_empty = events.is_empty() && todos.is_empty();
 
-        cx.spawn(async move |weak, cx| {
-            let res = cx
+        cx.spawn_in(window, async move |weak, cx| {
+            let local_fp_bg = local_fp_hex.clone();
+            let res: Result<BackupSyncJobOutput, String> = cx
                 .background_executor()
                 .spawn(async move {
-                    let (_path, _env, json) = write_local_backup_snapshot(
+                    let st_opt = if prefs.screen_time_enabled {
+                        build_desktop_screen_time_snapshot(
+                            prefs.clipflow_data_dir.as_deref(),
+                            prefs.lang,
+                            &cfg.device_name,
+                        )
+                    } else {
+                        None
+                    };
+                    let (_path, _env, json) = write_local_backup_snapshot_with_screen_time(
                         &backup_dir,
                         &events,
                         &todos,
                         &prefs,
                         &cfg.device_name,
                         false,
-                    )
-                    .map_err(|e| (None, None, e))?;
+                        st_opt.as_ref().map(|(st, _)| st.clone()),
+                    )?;
                     let _ = prune_local_backup_snapshots(&backup_dir);
                     let snapshots = list_local_backup_snapshots(&backup_dir);
                     let now_ts = chrono::Utc::now().timestamp();
-                    let remote_res = if cfg.server_enabled {
-                        upload_backup_to_server(&cfg.server_url, &cfg.server_token, &json).map(Some)
+                    let remote = if cfg.server_enabled {
+                        execute_remote_3way_sync(
+                            &cfg,
+                            &events,
+                            &todos,
+                            &prefs,
+                            sync_base.as_ref(),
+                            Some(json),
+                            &local_fp_bg,
+                            local_empty,
+                            st_opt,
+                        )
                     } else {
-                        Ok(None)
+                        RemoteBackupOutcome::Skipped
                     };
-                    match remote_res {
-                        Ok(rev) => Ok((snapshots, now_ts, rev)),
-                        Err(err) => Err((Some(snapshots), Some(now_ts), err)),
-                    }
+                    Ok(BackupSyncJobOutput {
+                        local_written: true,
+                        snapshots: Some(snapshots),
+                        now_ts,
+                        remote,
+                    })
                 })
                 .await;
 
-            let _ = weak.update(cx, |this, cx| {
+            let _ = weak.update_in(cx, |this, window, cx| {
                 if this.backup_runtime.backup_gen != req_gen {
                     return;
                 }
                 this.backup_runtime.busy = false;
                 match res {
-                    Ok((snapshots, now_ts, remote_rev)) => {
-                        this.backup_runtime.local_snapshots = snapshots;
-                        this.backup_runtime.last_fingerprint = fp;
-                        this.backup_cfg.last_local_backup_ts = now_ts;
-                        if let Some(rev) = remote_rev {
-                            this.backup_cfg.last_remote_backup_ts = now_ts;
-                            if rev > 0 {
-                                this.backup_cfg.last_remote_rev = rev;
+                    Ok(out) => {
+                        if out.local_written {
+                            if let Some(snaps) = out.snapshots {
+                                this.backup_runtime.local_snapshots = snaps;
                             }
-                            this.backup_runtime.status_msg = Some(if rev > 0 {
-                                format!("Rev #{rev}")
-                            } else {
-                                UiText::of(this.prefs.lang).hint_backup_done.to_string()
-                            });
-                        } else {
-                            this.backup_runtime.status_msg =
-                                Some(UiText::of(this.prefs.lang).hint_backup_done.to_string());
-                        }
-                        this.store.save_backup_config(&this.backup_cfg);
-                        this.flash_hint(UiText::of(this.prefs.lang).hint_backup_done, cx);
-                    }
-                    Err((maybe_snaps, maybe_ts, err)) => {
-                        if let Some(snaps) = maybe_snaps {
-                            this.backup_runtime.local_snapshots = snaps;
                             this.backup_runtime.last_fingerprint = fp;
+                            this.last_backup_data_rev = cur_data_rev;
+                            this.backup_cfg.last_local_backup_ts = out.now_ts;
                         }
-                        if let Some(ts) = maybe_ts {
-                            this.backup_cfg.last_local_backup_ts = ts;
-                            this.store.save_backup_config(&this.backup_cfg);
-                        }
+                        this.handle_remote_backup_outcome(
+                            out.remote,
+                            out.now_ts,
+                            &local_fp_hex,
+                            true,
+                            true,
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
                         this.backup_runtime.error = Some(err);
                     }
                 }
+                this.maybe_flush_pending_post_edit_sync(window, cx);
                 cx.notify();
             });
         })
@@ -5377,7 +6633,7 @@ impl Day0App {
 
     pub(crate) fn restore_from_backup_server(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.backup_runtime.busy {
@@ -5394,13 +6650,13 @@ impl Day0App {
         let token = self.backup_cfg.server_token.clone();
         let lang = self.prefs.lang;
 
-        cx.spawn(async move |weak, cx| {
+        cx.spawn_in(window, async move |weak, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { fetch_latest_backup_from_server(&url, &token) })
                 .await;
 
-            let _ = weak.update(cx, |this, cx| {
+            let _ = weak.update_in(cx, |this, window, cx| {
                 if this.backup_runtime.backup_gen != req_gen {
                     return;
                 }
@@ -5420,31 +6676,44 @@ impl Day0App {
                         this.backup_runtime.error = Some(e);
                     }
                 }
+                this.maybe_flush_pending_post_edit_sync(window, cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn maybe_run_auto_backup(&mut self, cx: &mut Context<Self>) {
-        if !self.backup_cfg.auto_enabled || self.backup_runtime.busy {
+    fn maybe_run_auto_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.backup_cfg.auto_enabled
+            || self.backup_runtime.busy
+            || self.backup_runtime.pending_conflict.is_some()
+        {
             return;
         }
         self.sync_backup_server_inputs(cx);
         let now_ts = chrono::Utc::now().timestamp();
         let cur_data_rev = self.data_rev();
+        let interval_secs = self.backup_cfg.interval.secs();
+        let local_backoff_ok = now_ts - self.backup_runtime.last_local_attempt_ts >= 300;
         let is_first_baseline = self.backup_cfg.last_local_backup_ts <= 0
             && (!self.events.is_empty() || !self.todos.is_empty());
-        if !is_first_baseline {
-            if cur_data_rev == self.last_backup_data_rev {
-                return;
-            }
-            if now_ts - self.backup_cfg.last_local_backup_ts < self.backup_cfg.interval.secs() {
-                return;
-            }
+        let local_interval_due = is_first_baseline
+            || (now_ts - self.backup_cfg.last_local_backup_ts >= interval_secs);
+        let local_due = local_backoff_ok
+            && (is_first_baseline
+                || (cur_data_rev != self.last_backup_data_rev && local_interval_due));
+        let remote_st_due = self.backup_cfg.has_valid_server()
+            && self.prefs.screen_time_enabled
+            && (now_ts - self.backup_cfg.last_remote_backup_ts >= interval_secs)
+            && (now_ts - self.backup_runtime.last_remote_attempt_ts >= 300);
+        if !local_due && !remote_st_due {
+            return;
         }
         let fp = compute_data_fingerprint(&self.events, &self.todos);
-        if !is_first_baseline && fp == self.backup_runtime.last_fingerprint {
+        let data_changed = is_first_baseline
+            || (cur_data_rev != self.last_backup_data_rev
+                && fp != self.backup_runtime.last_fingerprint);
+        if !data_changed && !remote_st_due {
             self.last_backup_data_rev = cur_data_rev;
             return;
         }
@@ -5455,63 +6724,110 @@ impl Day0App {
         let todos = self.todos.clone();
         let prefs = self.prefs.clone();
         let cfg = self.backup_cfg.clone();
+        let sync_base = self.load_valid_sync_base();
         let backup_dir = self.active_backups_dir();
+        let local_fp_hex = format!("{fp:016x}");
+        let local_empty = events.is_empty() && todos.is_empty();
 
-        cx.spawn(async move |weak, cx| {
-            let res = cx
+        cx.spawn_in(window, async move |weak, cx| {
+            let local_fp_bg = local_fp_hex.clone();
+            let res: Result<BackupSyncJobOutput, String> = cx
                 .background_executor()
                 .spawn(async move {
-                    let (_path, _env, json) = write_local_backup_snapshot(
-                        &backup_dir,
-                        &events,
-                        &todos,
-                        &prefs,
-                        &cfg.device_name,
-                        false,
-                    )?;
-                    let _ = prune_local_backup_snapshots(&backup_dir);
-                    let snapshots = list_local_backup_snapshots(&backup_dir);
-                    let done_ts = chrono::Utc::now().timestamp();
-                    let remote_res = if cfg.has_valid_server() {
-                        Some(upload_backup_to_server(
-                            &cfg.server_url,
-                            &cfg.server_token,
-                            &json,
-                        ))
+                    let st_opt = if prefs.screen_time_enabled {
+                        build_desktop_screen_time_snapshot(
+                            prefs.clipflow_data_dir.as_deref(),
+                            prefs.lang,
+                            &cfg.device_name,
+                        )
                     } else {
                         None
                     };
-                    Ok::<_, String>((snapshots, done_ts, remote_res))
+                    let has_fresh_st = st_opt
+                        .as_ref()
+                        .is_some_and(|(_, cs)| !cs.is_empty() && cs != &cfg.last_screen_time_checksum);
+                    let need_local_write = local_backoff_ok
+                        && (is_first_baseline
+                            || (local_due && data_changed)
+                            || (has_fresh_st && local_interval_due));
+
+                    let (local_written, snapshots, pre_json) = if need_local_write {
+                        let (_path, _env, json) = write_local_backup_snapshot_with_screen_time(
+                            &backup_dir,
+                            &events,
+                            &todos,
+                            &prefs,
+                            &cfg.device_name,
+                            false,
+                            st_opt.as_ref().map(|(st, _)| st.clone()),
+                        )?;
+                        let _ = prune_local_backup_snapshots(&backup_dir);
+                        let snaps = list_local_backup_snapshots(&backup_dir);
+                        (true, Some(snaps), Some(json))
+                    } else {
+                        (false, None, None)
+                    };
+
+                    let now_ts = chrono::Utc::now().timestamp();
+                    let remote = if cfg.has_valid_server() {
+                        execute_remote_3way_sync(
+                            &cfg,
+                            &events,
+                            &todos,
+                            &prefs,
+                            sync_base.as_ref(),
+                            pre_json,
+                            &local_fp_bg,
+                            local_empty,
+                            st_opt,
+                        )
+                    } else {
+                        RemoteBackupOutcome::Skipped
+                    };
+
+                    Ok(BackupSyncJobOutput {
+                        local_written,
+                        snapshots,
+                        now_ts,
+                        remote,
+                    })
                 })
                 .await;
 
-            let _ = weak.update(cx, |this, cx| {
+            let _ = weak.update_in(cx, |this, window, cx| {
                 if this.backup_runtime.backup_gen != req_gen {
                     return;
                 }
                 this.backup_runtime.busy = false;
-                if let Ok((snapshots, done_ts, remote_res)) = res {
-                    this.backup_runtime.local_snapshots = snapshots;
-                    this.backup_runtime.last_fingerprint = fp;
-                    this.last_backup_data_rev = cur_data_rev;
-                    this.backup_cfg.last_local_backup_ts = done_ts;
-                    if let Some(rr) = remote_res {
-                        match rr {
-                            Ok(rev) => {
-                                this.backup_cfg.last_remote_backup_ts = done_ts;
-                                if rev > 0 {
-                                    this.backup_cfg.last_remote_rev = rev;
-                                }
-                                this.backup_runtime.error = None;
+                match res {
+                    Ok(out) => {
+                        if out.local_written {
+                            if let Some(snaps) = out.snapshots {
+                                this.backup_runtime.local_snapshots = snaps;
                             }
-                            Err(e) => {
-                                this.backup_runtime.error = Some(e);
-                            }
+                            this.backup_runtime.last_fingerprint = fp;
+                            this.last_backup_data_rev = cur_data_rev;
+                            this.backup_cfg.last_local_backup_ts = out.now_ts;
+                            this.backup_runtime.error = None;
                         }
+                        this.handle_remote_backup_outcome(
+                            out.remote,
+                            out.now_ts,
+                            &local_fp_hex,
+                            false,
+                            true,
+                            window,
+                            cx,
+                        );
                     }
-                    this.store.save_backup_config(&this.backup_cfg);
-                    cx.notify();
+                    Err(err) => {
+                        this.backup_runtime.last_local_attempt_ts =
+                            chrono::Utc::now().timestamp();
+                        this.backup_runtime.error = Some(err);
+                    }
                 }
+                this.maybe_flush_pending_post_edit_sync(window, cx);
+                cx.notify();
             });
         })
         .detach();
@@ -5564,6 +6880,7 @@ impl Day0App {
     }
 
     pub(crate) fn save_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prep_slider.update(cx, |s, cx| s.cancel_drag(cx));
         self.ruler_drag = None;
         self.ruler_expanded = false;
         self.popover_time_picker = 0;
@@ -5587,6 +6904,7 @@ impl Day0App {
     }
 
     pub(crate) fn delete_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prep_slider.update(cx, |s, cx| s.cancel_drag(cx));
         self.ruler_drag = None;
         self.ruler_expanded = false;
         self.popover_time_picker = 0;
@@ -5756,6 +7074,7 @@ impl Day0App {
         let loc_label = UiText::localize_action(self.prefs.lang, label);
         self.bump_events_rev();
         self.bump_todos_rev();
+        self.note_local_data_edit(cx);
         self.flash_hint(format!("{}{loc_label}", txt.hint_undone_prefix), cx);
     }
 
@@ -5858,11 +7177,13 @@ impl Day0App {
         let loc_label = UiText::localize_action(self.prefs.lang, label);
         self.bump_events_rev();
         self.bump_todos_rev();
+        self.note_local_data_edit(cx);
         self.flash_hint(format!("{}{loc_label}", txt.hint_redone_prefix), cx);
     }
 
     pub(crate) fn toggle_event_completed(&mut self, event_id: &str, cx: &mut Context<Self>) {
         let mut linked_todo: Option<(String, bool)> = None;
+        let mut touched = false;
         if let Some(ev) = self.events.iter_mut().find(|e| e.id == event_id) {
             ev.completed = !ev.completed;
             let _ = self.store.upsert_event(ev);
@@ -5870,6 +7191,7 @@ impl Day0App {
                 linked_todo = Some((tid, ev.completed));
             }
             self.bump_events_rev();
+            touched = true;
         }
         if let Some((tid, done)) = linked_todo {
             if let Some(todo) = self.todos.iter_mut().find(|t| t.id == tid) {
@@ -5877,6 +7199,9 @@ impl Day0App {
                 let _ = self.store.upsert_todo(todo);
                 self.bump_todos_rev();
             }
+        }
+        if touched {
+            self.note_local_data_edit(cx);
         }
         cx.notify();
     }
@@ -5899,6 +7224,7 @@ impl Day0App {
             let tid = todo.id.clone();
             self.todos.insert(0, todo);
             self.bump_todos_rev();
+            self.note_local_data_edit(cx);
             self.todo_arrival = Some((tid, Instant::now()));
             self.flash_hint(UiText::of(self.prefs.lang).hint_added_todo, cx);
         }
@@ -5975,6 +7301,7 @@ impl Day0App {
             }
         }
         self.bump_todos_rev();
+        self.note_local_data_edit(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -5994,11 +7321,13 @@ impl Day0App {
     ) {
         self.todo_new_color = color;
         let mut linked_ev: Option<String> = None;
+        let mut touched = false;
         if let Some(todo) = self.todos.iter_mut().find(|t| t.id == todo_id) {
             todo.color = color;
             let _ = self.store.upsert_todo(todo);
             linked_ev = todo.scheduled_event_id.clone();
             self.bump_todos_rev();
+            touched = true;
         }
         if let Some(ev_id) = linked_ev {
             let mut pushed = None;
@@ -6011,6 +7340,9 @@ impl Day0App {
             if let Some(ev) = pushed {
                 self.push_event_to_google_if_connected(ev, cx);
             }
+        }
+        if touched {
+            self.note_local_data_edit(cx);
         }
         cx.notify();
     }
@@ -6025,6 +7357,7 @@ impl Day0App {
             todo.due_date = due_date;
             let _ = self.store.upsert_todo(todo);
             self.bump_todos_rev();
+            self.note_local_data_edit(cx);
         }
         cx.notify();
     }
@@ -6122,6 +7455,7 @@ impl Day0App {
 
     pub(crate) fn toggle_todo(&mut self, todo_id: &str, cx: &mut Context<Self>) {
         let mut linked_ev: Option<(String, bool)> = None;
+        let mut touched = false;
         if let Some(todo) = self.todos.iter_mut().find(|t| t.id == todo_id) {
             todo.completed = !todo.completed;
             let _ = self.store.upsert_todo(todo);
@@ -6129,6 +7463,7 @@ impl Day0App {
                 linked_ev = Some((ev_id, todo.completed));
             }
             self.bump_todos_rev();
+            touched = true;
         }
         if let Some((ev_id, done)) = linked_ev {
             if let Some(ev) = self.events.iter_mut().find(|e| e.id == ev_id) {
@@ -6136,6 +7471,9 @@ impl Day0App {
                 let _ = self.store.upsert_event(ev);
                 self.bump_events_rev();
             }
+        }
+        if touched {
+            self.note_local_data_edit(cx);
         }
         cx.notify();
     }
@@ -6177,6 +7515,7 @@ impl Day0App {
                     }
                 }
             }
+            self.note_local_data_edit(cx);
             self.history.push(UndoAction::DeleteTodo {
                 label: "删除待办",
                 removed_todo,
@@ -6230,6 +7569,7 @@ impl Day0App {
                 self.bump_todos_rev();
             }
             self.delete_event_from_google_if_connected(&removed_event, cx);
+            self.note_local_data_edit(cx);
             self.history.push(UndoAction::UnscheduleTodo {
                 label: "退回待办",
                 todo_before,
@@ -6291,6 +7631,7 @@ impl Day0App {
             let new_tid = created_todo.id.clone();
             self.todos.insert(0, created_todo.clone());
             self.bump_todos_rev();
+            self.note_local_data_edit(cx);
             self.todo_arrival = Some((new_tid, Instant::now()));
             self.history.push(UndoAction::ConvertEventToTodo {
                 label: if is_recurring { "复制为待办" } else { "转为待办" },
@@ -6411,6 +7752,7 @@ impl Day0App {
             self.bump_events_rev();
             self.bump_todos_rev();
             self.push_event_to_google_if_connected(ev.clone(), cx);
+            self.note_local_data_edit(cx);
             self.history.push(UndoAction::ScheduleTodo {
                 label: "排入日程",
                 todo_before,
@@ -7391,6 +8733,10 @@ impl Day0App {
                 self.close_update_modal(cx);
                 return;
             }
+            if self.is_conflict_sheet_open() {
+                self.close_conflict_sheet(window, cx);
+                return;
+            }
             if self.prefs_window_open {
                 self.close_settings_window(window, cx);
                 return;
@@ -7464,6 +8810,7 @@ impl Day0App {
         }
 
         let modal_blocking = self.updater.modal_open
+            || self.is_conflict_sheet_open()
             || self.prefs_window_open
             || self.settings_open
             || self.view_menu_open
@@ -8110,12 +9457,33 @@ impl Day0App {
                                                             ))
                                                         }),
                                                 )
-                                                .child(self.render_settings_trigger(
-                                                    settings_open_t,
-                                                    pal,
-                                                    window,
-                                                    cx,
-                                                )),
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .child(self.render_settings_trigger(
+                                                            settings_open_t,
+                                                            pal,
+                                                            window,
+                                                            cx,
+                                                        ))
+                                                        .when(
+                                                            self.backup_runtime
+                                                                .pending_conflict
+                                                                .is_some(),
+                                                            |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .top(px(1.5))
+                                                                        .right(px(1.5))
+                                                                        .w(px(6.5))
+                                                                        .h(px(6.5))
+                                                                        .rounded(px(999.0))
+                                                                        .bg(rgb(CONFLICT_AMBER)),
+                                                                )
+                                                            },
+                                                        ),
+                                                ),
                                         ),
                                 )
                                 // 3. 右侧通顶玻璃待办抽屉顶盖占位（与下方抽屉对齐，扣除 Windows 3 颗 34px 窗口按钮 = 102px）
@@ -8302,12 +9670,31 @@ impl Day0App {
                                         ))
                                     }),
                             )
-                            .child(self.render_settings_trigger(
-                                settings_open_t,
-                                pal,
-                                window,
-                                cx,
-                            )),
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(self.render_settings_trigger(
+                                        settings_open_t,
+                                        pal,
+                                        window,
+                                        cx,
+                                    ))
+                                    .when(
+                                        self.backup_runtime.pending_conflict.is_some(),
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(1.5))
+                                                    .right(px(1.5))
+                                                    .w(px(6.5))
+                                                    .h(px(6.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgb(CONFLICT_AMBER)),
+                                            )
+                                        },
+                                    ),
+                            ),
                     ),
             )
             .into_any_element()
@@ -8328,7 +9715,6 @@ impl Day0App {
         let is_glass = self.is_glass();
         let g = pal.glass(self.prefs.dark_mode);
         let is_st = self.prefs.view_mode == ViewMode::ScreenTime;
-        let is_month_or_year = matches!(self.prefs.view_mode, ViewMode::Month | ViewMode::Year);
         let (title_text, sub_text, date_badge) = if is_st {
             let (t, s, show_today) = self.screen_time_header_meta();
             (t, s, show_today.then_some(txt.today))
@@ -8971,6 +10357,7 @@ impl Day0App {
                                 this.span_menu_open = !this.span_menu_open;
                                 this.screen_time.bucket_menu_open = false;
                                 if this.span_menu_open {
+                                    this.zoom_slider.update(cx, |s, cx| s.cancel_drag(cx));
                                     this.span_menu_hover = match this.prefs.view_mode {
                                         ViewMode::Month => DAY_SPAN_OPTIONS.len(),
                                         ViewMode::Year => DAY_SPAN_OPTIONS.len() + 1,
@@ -8994,26 +10381,58 @@ impl Day0App {
                                     }),
                             )
                     })
-                    .when(!is_month_or_year && avail_w >= 860.0, |row| {
-                        row.child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .h(px(28.0))
-                                .px_2p5()
-                                .gap_2()
-                                .items_center()
-                                .rounded(px(999.0))
-                                .bg(if is_glass { g.pill_track } else { pal.bg_pill })
-                                .border_1()
-                                .border_color(if is_glass { g.border } else { pal.border })
-                                .child(
-                                    Icon::new(IconName::MoveHorizontal)
-                                        .xsmall()
-                                        .text_color(pal.text_muted),
-                                )
-                                .child(div().w(px(72.0)).child(Slider::new(&self.zoom_slider))),
-                        )
-                    })
+                    .when(
+                        {
+                            let zoom_min_w = if self.prefs.screen_time_enabled {
+                                1040.0
+                            } else {
+                                880.0
+                            };
+                            self.prefs.view_mode == ViewMode::Grid && avail_w >= zoom_min_w
+                        },
+                        |row| {
+                            let zoom_overlay_allowed = !(self.prefs_window_open
+                                || self.is_conflict_sheet_open()
+                                || self.settings_open
+                                || self.view_menu_open
+                                || self.span_menu_open
+                                || self.draft.is_some()
+                                || self.nl_mode == NlMode::Composing
+                                || self.onboarding_open
+                                || self.updater.modal_open);
+                            row.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .h(px(28.0))
+                                    .px_2p5()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(px(999.0))
+                                    .bg(if is_glass { g.pill_track } else { pal.bg_pill })
+                                    .border_1()
+                                    .border_color(if is_glass { g.border } else { pal.border })
+                                    .child(
+                                        Icon::new(IconName::MoveHorizontal)
+                                            .xsmall()
+                                            .text_color(pal.text_muted),
+                                    )
+                                    .child(
+                                        div().w(px(96.0)).child(
+                                            Slider::new(&self.zoom_slider)
+                                                .compact(true)
+                                                .accent(pal.today_badge_bg)
+                                                .allow_unclipped_overlay(zoom_overlay_allowed)
+                                                .format_value(|v| {
+                                                    let pct = (v / DEFAULT_HOUR_HEIGHT * 100.0)
+                                                        .round()
+                                                        as i32;
+                                                    format!("{pct}%")
+                                                }),
+                                        ),
+                                    ),
+                            )
+                        },
+                    )
             })
     }
 
@@ -9352,6 +10771,29 @@ impl Render for Day0App {
             window,
             cx,
         );
+        let conflict_pill_visible = self
+            .backup_runtime
+            .pending_conflict
+            .as_ref()
+            .is_some_and(|c| !c.banner_dismissed && !c.sheet_open);
+        let conflict_pill_t = spring(
+            "day0-conflict-pill-vis",
+            if conflict_pill_visible { 1.0_f32 } else { 0.0_f32 },
+            SPRING_CONTROL,
+            window,
+            cx,
+        );
+        let conflict_sheet_open_t = spring(
+            "day0-conflict-sheet-open",
+            if self.is_conflict_sheet_open() {
+                1.0_f32
+            } else {
+                0.0_f32
+            },
+            CONFLICT_SHEET_SPRING,
+            window,
+            cx,
+        );
         let update_open_t = spring(
             "day0-update-modal-open",
             if self.updater.modal_open {
@@ -9520,6 +10962,9 @@ impl Render for Day0App {
         let day_marker_popover =
             self.render_day_marker_popover(day_marker_open_t, pal, window, cx);
         let st_popover = self.render_screen_time_popover(st_popover_open_t, pal, window, cx);
+        let conflict_pill = self.render_conflict_floating_pill(conflict_pill_t, pal, cx);
+        let conflict_sheet =
+            self.render_conflict_sheet(conflict_sheet_open_t, pal, window, cx);
         let onboarding_overlay = self.render_onboarding_overlay(pal, window, cx);
 
         div()
@@ -9636,12 +11081,14 @@ impl Render for Day0App {
             .when(self.view_menu_open || view_menu_open_t > 0.03, |el| {
                 el.child(self.render_view_options_menu(view_menu_open_t, pal, window, cx))
             })
+            .when_some(conflict_pill, |el, pill| el.child(pill))
             .when(self.prefs_window_open || prefs_open_t > 0.03, |el| {
                 el.child(self.render_settings_window(prefs_open_t, pal, window, cx))
             })
             .when(self.updater.modal_open || update_open_t > 0.03, |el| {
                 el.child(self.render_update_modal(update_open_t, pal, window, cx))
             })
+            .when_some(conflict_sheet, |el, sheet| el.child(sheet))
             .when_some(todo_ghost, |el, ghost| el.child(ghost))
             .when_some(month_drag_ghost, |el, ghost| el.child(ghost))
             .when_some(draft_for_render, |el, draft| {

@@ -325,7 +325,7 @@ pub fn build_icloud_put_payload(
         .external_source
         .as_deref()
         .is_some_and(|s| s.starts_with("icloud:"))
-        .then(|| ev.external_id.as_deref())
+        .then_some(ev.external_id.as_deref())
         .flatten()
         .map(|h| h.split('#').next().unwrap_or(h))
         .filter(|h| !h.is_empty() && h.ends_with(".ics"));
@@ -388,11 +388,10 @@ pub fn icloud_hex_color_to_day0(raw: &str) -> CalendarColor {
 
 fn strip_cdata(s: &str) -> &str {
     let t = s.trim();
-    if let Some(rest) = t.strip_prefix("<![CDATA[") {
-        if let Some(inner) = rest.strip_suffix("]]>") {
+    if let Some(rest) = t.strip_prefix("<![CDATA[")
+        && let Some(inner) = rest.strip_suffix("]]>") {
             return inner;
         }
-    }
     s
 }
 

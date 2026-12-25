@@ -341,11 +341,10 @@ pub fn parse_nl_schedule_at(
 
     // 11. 清理残留连接词和标点得到干净标题
     let mut title = clean_title(&work);
-    if title.is_empty() {
-        if let Some(loc) = location.as_deref() {
+    if title.is_empty()
+        && let Some(loc) = location.as_deref() {
             title = loc.to_string();
         }
-    }
 
     let target = if is_todo {
         NlTargetKind::Todo
@@ -458,8 +457,8 @@ pub fn solve_candidates(
     }
 
     // 精确单点模式：优先直接给出精确时段（支持深夜跨午夜至 +4:00）
-    if let Some(TimeConstraint::Exact(exact_start)) = spec.time {
-        if !spec.day_soft && !spec.time_soft {
+    if let Some(TimeConstraint::Exact(exact_start)) = spec.time
+        && !spec.day_soft && !spec.time_soft {
             let busy = day_busy_intervals(events, target_day);
             let end_min = (exact_start + dur).min(28 * 60);
             let clash = has_conflict(&busy, exact_start, end_min);
@@ -542,18 +541,17 @@ pub fn solve_candidates(
             }
             return out;
         }
-    }
 
     // 模糊时段 / 软约束全周寻位求解
     let mut results: Vec<SlotCandidate> = Vec::new();
     for &day in &scan_days {
-        let day_match = spec.date.map_or(true, |d| d == day);
+        let day_match = spec.date.is_none_or(|d| d == day);
         if !day_match && !spec.day_soft {
             continue;
         }
         let busy = day_busy_intervals(events, day);
         let min_start = if day == today {
-            ((now_mins + 29) / 30) * 30
+            now_mins.div_ceil(30) * 30
         } else {
             8 * 60
         }
@@ -609,8 +607,8 @@ fn scan_day_slots(
     let mut picked: Vec<SlotCandidate> = Vec::new();
     let mut cursor = scan_start.max(min_start);
     // 对齐到 30 分钟步长，视觉清爽不杂乱
-    if cursor % 30 != 0 {
-        cursor = ((cursor + 29) / 30) * 30;
+    if !cursor.is_multiple_of(30) {
+        cursor = cursor.div_ceil(30) * 30;
     }
 
     while cursor + dur <= scan_end && picked.len() < max_per_day {
@@ -621,7 +619,7 @@ fn scan_day_slots(
                 .iter()
                 .any(|p| cursor < p.end_min && end_min > p.start_min);
             if !overlaps_picked {
-                let day_ok = spec.date.map_or(true, |d| d == day);
+                let day_ok = spec.date.is_none_or(|d| d == day);
                 let time_ok = match spec.time {
                     Some(TimeConstraint::Window {
                         start_min, end_min: we, ..
@@ -762,12 +760,10 @@ fn find_prep_slot(busy: &[(u16, u16)], main_start: u16, prep_mins: u16) -> Optio
             .iter()
             .filter(|&&(bs, be)| candidate_start < be && candidate_end > bs)
             .min_by_key(|&&(bs, _)| bs)
-        {
-            if bs < candidate_end {
+            && bs < candidate_end {
                 candidate_end = bs;
                 continue;
             }
-        }
         candidate_end = candidate_end.saturating_sub(15);
     }
     None
@@ -786,12 +782,10 @@ fn find_followup_slot(busy: &[(u16, u16)], main_end: u16, fu_mins: u16) -> Optio
             .iter()
             .filter(|&&(bs, be)| candidate_start < be && candidate_end > bs)
             .max_by_key(|&&(_, be)| be)
-        {
-            if be > candidate_start {
+            && be > candidate_start {
                 candidate_start = be;
                 continue;
             }
-        }
         candidate_start += 15;
     }
     None
@@ -894,11 +888,10 @@ fn find_concat3(s: &str, a: &str, b: &str, c: &str) -> Option<usize> {
     while let Some(rel) = s[from..].find(a) {
         let pos = from + rel;
         let after_a = &s[pos + a.len()..];
-        if let Some(after_b) = after_a.strip_prefix(b) {
-            if after_b.starts_with(c) {
+        if let Some(after_b) = after_a.strip_prefix(b)
+            && after_b.starts_with(c) {
                 return Some(pos);
             }
-        }
         let step = s[pos..].chars().next().map_or(1, char::len_utf8);
         from = pos + step;
     }
@@ -951,8 +944,22 @@ fn replace_ci_word(s: &mut String, pat_lower: &str) -> Option<String> {
 
 /// 替换时间片段时同时吸收紧邻的英文介词（`at ` / `from `）与日语助词（`に` / `まで` / `の`），并写入边界哨兵。
 fn replace_time_span(work: &mut String, pat: &str) -> bool {
-    let Some(pos) = work.find(pat) else {
+    if pat.is_empty() {
         return false;
+    }
+    let mut search_from = 0usize;
+    let pos = loop {
+        let Some(rel) = work[search_from..].find(pat) else {
+            return false;
+        };
+        let candidate = search_from + rel;
+        let cand_end = candidate + pat.len();
+        // 避免 `"2時間 午後2時"` 中的 `"2時"` 误替换前面 `"2時間"` 的前缀
+        if pat.ends_with('時') && work[cand_end..].starts_with('間') {
+            search_from = cand_end;
+            continue;
+        }
+        break candidate;
     };
     let mut start = pos;
     let mut end = pos + pat.len();
@@ -973,9 +980,9 @@ fn replace_time_span(work: &mut String, pat: &str) -> bool {
         start -= 'の'.len_utf8();
     }
 
-    // 后置日语助词 `までに` / `まで` / `に` / 中文 `整`
+    // 后置日语助词 `までに` / `まで` / `から` / `に` / 中文 `整`
     let after = &work[end..];
-    for suf in ["までに", "まで", "に", "整"] {
+    for suf in ["までに", "まで", "から", "に", "整"] {
         if after.starts_with(suf) {
             end += suf.len();
             break;
@@ -1028,8 +1035,8 @@ fn extract_notes(work: &mut String, tokens: &mut Vec<NlToken>) -> String {
         return String::new();
     }
     for cue in ["备注：", "备注:", "说明：", "说明:", "メモ：", "メモ:", "note:", "notes:"] {
-        if let Some(pos) = find_ascii_ci_from(work, cue, 0) {
-            if work.is_char_boundary(pos) && work.is_char_boundary(pos + cue.len()) {
+        if let Some(pos) = find_ascii_ci_from(work, cue, 0)
+            && work.is_char_boundary(pos) && work.is_char_boundary(pos + cue.len()) {
                 let tail = work[pos + cue.len()..].trim().to_string();
                 let cue_raw = work[pos..pos + cue.len()].trim_end_matches([':', '：']).to_string();
                 work.truncate(pos);
@@ -1042,7 +1049,6 @@ fn extract_notes(work: &mut String, tokens: &mut Vec<NlToken>) -> String {
                     return tail;
                 }
             }
-        }
     }
     String::new()
 }
@@ -1068,11 +1074,10 @@ fn extract_todo_intent(work: &mut String, tokens: &mut Vec<NlToken>) -> bool {
     for kw in cjk_cues {
         if let Some(pos) = work.find(kw) {
             let mut end = pos + kw.len();
-            if let Some(ch) = work[end..].chars().next() {
-                if ch == ':' || ch == '：' {
+            if let Some(ch) = work[end..].chars().next()
+                && (ch == ':' || ch == '：') {
                     end += ch.len_utf8();
                 }
-            }
             let matched = work[pos..pos + kw.len()].to_string();
             work.replace_range(pos..end, TOKEN_SEP);
             tokens.push(NlToken {
@@ -1088,14 +1093,12 @@ fn extract_todo_intent(work: &mut String, tokens: &mut Vec<NlToken>) -> bool {
         for kw in ascii_cues {
             if let Some(m) = replace_ci_word(work, kw) {
                 let trimmed = work.trim_start();
-                if trimmed.starts_with(':') || trimmed.starts_with('：') {
-                    if let Some(pos) = work.find([':', '：']) {
-                        if work[..pos].trim().is_empty() {
+                if (trimmed.starts_with(':') || trimmed.starts_with('：'))
+                    && let Some(pos) = work.find([':', '：'])
+                        && work[..pos].trim().is_empty() {
                             let ch_len = work[pos..].chars().next().map_or(1, char::len_utf8);
                             work.replace_range(pos..pos + ch_len, " ");
                         }
-                    }
-                }
                 tokens.push(NlToken {
                     kind: NlTokenKind::Todo,
                     text: m,
@@ -1300,11 +1303,10 @@ fn next_month_day(today: NaiveDate, day: u32) -> Option<NaiveDate> {
     if !(1..=31).contains(&day) {
         return None;
     }
-    if let Some(cand) = NaiveDate::from_ymd_opt(today.year(), today.month(), day) {
-        if cand >= today {
+    if let Some(cand) = NaiveDate::from_ymd_opt(today.year(), today.month(), day)
+        && cand >= today {
             return Some(cand);
         }
-    }
     let (ny, nm) = if today.month() == 12 {
         (today.year() + 1, 1)
     } else {
@@ -1433,9 +1435,9 @@ fn extract_recurrence(
                     } else {
                         ""
                     };
-                    if !suffix.is_empty() {
-                        if let Ok(day_num) = digits.parse::<u32>() {
-                            if let Some(d) = next_month_day(today, day_num) {
+                    if !suffix.is_empty()
+                        && let Ok(day_num) = digits.parse::<u32>()
+                            && let Some(d) = next_month_day(today, day_num) {
                                 let matched = format!("{m_pref}{digits}{suffix}");
                                 replace_once(work, &matched);
                                 tokens.push(NlToken {
@@ -1444,8 +1446,6 @@ fn extract_recurrence(
                                 });
                                 return (Recurrence::Monthly, Some(d));
                             }
-                        }
-                    }
                 }
             }
         }
@@ -1567,7 +1567,7 @@ fn extract_relative_offset(
                 let (val_mins, num_raw) = if !num_str.is_empty() {
                     if let Ok(v) = num_str.parse::<f32>() {
                         let mins = (v * mult as f32).round() as u16;
-                        ((mins >= 1 && mins <= 12 * 60).then_some(mins), num_str)
+                        ((1..=12 * 60).contains(&mins).then_some(mins), num_str)
                     } else {
                         (None, String::new())
                     }
@@ -1576,7 +1576,7 @@ fn extract_relative_offset(
                     (
                         zh_opt.and_then(|v| {
                             let mins = v.saturating_mul(mult);
-                            (mins >= 1 && mins <= 12 * 60).then_some(mins)
+                            (1..=12 * 60).contains(&mins).then_some(mins)
                         }),
                         zh_raw,
                     )
@@ -1613,8 +1613,8 @@ fn extract_relative_offset(
             return Some((date, start_min, off));
         }
     }
-    if let Some(in_pos) = find_ascii_ci_from(work, "in ", 0) {
-        if work.is_char_boundary(in_pos) && is_ascii_word_boundary(work, in_pos, in_pos + 2) {
+    if let Some(in_pos) = find_ascii_ci_from(work, "in ", 0)
+        && work.is_char_boundary(in_pos) && is_ascii_word_boundary(work, in_pos, in_pos + 2) {
             let after_in = &work[in_pos + 3..];
             let num_len = after_in
                 .bytes()
@@ -1640,8 +1640,7 @@ fn extract_relative_offset(
                             .chars()
                             .next()
                             .is_none_or(|c| !c.is_ascii_alphanumeric())
-                        {
-                            if let Ok(v) = num_str.parse::<u16>() {
+                            && let Ok(v) = num_str.parse::<u16>() {
                                 let off = v.saturating_mul(mult);
                                 if (1..=12 * 60).contains(&off) {
                                     let ws_len = after_in[num_len..].len() - rest.len();
@@ -1658,12 +1657,10 @@ fn extract_relative_offset(
                                     return Some((date, start_min, off));
                                 }
                             }
-                        }
                     }
                 }
             }
         }
-    }
 
     None
 }
@@ -2078,7 +2075,7 @@ fn next_weekday(today: NaiveDate, target: Weekday, force_next_week: bool) -> Nai
 }
 
 /// 检查并吸收紧贴日期前后出现的截止/介词修饰词（如 `周五前` / `明天截止` / `明日までに` / `due tomorrow` / `on Dec 25` / `来週の水曜の`）。
-fn consume_deadline_around(work: &mut String, date_pos: usize, date_len: usize) -> (usize, usize, bool) {
+fn consume_deadline_around(work: &str, date_pos: usize, date_len: usize) -> (usize, usize, bool) {
     let mut start = date_pos;
     let mut end = date_pos + date_len;
     let mut found = false;
@@ -2391,8 +2388,8 @@ fn find_month_day(s: &str) -> Option<(Option<i32>, u32, u32, String)> {
                         .chars()
                         .rev()
                         .collect();
-                    if y_digits.len() == 4 {
-                        if let Ok(year) = y_digits.parse::<i32>() {
+                    if y_digits.len() == 4
+                        && let Ok(year) = y_digits.parse::<i32>() {
                             return Some((
                                 Some(year),
                                 month,
@@ -2400,7 +2397,6 @@ fn find_month_day(s: &str) -> Option<(Option<i32>, u32, u32, String)> {
                                 format!("{y_digits}年{m_digits}月{d_digits}{suffix}"),
                             ));
                         }
-                    }
                 }
                 return Some((None, month, day, format!("{m_digits}月{d_digits}{suffix}")));
             }
@@ -2467,14 +2463,12 @@ fn find_month_day(s: &str) -> Option<(Option<i32>, u32, u32, String)> {
                     let trimmed = after.trim_start();
                     let ws_len = after.len() - trimmed.len();
                     let d_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-                    if d_len > 0 {
-                        if let Ok(day) = trimmed[..d_len].parse::<u32>() {
-                            if (1..=31).contains(&day) {
+                    if d_len > 0
+                        && let Ok(day) = trimmed[..d_len].parse::<u32>()
+                            && (1..=31).contains(&day) {
                                 let matched = &s[pos..end + ws_len + d_len];
                                 return Some((None, month, day, matched.to_string()));
                             }
-                        }
-                    }
                 }
             }
         }
@@ -2674,9 +2668,7 @@ fn extract_time(
 }
 
 fn adjust_12h(mut h: u16, is_pm: bool, is_noon: bool) -> u16 {
-    if is_pm && (1..=11).contains(&h) {
-        h += 12;
-    } else if is_noon && (1..=3).contains(&h) {
+    if (is_pm && (1..=11).contains(&h)) || (is_noon && (1..=3).contains(&h)) {
         h += 12;
     }
     h.min(23)
@@ -2689,8 +2681,8 @@ fn find_colon_time_range(s: &str, is_pm: bool, is_noon: bool) -> Option<(u16, u1
             let pos = search_from + rel;
             let left = &s[..pos];
             let right = &s[pos + sep.len()..];
-            if let Some((ls, ltxt, l_ws)) = find_trailing_colon_time(left, is_pm, is_noon) {
-                if let Some((mut rs, rtxt, r_ws)) =
+            if let Some((ls, ltxt, l_ws)) = find_trailing_colon_time(left, is_pm, is_noon)
+                && let Some((mut rs, rtxt, r_ws)) =
                     find_leading_colon_time(right, is_pm || ls >= 12 * 60, false)
                 {
                     if rs <= ls {
@@ -2705,7 +2697,6 @@ fn find_colon_time_range(s: &str, is_pm: bool, is_noon: bool) -> Option<(u16, u1
                         return Some((ls, rs, format!("{ltxt}{l_ws}{sep}{r_ws}{rtxt}")));
                     }
                 }
-            }
             search_from = pos + sep.len();
         }
     }
@@ -2715,7 +2706,7 @@ fn find_colon_time_range(s: &str, is_pm: bool, is_noon: bool) -> Option<(u16, u1
 fn find_trailing_colon_time(s: &str, is_pm: bool, is_noon: bool) -> Option<(u16, String, String)> {
     let trimmed = s.trim_end();
     let ws = s[trimmed.len()..].to_string();
-    let colon = trimmed.rfind(|c| c == ':' || c == '：')?;
+    let colon = trimmed.rfind([':', '：'])?;
     let before = &trimmed[..colon];
     let h_str: String = before
         .chars()
@@ -2793,8 +2784,8 @@ fn find_spoken_time_range(s: &str, is_pm: bool, is_noon: bool) -> Option<(u16, u
             let pos = search_from + rel;
             let left = &s[..pos];
             let right = &s[pos + sep.len()..];
-            if let Some((ls, ltxt, l_ws)) = find_trailing_spoken_time(left, is_pm, is_noon) {
-                if let Some((mut rs, rtxt, r_ws, r_has_explicit_ampm)) =
+            if let Some((ls, ltxt, l_ws)) = find_trailing_spoken_time(left, is_pm, is_noon)
+                && let Some((mut rs, rtxt, r_ws, r_has_explicit_ampm)) =
                     find_leading_spoken_time(right, is_pm || ls >= 12 * 60, false)
                 {
                     if !r_has_explicit_ampm && rs <= ls {
@@ -2808,7 +2799,6 @@ fn find_spoken_time_range(s: &str, is_pm: bool, is_noon: bool) -> Option<(u16, u
                         return Some((ls, rs, format!("{ltxt}{l_ws}{sep}{r_ws}{rtxt}")));
                     }
                 }
-            }
             search_from = pos + sep.len();
         }
     }
@@ -2862,10 +2852,13 @@ fn find_trailing_spoken_time(
     let trimmed = s.trim_end();
     let ws = s[trimmed.len()..].to_string();
 
-    // 情况 A：中文/日语点钟结尾（`2点` / `9点半` / `14点30` / `14時` / `14時30分`）
+    // 情况 A：中文/日语点钟结尾（`2点` / `9点半` / `14点30` / `14時` / `14時30分`，排除 `1時間` 时长）
     for unit in ['点', '時'] {
         if let Some(pos) = trimmed.rfind(unit) {
             let after = &trimmed[pos + unit.len_utf8()..];
+            if unit == '時' && after.starts_with('間') {
+                continue;
+            }
             let (m, m_raw) = parse_spoken_minutes(after);
             if after == m_raw {
                 let before = &trimmed[..pos];
@@ -2960,28 +2953,29 @@ fn find_leading_spoken_time(
     } else {
         parse_leading_zh_hour(rest)
     };
-    if let Some(h) = h_opt.filter(|&h| h <= 23) {
-        if let Some(unit) = after_h.chars().next().filter(|&c| c == '点' || c == '時') {
+    if let Some(h) = h_opt.filter(|&h| h <= 23)
+        && let Some(unit) = after_h.chars().next().filter(|&c| c == '点' || c == '時') {
             let after_u = &after_h[unit.len_utf8()..];
-            let (m, m_raw) = parse_spoken_minutes(after_u);
-            let base_mins = if next_day_offset > 0 {
-                let adj_h = if h == 12 { 0 } else { h };
-                next_day_offset + adj_h * 60 + m
-            } else {
-                adjust_12h(h, eff_pm, is_noon) * 60 + m
-            };
-            return Some((
-                base_mins,
-                format!("{pref_txt}{h_raw}{unit}{m_raw}"),
-                ws,
-                explicit_ampm,
-            ));
+            if !(unit == '時' && after_u.starts_with('間')) {
+                let (m, m_raw) = parse_spoken_minutes(after_u);
+                let base_mins = if next_day_offset > 0 {
+                    let adj_h = if h == 12 { 0 } else { h };
+                    next_day_offset + adj_h * 60 + m
+                } else {
+                    adjust_12h(h, eff_pm, is_noon) * 60 + m
+                };
+                return Some((
+                    base_mins,
+                    format!("{pref_txt}{h_raw}{unit}{m_raw}"),
+                    ws,
+                    explicit_ampm,
+                ));
+            }
         }
-    }
 
     // 情况 B：英文 `4pm` / `4:30pm` / `11am`
-    if !h_digits.is_empty() {
-        if let Ok(h) = h_digits.parse::<u16>() {
+    if !h_digits.is_empty()
+        && let Ok(h) = h_digits.parse::<u16>() {
             let mut cursor = &rest[h_digits.len()..];
             let mut m = 0u16;
             let mut min_part = String::new();
@@ -3000,8 +2994,7 @@ fn find_leading_spoken_time(
                         .chars()
                         .next()
                         .is_none_or(|c| !c.is_ascii_alphanumeric())
-                {
-                    if (1..=12).contains(&h) {
+                    && (1..=12).contains(&h) {
                         let adj = if pm {
                             if h == 12 { 12 } else { h + 12 }
                         } else if h == 12 {
@@ -3017,10 +3010,8 @@ fn find_leading_spoken_time(
                             true,
                         ));
                     }
-                }
             }
         }
-    }
     None
 }
 
@@ -3038,8 +3029,8 @@ fn parse_trailing_en_ampm_head(head: &str, pm: bool) -> Option<(u16, String)> {
                 .chars()
                 .rev()
                 .collect();
-            if let (Ok(h), Ok(m)) = (h_str.parse::<u16>(), m_str.parse::<u16>()) {
-                if (1..=12).contains(&h) && m <= 59 {
+            if let (Ok(h), Ok(m)) = (h_str.parse::<u16>(), m_str.parse::<u16>())
+                && (1..=12).contains(&h) && m <= 59 {
                     let adj = if pm {
                         if h == 12 { 12 } else { h + 12 }
                     } else if h == 12 {
@@ -3049,7 +3040,6 @@ fn parse_trailing_en_ampm_head(head: &str, pm: bool) -> Option<(u16, String)> {
                     };
                     return Some((adj * 60 + m, format!("{h_str}:{m_str}")));
                 }
-            }
         }
     }
     let digits: String = head
@@ -3060,8 +3050,8 @@ fn parse_trailing_en_ampm_head(head: &str, pm: bool) -> Option<(u16, String)> {
         .chars()
         .rev()
         .collect();
-    if let Ok(h) = digits.parse::<u16>() {
-        if (1..=12).contains(&h) {
+    if let Ok(h) = digits.parse::<u16>()
+        && (1..=12).contains(&h) {
             let adj = if pm {
                 if h == 12 { 12 } else { h + 12 }
             } else if h == 12 {
@@ -3071,7 +3061,6 @@ fn parse_trailing_en_ampm_head(head: &str, pm: bool) -> Option<(u16, String)> {
             };
             return Some((adj * 60, digits));
         }
-    }
     None
 }
 
@@ -3152,6 +3141,10 @@ fn find_spoken_time(s: &str, is_pm: bool, is_noon: bool) -> Option<(u16, String)
             };
             if let Some(h) = h_opt.filter(|&h| h <= 23) {
                 let after = &s[pos + unit.len_utf8()..];
+                if unit == '時' && after.starts_with('間') {
+                    search_from = pos + unit.len_utf8();
+                    continue;
+                }
                 let (m, m_raw) = parse_spoken_minutes(after);
                 return Some((
                     adjust_12h(h, is_pm, is_noon) * 60 + m,
@@ -3494,7 +3487,7 @@ fn extract_location(work: &mut String, tokens: &mut Vec<NlToken>) -> Option<Stri
                 let after = work[pos + 3..].trim_start_matches(' ');
                 let ws_len = work[pos + 3..].len() - after.len();
                 let seg_end = after
-                    .find(|c: char| c == '\u{001F}' || matches!(c, ',' | ';' | '.' | '\n'))
+                    .find(['\u{001F}', ',', ';', '.', '\n'])
                     .unwrap_or(after.len());
                 let seg = after[..seg_end].trim_end();
                 // 遇到下一个英文介词或时间/重复引导词停止
@@ -3682,11 +3675,10 @@ fn find_zh_location_verb_split(chunk: &str) -> Option<usize> {
     ];
     let mut best: Option<usize> = None;
     for verb in ACTION_VERBS {
-        if let Some(pos) = chunk.find(verb) {
-            if pos > 0 && chunk[..pos].chars().count() >= 1 {
+        if let Some(pos) = chunk.find(verb)
+            && pos > 0 && chunk[..pos].chars().count() >= 1 {
                 best = Some(best.map_or(pos, |cur| cur.min(pos)));
             }
-        }
     }
     best
 }
@@ -4152,5 +4144,33 @@ mod tests {
         assert_eq!(p8.prep_mins, Some(90));
         assert_eq!(p8.prep_kind, PrepKind::Transit);
         assert_eq!(p8.followup_mins, Some(30));
+
+        // 回归：日语 `1時間` 时长绝不能被误吞为 `1時`（01:00），且同数字时长在前时不误伤时间
+        let p9 = parse_nl_schedule("火曜午前 レビュー 1時間 準備30分", today, AppLang::Ja);
+        assert_eq!(p9.title, "レビュー");
+        assert!(matches!(
+            p9.time,
+            Some(TimeConstraint::Window {
+                kind: PeriodKind::Morning,
+                ..
+            })
+        ));
+        assert_eq!(p9.duration_mins, 60);
+        assert_eq!(p9.prep_mins, Some(30));
+        assert_eq!(p9.prep_kind, PrepKind::Prep);
+
+        let p10 = parse_nl_schedule("明日 2時間 午後2時に会議", today, AppLang::Ja);
+        assert_eq!(p10.title, "会議");
+        assert_eq!(p10.time, Some(TimeConstraint::Exact(14 * 60)));
+        assert_eq!(p10.duration_mins, 120);
+
+        let p11 = parse_nl_schedule("明日 10時から2時間 デザイン会議", today, AppLang::Ja);
+        assert_eq!(p11.title, "デザイン会議");
+        assert_eq!(p11.time, Some(TimeConstraint::Exact(10 * 60)));
+        assert_eq!(p11.duration_mins, 120);
+
+        let p12 = parse_nl_schedule("明日 2時間半 ワークショップ", today, AppLang::Ja);
+        assert_eq!(p12.title, "ワークショップ");
+        assert_eq!(p12.duration_mins, 150);
     }
 }

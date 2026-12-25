@@ -6,13 +6,18 @@ import 'package:material_ui/material_ui.dart';
 import '../models/day0_models.dart';
 import '../state/day0_controller.dart';
 import '../theme/day0_i18n.dart';
+import '../theme/day0_icons.dart';
+import '../theme/day0_motion.dart';
 import '../theme/day0_palette.dart';
+import '../views/widgets/elastic_slider.dart';
 
-/// 复刻 Calico 手机端新建抽屉 + Day0 自然语言约束引擎二合一：
-/// - 顶部 `×` / 珊瑚橙 `↑` 提交圆钮 + 竖色条无边框大字输入框
-/// - 0ms 实时自然语言识别：带虚线词条、硬 `●` ↔ 软 `◎` 光晕切换、+30m 准备/收尾、微型周热力缩略图
-/// - 双列大号时间（点击原地展开 iOS 滚轮时间选择器）
-/// - `15m | 30m | 1h | 全天` 分段胶囊（手指按住左右滑扫原地展开 Haptic 机械刻度尺拨盘）
+enum _InlineDrawer { none, startWheel, endWheel, iconPicker, prepPicker }
+
+/// Day0 NL Composer 2.0（日程 + 待办双模新建/编辑抽屉）：
+/// - 吸顶操作栏（左 `×` / 中 `日程 | 待办` 滑动分段胶囊 / 右珊瑚橙 `↑`），软键盘弹出永不滚走；
+/// - 严格互斥的内联抽屉（开始/结束 24–28h 物理滚轮、24 枚 6×4 图标盘、行程/准备时间盘）；
+/// - 0ms 实时自然语言识别（自动切换日程/待办、虚线下划线词条、硬 `●`/软 `◎`、地点/重复/全天/准备/收尾、5 日热力缩略图）；
+/// - 15m/30m/1h/全天 ↔ Haptic 5m 机械刻度尺拨盘、2×5 十色色板、斜纹与混合色块开关。
 class Day0ComposerSheet extends StatefulWidget {
   final Day0Controller controller;
   final Day0Palette pal;
@@ -22,6 +27,10 @@ class Day0ComposerSheet extends StatefulWidget {
   final int initialStartMin;
   final int initialEndMin;
   final String? initialNlQuery;
+  final bool initialTodoMode;
+  final String? initialTitle;
+  final String? initialNotes;
+  final CalendarColor? initialColor;
 
   const Day0ComposerSheet({
     super.key,
@@ -33,6 +42,10 @@ class Day0ComposerSheet extends StatefulWidget {
     required this.initialStartMin,
     required this.initialEndMin,
     this.initialNlQuery,
+    this.initialTodoMode = false,
+    this.initialTitle,
+    this.initialNotes,
+    this.initialColor,
   });
 
   @override
@@ -42,7 +55,13 @@ class Day0ComposerSheet extends StatefulWidget {
 class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
   late final TextEditingController _titleCtrl;
   late final TextEditingController _notesCtrl;
+  late final FocusNode _titleFocus;
+  late final FocusNode _notesFocus;
 
+  late bool _todoMode;
+  late bool _manualTabLocked;
+
+  // 日程编辑字段
   late DateTime _date;
   late int _startMin;
   late int _endMin;
@@ -50,74 +69,123 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
   late CalendarColor _color;
   late Recurrence _recurrence;
   late bool _secondary;
+  String? _iconKey;
+  late bool _solidAccent;
+  late bool _striped;
+  late int _prepMins;
+  late PrepKind _prepKind;
+  IconData? _lastInferredIcon;
 
-  // Inline iOS 时间滚轮展开状态：0=关闭，1=调开始，2=调结束
-  int _wheelMode = 0;
+  // 待办编辑字段
+  int _todoPriority = 0;
+  DateTime? _todoDueDate;
+  bool _manualPriorityPicked = false;
+  bool _manualDuePicked = false;
+
+  // 严格互斥内联抽屉状态（DESIGN.md §3.2）
+  _InlineDrawer _drawer = _InlineDrawer.none;
   FixedExtentScrollController? _dayWheelCtrl;
   FixedExtentScrollController? _hourWheelCtrl;
   FixedExtentScrollController? _minWheelCtrl;
 
-  // 机械刻度尺滑动拨盘状态（5 分钟精度 + 30m/1h 物理卡顿感 + 自定义时长条态）
+  // 机械刻度尺滑动拨盘状态（5m 精度 + 30m/1h 物理卡顿感）
   bool _rulerScrubbing = false;
   bool _customIntervalMode = false;
   double _rulerOriginX = 0;
   int _rulerOriginDur = 60;
 
-  // 自然语言实时求解结果与硬/软约束覆盖
+  // 自然语言实时求解结果与约束覆盖
   ParsedSchedule? _nlSpec;
   List<SlotCandidate> _nlCands = [];
   bool? _daySoftOverride;
   bool? _timeSoftOverride;
   int? _prepOverride;
   bool _hasPrepOverride = false;
+  PrepKind? _prepKindOverride;
   int? _followupOverride;
   bool _hasFollowupOverride = false;
+  bool? _allDayOverride;
+  int? _manualDurationOverride;
+  bool _manualTimeEdited = false;
   bool _manualColorPicked = false;
+  bool _manualPrepPicked = false;
+  late final bool _isPrefilled;
 
   bool get _isEdit => widget.editing != null;
+  int get _maxDayEndHour => widget.controller.prefs.clampedDayEndHour;
+  int get _maxDayEndMins => _maxDayEndHour * 60;
+
+  static DateTime _addDays(DateTime d, int delta) =>
+      DateTime(d.year, d.month, d.day + delta);
+
+  static int _daysBetween(DateTime from, DateTime to) {
+    final a = DateTime.utc(from.year, from.month, from.day);
+    final b = DateTime.utc(to.year, to.month, to.day);
+    return b.difference(a).inDays;
+  }
+
+  static Color _swatchCheckColor(CalendarColor col, Color swatchFill) {
+    if (col == CalendarColor.sun) return const Color(0xFF1C1E24);
+    return swatchFill.computeLuminance() > 0.48
+        ? const Color(0xFF1C1E24)
+        : Colors.white;
+  }
 
   @override
   void initState() {
     super.initState();
     final e = widget.editing;
+    _isPrefilled = !_isEdit && widget.initialTitle != null;
+    final hasPrefill = _isPrefilled;
+    _todoMode = !_isEdit && widget.initialTodoMode;
+    _manualTabLocked = !_isEdit && widget.initialTodoMode;
+
     _titleCtrl = TextEditingController(
-      text: e?.title ?? widget.initialNlQuery ?? '',
+      text: e?.title ?? widget.initialTitle ?? widget.initialNlQuery ?? '',
     );
-    _notesCtrl = TextEditingController(text: e?.notes ?? '');
+    _notesCtrl = TextEditingController(
+      text: e?.notes ?? (hasPrefill ? (widget.initialNotes ?? '') : ''),
+    );
+    _titleFocus = FocusNode()..addListener(_onFocusChanged);
+    _notesFocus = FocusNode()..addListener(_onFocusChanged);
+
     _date = dateOnly(e?.startDate ?? widget.initialDate);
-    _startMin = e?.startMin ?? widget.initialStartMin;
-    _endMin = e?.endMin ?? widget.initialEndMin;
+    final rawStart = e?.startMin ?? widget.initialStartMin;
+    if (_isEdit) {
+      _startMin = rawStart.clamp(0, _maxDayEndMins - 5);
+      _endMin = e!.effectiveEndMin.clamp(_startMin + 5, _maxDayEndMins);
+    } else {
+      final maxStart = math.min(23 * 60 + 45, _maxDayEndMins - 15);
+      _startMin = rawStart.clamp(0, maxStart);
+      _endMin = widget.initialEndMin.clamp(_startMin + 15, _maxDayEndMins);
+    }
     _allDay = e?.allDay ?? false;
-    _color = e?.color ?? CalendarColor.mint;
+    _color =
+        e?.color ??
+        (hasPrefill ? widget.initialColor : null) ??
+        (_todoMode ? CalendarColor.amber : CalendarColor.mint);
+    if (hasPrefill) {
+      _manualColorPicked = widget.initialColor != null;
+      _manualTimeEdited = true;
+    }
     _recurrence = e?.recurrence ?? Recurrence.none;
     _secondary = e?.secondary ?? false;
-    _titleCtrl.addListener(_onTitleChanged);
-    if (!_isEdit && _titleCtrl.text.trim().isNotEmpty) {
-      _refreshNl();
-    }
-    final dur = (_endMin - _startMin).clamp(15, 8 * 60);
-    _customIntervalMode =
-        !_allDay && dur != 15 && dur != 30 && dur != 60;
-  }
+    _iconKey = e?.icon;
+    _solidAccent = e?.solidAccent ?? false;
+    _striped = e?.striped ?? false;
+    _prepMins = e?.effectivePrepMins ?? 0;
+    _prepKind = e?.effectivePrepKind ?? PrepKind.none;
+    _lastInferredIcon = inferEventIcon(_titleCtrl.text);
 
-  void _toggleWheel(int mode) {
-    HapticFeedback.selectionClick();
-    if (_wheelMode == mode) {
-      setState(() => _wheelMode = 0);
-      return;
+    _todoDueDate = dateOnly(widget.initialDate);
+
+    _titleCtrl.addListener(_onTitleChanged);
+    if (!_isEdit && !hasPrefill && _titleCtrl.text.trim().isNotEmpty) {
+      _refreshNl(notify: false);
     }
-    final activeMin = mode == 1 ? _startMin : _endMin;
-    final baseDay = widget.controller.today.subtract(const Duration(days: 30));
-    final dayIdx = _date.difference(baseDay).inDays.clamp(0, 180);
-    final h = (activeMin ~/ 60).clamp(0, 23);
-    final s = ((activeMin % 60) ~/ 5).clamp(0, 11);
-    _dayWheelCtrl?.dispose();
-    _hourWheelCtrl?.dispose();
-    _minWheelCtrl?.dispose();
-    _dayWheelCtrl = FixedExtentScrollController(initialItem: dayIdx);
-    _hourWheelCtrl = FixedExtentScrollController(initialItem: h);
-    _minWheelCtrl = FixedExtentScrollController(initialItem: s);
-    setState(() => _wheelMode = mode);
+
+    final dur = (_endMin - _startMin).clamp(15, 8 * 60);
+    _customIntervalMode = !_allDay && dur != 15 && dur != 30 && dur != 60;
   }
 
   @override
@@ -125,123 +193,461 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
     _dayWheelCtrl?.dispose();
     _hourWheelCtrl?.dispose();
     _minWheelCtrl?.dispose();
+    _titleFocus.removeListener(_onFocusChanged);
+    _notesFocus.removeListener(_onFocusChanged);
+    _titleFocus.dispose();
+    _notesFocus.dispose();
     _titleCtrl.removeListener(_onTitleChanged);
     _titleCtrl.dispose();
     _notesCtrl.dispose();
     super.dispose();
   }
 
+  void _onFocusChanged() {
+    if ((_titleFocus.hasFocus || _notesFocus.hasFocus) &&
+        _drawer != _InlineDrawer.none) {
+      setState(() => _drawer = _InlineDrawer.none);
+    }
+  }
+
+  void _prepareWheelControllers(bool isStart) {
+    final activeMin = isStart ? _startMin : _endMin;
+    final baseDay = _addDays(widget.controller.today, -30);
+    final dayIdx = _daysBetween(baseDay, _date).clamp(0, 180);
+    final maxH = isStart ? 23 : _maxDayEndHour;
+    final h = (activeMin ~/ 60).clamp(0, maxH);
+    final s = (!isStart && h >= _maxDayEndHour)
+        ? 0
+        : ((activeMin % 60) ~/ 5).clamp(0, 11);
+
+    final oldDay = _dayWheelCtrl;
+    final oldHour = _hourWheelCtrl;
+    final oldMin = _minWheelCtrl;
+    _dayWheelCtrl = FixedExtentScrollController(initialItem: dayIdx);
+    _hourWheelCtrl = FixedExtentScrollController(initialItem: h);
+    _minWheelCtrl = FixedExtentScrollController(initialItem: s);
+
+    if (oldDay != null || oldHour != null || oldMin != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        oldDay?.dispose();
+        oldHour?.dispose();
+        oldMin?.dispose();
+      });
+    }
+  }
+
+  void _toggleDrawer(_InlineDrawer target) {
+    HapticFeedback.selectionClick();
+    if (_drawer == target) {
+      setState(() => _drawer = _InlineDrawer.none);
+      return;
+    }
+    FocusManager.instance.primaryFocus?.unfocus();
+    if (target == _InlineDrawer.startWheel ||
+        target == _InlineDrawer.endWheel) {
+      _prepareWheelControllers(target == _InlineDrawer.startWheel);
+    }
+    setState(() {
+      _drawer = target;
+      _rulerScrubbing = false;
+    });
+  }
+
+  void _onSelectTab(int idx) {
+    final nextTodo = idx == 1;
+    if (_todoMode == nextTodo && _manualTabLocked) return;
+    setState(() {
+      _todoMode = nextTodo;
+      _manualTabLocked = true;
+      _drawer = _InlineDrawer.none;
+      _rulerScrubbing = false;
+      if (!_manualColorPicked && !_hasNlTokens) {
+        _color = nextTodo ? CalendarColor.amber : CalendarColor.mint;
+      }
+    });
+    if (!_isEdit && !_isPrefilled && _titleCtrl.text.trim().isNotEmpty) {
+      _refreshNl();
+    }
+  }
+
   void _onTitleChanged() {
-    if (_isEdit) return;
+    if (_isEdit || _isPrefilled) {
+      final inferred = inferEventIcon(_titleCtrl.text);
+      if (_iconKey == null && inferred != _lastInferredIcon) {
+        _lastInferredIcon = inferred;
+      }
+      setState(() {});
+      return;
+    }
     _daySoftOverride = null;
     _timeSoftOverride = null;
-    _prepOverride = null;
-    _hasPrepOverride = false;
+    _manualDurationOverride = null;
+    _manualTimeEdited = false;
+    if (!_manualPrepPicked) {
+      _prepOverride = null;
+      _hasPrepOverride = false;
+      _prepKindOverride = null;
+    }
     _followupOverride = null;
     _hasFollowupOverride = false;
+    _allDayOverride = null;
+    if (_titleCtrl.text.trim().isEmpty) {
+      _manualTabLocked = widget.initialTodoMode;
+    }
     _refreshNl();
   }
 
   List<DateTime> _heatmapDays() {
     final anchor = _nlSpec?.date ?? widget.controller.selectedDate;
-    final mon = anchor.subtract(Duration(days: anchor.weekday - 1));
-    return List.generate(5, (i) => mon.add(Duration(days: i)));
+    final mon = _addDays(anchor, -(anchor.weekday - 1));
+    return List.generate(5, (i) => _addDays(mon, i));
   }
 
-  void _refreshNl() {
+  void _refreshNl({bool notify = true}) {
     final raw = _titleCtrl.text.trim();
-    if (raw.isEmpty) {
-      setState(() {
+    if (raw.isEmpty || widget.controller.bridge == null) {
+      void clearState() {
         _nlSpec = null;
         _nlCands = [];
-      });
+        _lastInferredIcon = inferEventIcon(raw);
+      }
+
+      if (notify) {
+        setState(clearState);
+      } else {
+        clearState();
+      }
       return;
     }
+
     final days = _heatmapDays();
     final res = widget.controller.solveNl(
       input: raw,
       visibleDays: days,
       daySoft: _daySoftOverride,
       timeSoft: _timeSoftOverride,
+      durationMins: _manualDurationOverride,
       prepMins: _prepOverride,
       hasPrepOverride: _hasPrepOverride,
+      prepKind: _prepKindOverride,
       followupMins: _followupOverride,
       hasFollowupOverride: _hasFollowupOverride,
       color: _manualColorPicked ? _color : null,
+      target: _manualTabLocked
+          ? (_todoMode ? NlTargetKind.todo : NlTargetKind.event)
+          : null,
+      allDay: _allDayOverride,
     );
-    setState(() {
+
+    void applyResult() {
       _nlSpec = res.spec;
       _nlCands = res.candidates;
+      _lastInferredIcon = inferEventIcon(
+        res.spec.title.isNotEmpty ? res.spec.title : raw,
+      );
+
+      if (!_manualTabLocked) {
+        _todoMode = res.spec.target == NlTargetKind.todo;
+        if (_todoMode && _drawer != _InlineDrawer.none) {
+          _drawer = _InlineDrawer.none;
+        }
+      }
       if (!_manualColorPicked && res.spec.tokens.isNotEmpty) {
         _color = res.spec.color;
       }
-      if (res.spec.date != null) _date = res.spec.date!;
-      if (res.spec.time != null && res.spec.time!['type'] == 'exact') {
-        _startMin = (res.spec.time!['value'] as num).toInt();
-        _endMin = (_startMin + res.spec.durationMins).clamp(15, 24 * 60);
-      } else if (res.spec.tokens.any((t) => t.kind == 'duration')) {
-        _endMin = (_startMin + res.spec.durationMins).clamp(15, 24 * 60);
+
+      if (_todoMode) {
+        if (!_manualDuePicked) {
+          if (res.spec.noDate) {
+            _todoDueDate = null;
+          } else if (res.spec.date != null) {
+            _todoDueDate = res.spec.date;
+          }
+        }
+        if (!_manualPriorityPicked && res.spec.priority != null) {
+          _todoPriority = res.spec.priority!.clamp(0, 2);
+        }
+      } else {
+        if (!_manualTimeEdited) {
+          if (res.spec.date != null) _date = res.spec.date!;
+          if (_allDayOverride == null) {
+            _allDay = res.spec.allDay;
+          }
+          if (!res.spec.allDay) {
+            final effDur = _manualDurationOverride ?? res.spec.durationMins;
+            if (res.spec.time != null && res.spec.time!['type'] == 'exact') {
+              _startMin = (res.spec.time!['value'] as num).toInt().clamp(
+                0,
+                23 * 60 + 55,
+              );
+              _endMin = (_startMin + effDur).clamp(
+                _startMin + 5,
+                _maxDayEndMins,
+              );
+            } else if (_manualDurationOverride != null ||
+                res.spec.tokens.any((t) => t.kind == 'duration')) {
+              _endMin = (_startMin + effDur).clamp(
+                _startMin + 5,
+                _maxDayEndMins,
+              );
+            }
+          }
+        }
+        if (res.spec.recurrence.isRecurring) {
+          _recurrence = res.spec.recurrence;
+        }
+        if (!_manualPrepPicked) {
+          _prepMins = (res.spec.prepMins ?? 0).clamp(0, maxPrepMins);
+          _prepKind = _prepMins > 0
+              ? res.spec.prepKind.orDefaultPrep
+              : PrepKind.none;
+        }
       }
-      if (res.spec.recurrence.isRecurring) {
-        _recurrence = res.spec.recurrence;
-      }
-    });
+    }
+
+    if (notify) {
+      setState(applyResult);
+    } else {
+      applyResult();
+    }
   }
 
   bool get _hasNlTokens =>
-      !_isEdit && _nlSpec != null && _nlSpec!.tokens.isNotEmpty;
+      !_isEdit && !_isPrefilled && _nlSpec != null && _nlSpec!.tokens.isNotEmpty;
 
-  int get _durationMins => (_endMin - _startMin).clamp(5, 8 * 60);
+  int get _durationMins => (_endMin - _startMin).clamp(5, 12 * 60);
 
   void _setDuration(int mins) {
     final d = mins.clamp(5, 8 * 60);
     setState(() {
       _allDay = false;
-      _endMin = (_startMin + d).clamp(_startMin + 5, 24 * 60);
+      _allDayOverride = null;
+      _manualDurationOverride = d;
+      _endMin = (_startMin + d).clamp(_startMin + 5, _maxDayEndMins);
     });
+    if (_hasNlTokens) {
+      _refreshNl();
+    }
+  }
+
+  ParsedSchedule _buildEffectiveSpec(
+    ParsedSchedule base, {
+    required bool asTodo,
+  }) {
+    final map = Map<String, dynamic>.from(base.rawJson);
+    final extraNotes = _notesCtrl.text.trim();
+    final baseNotes = base.notes.trim();
+    final mergedNotes = extraNotes.isEmpty
+        ? baseNotes
+        : (baseNotes.isEmpty || baseNotes == extraNotes
+              ? extraNotes
+              : '$baseNotes\n$extraNotes');
+
+    map['target'] = asTodo
+        ? NlTargetKind.todo.toJson()
+        : NlTargetKind.event.toJson();
+    map['color'] = _color.toJson();
+    map['notes'] = mergedNotes;
+
+    if (asTodo) {
+      map['all_day'] = false;
+      map['priority'] = _todoPriority;
+      map['no_date'] = _todoDueDate == null;
+      map['date'] = _todoDueDate != null ? formatIsoDate(_todoDueDate!) : null;
+    } else {
+      map['recurrence'] = _recurrence.toJson();
+      map['all_day'] = _allDay;
+      if (_allDay || _prepMins <= 0) {
+        map['prep_mins'] = null;
+        map['prep_kind'] = PrepKind.none.toJson();
+      } else {
+        map['prep_mins'] = _prepMins.clamp(1, maxPrepMins);
+        map['prep_kind'] = _prepKind.orDefaultPrep.toJson();
+      }
+      if (_allDay) {
+        map['date'] = formatIsoDate(_date);
+      }
+    }
+    return ParsedSchedule.fromJson(map);
   }
 
   void _submit() {
+    if (!_isEdit && _todoMode) {
+      _submitTodo();
+    } else {
+      _submitEvent();
+    }
+  }
+
+  void _submitTodo() {
     final c = widget.controller;
     final rawTitle = _titleCtrl.text.trim();
 
-    // 若触发自然语言约束且存在模糊/多候选（含准备/收尾块）：直接进入时间轴候选落位态
-    if (_hasNlTokens && _nlCands.isNotEmpty) {
-      final exactPerfect =
-          _nlSpec!.isExactSingle &&
-          _nlCands.length == 1 &&
-          _nlCands.first.tier == CandidateTier.perfect;
-      if (exactPerfect) {
-        HapticFeedback.mediumImpact();
-        c.commitNlCandidate(_nlCands.first, spec: _nlSpec);
+    if (_hasNlTokens && c.bridge != null) {
+      final effectiveSpec = _buildEffectiveSpec(_nlSpec!, asTodo: true);
+      if (effectiveSpec.time != null && _nlCands.isNotEmpty) {
+        final exactPerfect =
+            effectiveSpec.isExactSingle &&
+            _nlCands.length == 1 &&
+            _nlCands.first.tier == CandidateTier.perfect;
+        if (exactPerfect) {
+          HapticFeedback.mediumImpact();
+          c.commitNl(spec: effectiveSpec, candidate: _nlCands.first);
+          Navigator.of(context).pop();
+          return;
+        }
+        HapticFeedback.lightImpact();
+        c.enterNlPicking(
+          query: rawTitle,
+          spec: effectiveSpec,
+          candidates: _nlCands,
+        );
         Navigator.of(context).pop();
         return;
       }
-      HapticFeedback.lightImpact();
-      c.enterNlPicking(
-        query: rawTitle,
-        spec: _nlSpec!,
-        candidates: _nlCands,
-      );
+      HapticFeedback.mediumImpact();
+      c.commitNl(spec: effectiveSpec, candidate: null);
       Navigator.of(context).pop();
       return;
     }
 
     final title = rawTitle.isEmpty ? widget.txt.untitled : rawTitle;
-    final ev = CalendarEvent(
-      id: widget.editing?.id ?? 'ev-${DateTime.now().millisecondsSinceEpoch}',
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final todo = TodoItem(
+      id: 'todo-$nowMs',
       title: title,
       notes: _notesCtrl.text.trim(),
+      dueDate: _todoDueDate,
+      priority: _todoPriority,
+      color: _color,
+      createdAtMs: nowMs,
+    );
+    HapticFeedback.mediumImpact();
+    c.upsertTodo(todo);
+    Navigator.of(context).pop();
+  }
+
+  void _submitEvent() {
+    final c = widget.controller;
+    final rawTitle = _titleCtrl.text.trim();
+
+    if (_isEdit) {
+      final orig = widget.editing!;
+      final origSpanDays = orig.allDay
+          ? math.max(
+              DateTime.utc(
+                orig.endDate.year,
+                orig.endDate.month,
+                orig.endDate.day,
+              ).difference(
+                DateTime.utc(
+                  orig.startDate.year,
+                  orig.startDate.month,
+                  orig.startDate.day,
+                ),
+              ).inDays,
+              0,
+            )
+          : 0;
+      final title = rawTitle.isEmpty ? widget.txt.untitled : rawTitle;
+      final ev = orig.copyWith(
+        title: title,
+        notes: _notesCtrl.text.trim(),
+        startDate: _date,
+        endDate: _allDay ? _addDays(_date, origSpanDays) : _date,
+        allDay: _allDay,
+        startMin: _allDay ? 0 : _startMin,
+        endMin: _allDay ? 0 : _endMin,
+        color: _color,
+        recurrence: _recurrence,
+        secondary: _secondary,
+        icon: _iconKey,
+        clearIcon: _iconKey == null,
+        solidAccent: _solidAccent,
+        prepMins: _allDay ? 0 : _prepMins,
+        prepKind: _allDay || _prepMins == 0
+            ? PrepKind.none
+            : _prepKind.orDefaultPrep,
+        striped: _striped,
+      );
+      HapticFeedback.mediumImpact();
+      c.upsertEvent(ev);
+      c.selectDate(_date);
+      Navigator.of(context).pop();
+      return;
+    }
+
+    if (!_manualTimeEdited &&
+        _hasNlTokens &&
+        c.bridge != null &&
+        (_nlCands.isNotEmpty || _allDay)) {
+      final effectiveSpec = _buildEffectiveSpec(_nlSpec!, asTodo: false);
+      final eventOverrides = (
+        icon: _iconKey,
+        solidAccent: _solidAccent,
+        striped: _striped,
+        secondary: _secondary,
+      );
+      final exactPerfect =
+          (_allDay && !effectiveSpec.daySoft) ||
+          (effectiveSpec.isExactSingle &&
+              _nlCands.length == 1 &&
+              _nlCands.first.tier == CandidateTier.perfect);
+      if (exactPerfect) {
+        HapticFeedback.mediumImpact();
+        c.commitNl(
+          spec: effectiveSpec,
+          candidate: _nlCands.isNotEmpty ? _nlCands.first : null,
+          eventOverrides: eventOverrides,
+        );
+        Navigator.of(context).pop();
+        return;
+      }
+      if (_nlCands.isNotEmpty) {
+        HapticFeedback.lightImpact();
+        c.enterNlPicking(
+          query: rawTitle,
+          spec: effectiveSpec,
+          candidates: _nlCands,
+          eventOverrides: eventOverrides,
+        );
+        Navigator.of(context).pop();
+        return;
+      }
+    }
+
+    final nlTitle = _hasNlTokens ? _nlSpec?.title.trim() : null;
+    final title = (nlTitle != null && nlTitle.isNotEmpty)
+        ? nlTitle
+        : (rawTitle.isEmpty ? widget.txt.untitled : rawTitle);
+    final nlLocationNotes = _nlSpec?.composedNotes(widget.controller.prefs.lang);
+    final manualNotes = _notesCtrl.text.trim();
+    final combinedNotes = (nlLocationNotes != null &&
+            nlLocationNotes.isNotEmpty &&
+            manualNotes.isNotEmpty &&
+            !nlLocationNotes.contains(manualNotes))
+        ? '$nlLocationNotes\n$manualNotes'
+        : (manualNotes.isNotEmpty ? manualNotes : (nlLocationNotes ?? ''));
+
+    final ev = CalendarEvent(
+      id: 'ev-${DateTime.now().millisecondsSinceEpoch}',
+      title: title,
+      notes: combinedNotes,
       startDate: _date,
       endDate: _date,
       allDay: _allDay,
-      startMin: _startMin,
-      endMin: _endMin,
+      startMin: _allDay ? 0 : _startMin,
+      endMin: _allDay ? 0 : _endMin,
       color: _color,
       recurrence: _recurrence,
-      todoId: widget.editing?.todoId,
-      completed: widget.editing?.completed ?? false,
       secondary: _secondary,
+      icon: _iconKey,
+      solidAccent: _solidAccent,
+      prepMins: _allDay ? 0 : _prepMins,
+      prepKind: _allDay || _prepMins == 0
+          ? PrepKind.none
+          : _prepKind.orDefaultPrep,
+      striped: _striped,
     );
     HapticFeedback.mediumImpact();
     c.upsertEvent(ev);
@@ -249,72 +655,173 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
     Navigator.of(context).pop();
   }
 
+  IconData? _resolvedPreviewIcon() => resolveEventIcon(
+    CalendarEvent(
+      id: '',
+      title: _nlSpec != null && _nlSpec!.title.isNotEmpty
+          ? _nlSpec!.title
+          : _titleCtrl.text,
+      startDate: _date,
+      endDate: _date,
+      startMin: _startMin,
+      endMin: _endMin,
+      icon: _iconKey,
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     final pal = widget.pal;
     final txt = widget.txt;
-    final ccSel = pal.cardStyled(_color, widget.controller.prefs.cardStyle);
+    final prefs = widget.controller.prefs;
+    final lang = prefs.lang;
+    final reduce = day0ReduceMotion(context);
+    final screenH = MediaQuery.sizeOf(context).height;
     final viewInsets = MediaQuery.viewInsetsOf(context).bottom;
     final bottomSafe = MediaQuery.paddingOf(context).bottom;
 
-    return Container(
-      margin: const EdgeInsets.only(top: 52),
-      padding: EdgeInsets.only(bottom: math.max(viewInsets, bottomSafe)),
-      decoration: BoxDecoration(
-        color: pal.bgElevated,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-      ),
-      child: SingleChildScrollView(
-        physics: const BouncingScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // 1. 顶部操作行（左 ×，右珊瑚橙 ↑）
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                GestureDetector(
-                  onTap: () => Navigator.of(context).pop(),
-                  child: Container(
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      color: pal.bgPill,
-                      shape: BoxShape.circle,
-                    ),
-                    child: Icon(
-                      Icons.close_rounded,
-                      size: 18,
-                      color: pal.textSecondary,
-                    ),
-                  ),
-                ),
-                GestureDetector(
-                  onTap: _submit,
-                  child: Container(
-                    width: 36,
-                    height: 36,
-                    decoration: BoxDecoration(
-                      color: pal.todayBadgeBg,
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(
-                      Icons.arrow_upward_rounded,
-                      size: 19,
-                      color: Colors.white,
-                    ),
-                  ),
-                ),
-              ],
+    final pinnedHeader = Padding(
+      padding: const EdgeInsets.fromLTRB(18, 12, 18, 10),
+      child: Row(
+        children: [
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => Navigator.of(context).pop(),
+            child: Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: pal.bgPill,
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                Icons.close_rounded,
+                size: 18,
+                color: pal.textSecondary,
+              ),
             ),
-            const SizedBox(height: 16),
-            // 2. Calico 竖向色条 + 无边框大字标题 / 自然语言输入框
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Container(
+          ),
+          Expanded(
+            child: _isEdit
+                ? const SizedBox.shrink()
+                : Center(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 168),
+                        child: SlidingSegmentedPill(
+                          labels: [txt.nlTabEvent, txt.nlTabTodo],
+                          selectedIndex: _todoMode ? 1 : 0,
+                          onSelected: _onSelectTab,
+                          pal: pal,
+                          height: 34,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ),
+                  ),
+          ),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _submit,
+            child: Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                color: pal.todayBadgeBg,
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(
+                Icons.arrow_upward_rounded,
+                size: 19,
+                color: Colors.white,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    return AnimatedPadding(
+      duration: reduce ? Duration.zero : const Duration(milliseconds: 160),
+      curve: kDay0CurveOut,
+      padding: EdgeInsets.only(bottom: math.max(viewInsets, bottomSafe)),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: screenH * 0.90),
+        child: Container(
+          decoration: BoxDecoration(
+            color: pal.bgElevated,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              pinnedHeader,
+              Divider(
+                height: 1,
+                thickness: 1,
+                color: pal.border.withValues(alpha: 0.45),
+              ),
+              Flexible(
+                child: SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildSharedTitleRow(pal, txt, prefs, reduce),
+                      if (!_isEdit && _todoMode)
+                        _buildTodoBody(pal, txt, lang, reduce)
+                      else
+                        _buildEventBody(pal, txt, lang, prefs, reduce),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ───────────────────────── 共享标题输入行（切换日程/待办不中断输入法） ─────────────────────────
+
+  Widget _buildSharedTitleRow(
+    Day0Palette pal,
+    UiText txt,
+    AppPrefs prefs,
+    bool reduce,
+  ) {
+    final isTodo = !_isEdit && _todoMode;
+    final ccSel = pal.cardStyled(
+      _color,
+      prefs.cardStyle,
+      solidAccent: _solidAccent,
+    );
+    final classicBar = pal.card(_color).bar;
+    final previewIcon = _resolvedPreviewIcon();
+    final iconPickerOpen = !isTodo && _drawer == _InlineDrawer.iconPicker;
+    final animDur = reduce ? Duration.zero : kDay0DurationControl;
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        AnimatedSwitcher(
+          duration: animDur,
+          child: isTodo
+              ? Container(
+                  key: const ValueKey('lead-todo'),
+                  width: 22,
+                  height: 22,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(color: classicBar, width: 2.0),
+                  ),
+                )
+              : Container(
+                  key: const ValueKey('lead-event'),
                   width: 4,
                   height: 28,
                   decoration: BoxDecoration(
@@ -322,422 +829,557 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                     borderRadius: BorderRadius.circular(999),
                   ),
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: TextField(
-                    controller: _titleCtrl,
-                    autofocus: !_isEdit,
-                    style: TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w700,
-                      color: pal.textPrimary,
-                    ),
-                    decoration: InputDecoration(
-                      hintText: _isEdit ? txt.newEvent : txt.nlPlaceholder,
-                      hintStyle: TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.w500,
-                        color: pal.textMuted,
-                      ),
-                      border: InputBorder.none,
-                      isDense: true,
-                      contentPadding: EdgeInsets.zero,
-                    ),
-                    textInputAction: TextInputAction.done,
-                    onSubmitted: (_) => _submit(),
-                  ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: TextField(
+            controller: _titleCtrl,
+            focusNode: _titleFocus,
+            autofocus: !_isEdit,
+            style: TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.w700,
+              color: pal.textPrimary,
+            ),
+            decoration: InputDecoration(
+              hintText: isTodo
+                  ? txt.todoPlaceholder
+                  : (_isEdit ? txt.newEvent : txt.nlPlaceholder),
+              hintStyle: TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.w500,
+                color: pal.textMuted,
+              ),
+              border: InputBorder.none,
+              isDense: true,
+              contentPadding: EdgeInsets.zero,
+            ),
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => _submit(),
+          ),
+        ),
+        if (!isTodo) ...[
+          const SizedBox(width: 8),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _toggleDrawer(_InlineDrawer.iconPicker),
+            child: AnimatedContainer(
+              duration: animDur,
+              width: 32,
+              height: 32,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: iconPickerOpen
+                    ? classicBar.withValues(alpha: 0.16)
+                    : pal.bgPill,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: iconPickerOpen
+                      ? classicBar.withValues(alpha: 0.55)
+                      : Colors.transparent,
+                  width: 1.0,
                 ),
+              ),
+              child: Icon(
+                previewIcon ??
+                    (_iconKey == ''
+                        ? Icons.do_not_disturb_on_outlined
+                        : Icons.category_outlined),
+                size: 17,
+                color: previewIcon != null
+                    ? (_iconKey != null ? classicBar : pal.textPrimary)
+                    : pal.textMuted,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  // ───────────────────────── 日程模式主体 ─────────────────────────
+
+  Widget _buildEventBody(
+    Day0Palette pal,
+    UiText txt,
+    AppLang lang,
+    AppPrefs prefs,
+    bool reduce,
+  ) {
+    final classicBar = pal.card(_color).bar;
+    final iconPickerOpen = _drawer == _InlineDrawer.iconPicker;
+    final wheelOpen =
+        _drawer == _InlineDrawer.startWheel ||
+        _drawer == _InlineDrawer.endWheel;
+    final prepOpen = _drawer == _InlineDrawer.prepPicker;
+    final animDur = reduce ? Duration.zero : kDay0DurationControl;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // 1. 内联 6×4 图标选择盘（互斥展开）
+        AnimatedSize(
+          duration: animDur,
+          curve: kDay0CurveOut,
+          alignment: Alignment.topCenter,
+          child: iconPickerOpen
+              ? _buildIconPickerDrawer(pal, lang, classicBar)
+              : const SizedBox.shrink(),
+        ),
+        // 2. 自然语言实时求解面板（检测到词条时平滑展开）
+        AnimatedSize(
+          duration: animDur,
+          curve: kDay0CurveOut,
+          alignment: Alignment.topCenter,
+          child: _hasNlTokens
+              ? _buildEventNlLivePanel(pal, txt, lang)
+              : const SizedBox.shrink(),
+        ),
+        const SizedBox(height: 16),
+        // 3. 双列大号开始/结束时间块 + 内联 24–28h 滚轮
+        if (!_allDay) ...[
+          _buildDualTimeRow(pal, txt, animDur),
+          AnimatedSize(
+            duration: reduce ? Duration.zero : const Duration(milliseconds: 240),
+            curve: kDay0CurveOut,
+            alignment: Alignment.topCenter,
+            child: wheelOpen
+                ? _buildCalicoTimeWheel(pal)
+                : const SizedBox.shrink(),
+          ),
+          const SizedBox(height: 12),
+        ],
+        // 4. 15m | 30m | 1h | 全天 ↔ Haptic 5m 机械刻度尺拨盘
+        _buildDurationPresetOrRuler(pal, txt, reduce),
+        // 5. 开始前行程 / 准备时间单行触发条 + 内联面板
+        if (!_allDay) ...[
+          const SizedBox(height: 12),
+          _buildPrepRowAndDrawer(pal, txt, lang, classicBar, prepOpen, animDur),
+        ],
+        const SizedBox(height: 12),
+        // 6. 2×5 十色色板矩阵
+        _buildColorGrid(
+          pal: pal,
+          selected: _color,
+          cardStyle: prefs.cardStyle,
+          onPick: (col) {
+            HapticFeedback.selectionClick();
+            setState(() {
+              _color = col;
+              _manualColorPicked = true;
+            });
+            if (_hasNlTokens) _refreshNl();
+          },
+        ),
+        const SizedBox(height: 10),
+        // 7. 选项带：重复规则 + 次要 + 斜纹 + (混合模式下)色块强调
+        _buildOptionsStrip(pal, txt, lang, prefs, classicBar),
+        const SizedBox(height: 10),
+        // 8. 备注
+        _buildNotesBox(pal, txt),
+      ],
+    );
+  }
+
+  Widget _buildIconPickerDrawer(
+    Day0Palette pal,
+    AppLang lang,
+    Color accent,
+  ) {
+    final autoLabel = lang == AppLang.zh ? '自动' : '自動';
+    final noneLabel = lang == AppLang.zh ? '无' : 'なし';
+
+    Widget modeChip(String label, bool active, VoidCallback onTap) {
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: active ? accent.withValues(alpha: 0.16) : pal.bgPill,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: active
+                  ? accent.withValues(alpha: 0.55)
+                  : Colors.transparent,
+              width: 0.9,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: active ? pal.textPrimary : pal.textSecondary,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 8),
+      decoration: BoxDecoration(
+        color: pal.bgSidebar,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: pal.border.withValues(alpha: 0.7)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              modeChip(autoLabel, _iconKey == null, () {
+                HapticFeedback.selectionClick();
+                setState(() => _iconKey = null);
+              }),
+              const SizedBox(width: 6),
+              modeChip(noneLabel, _iconKey == '', () {
+                HapticFeedback.selectionClick();
+                setState(() => _iconKey = '');
+              }),
+            ],
+          ),
+          const SizedBox(height: 8),
+          for (var r = 0; r < 4; r++) ...[
+            if (r > 0) const SizedBox(height: 6),
+            Row(
+              children: [
+                for (var c = 0; c < 6; c++) ...[
+                  if (c > 0) const SizedBox(width: 6),
+                  Expanded(
+                    child: _buildIconCell(
+                      entry: kEventIconCatalog[r * 6 + c],
+                      selected: _iconKey == kEventIconCatalog[r * 6 + c].key,
+                      pal: pal,
+                      accent: accent,
+                    ),
+                  ),
+                ],
               ],
             ),
-            // 3. 自然语言实时约束面板（当检测到自然语言词条时自动丝滑展开）
-            if (_hasNlTokens) _buildNlLivePanel(pal, txt),
-            const SizedBox(height: 18),
-            // 4. Calico 基线对齐双列大时间（带 ↗/↘ 图标、选中底框，点击原地展开渐隐滚轮）
-            if (!_allDay) ...[
-              Row(
-                children: [
-                  Expanded(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => _toggleWheel(1),
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 180),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _wheelMode == 1
-                              ? pal.bgPill
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Container(
-                                  width: 15,
-                                  height: 15,
-                                  decoration: BoxDecoration(
-                                    color: _wheelMode == 1
-                                        ? pal.textPrimary
-                                        : pal.textMuted,
-                                    shape: BoxShape.circle,
-                                  ),
-                                  child: Icon(
-                                    Icons.north_east_rounded,
-                                    size: 10,
-                                    color: pal.bgElevated,
-                                  ),
-                                ),
-                                const SizedBox(width: 5),
-                                Text(
-                                  txt.starts,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w500,
-                                    color: _wheelMode == 1
-                                        ? pal.textPrimary
-                                        : pal.textMuted,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              txt.fullDayPill(_date),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: pal.textSecondary,
-                              ),
-                            ),
-                            const SizedBox(height: 1),
-                            Text(
-                              formatMinutesPadded(_startMin),
-                              style: TextStyle(
-                                fontSize: 28,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: -0.6,
-                                color: pal.textPrimary,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.only(top: 18, left: 4, right: 4),
-                    child: Icon(
-                      Icons.chevron_right_rounded,
-                      size: 18,
-                      color: pal.textMuted,
-                    ),
-                  ),
-                  Expanded(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => _toggleWheel(2),
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 180),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _wheelMode == 2
-                              ? pal.bgPill
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Container(
-                                  width: 15,
-                                  height: 15,
-                                  decoration: BoxDecoration(
-                                    color: _wheelMode == 2
-                                        ? pal.textPrimary
-                                        : pal.textMuted,
-                                    shape: BoxShape.circle,
-                                  ),
-                                  child: Icon(
-                                    Icons.south_east_rounded,
-                                    size: 10,
-                                    color: pal.bgElevated,
-                                  ),
-                                ),
-                                const SizedBox(width: 5),
-                                Text(
-                                  txt.ends,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w500,
-                                    color: _wheelMode == 2
-                                        ? pal.textPrimary
-                                        : pal.textMuted,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 4),
-                            // 刻度尺滑动时原地变为实时时长胶囊（复刻 `v1_ruler.png`）
-                            AnimatedSwitcher(
-                              duration: const Duration(milliseconds: 150),
-                              child: _rulerScrubbing
-                                  ? Container(
-                                      key: const ValueKey('dur-pill'),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 7,
-                                        vertical: 1,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: pal.bgPill,
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: Text(
-                                        formatDurationShort(_durationMins),
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w700,
-                                          color: pal.textPrimary,
-                                          fontFeatures: const [
-                                            FontFeature.tabularFigures(),
-                                          ],
-                                        ),
-                                      ),
-                                    )
-                                  : Text(
-                                      key: const ValueKey('end-date'),
-                                      txt.fullDayPill(_date),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 11.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: pal.textSecondary,
-                                      ),
-                                    ),
-                            ),
-                            const SizedBox(height: 1),
-                            Text(
-                              formatMinutesPadded(_endMin),
-                              style: TextStyle(
-                                fontSize: 28,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: -0.6,
-                                color: pal.textPrimary,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              // 复刻 Calico 三列物理滚轮时间选择器（上下线性渐隐 + 持久化滚动控制器 + 线性马达微震）
-              AnimatedSize(
-                duration: const Duration(milliseconds: 240),
-                curve: Curves.easeOutCubic,
-                child: _wheelMode == 0
-                    ? const SizedBox.shrink()
-                    : _buildCalicoTimeWheel(pal),
-              ),
-            ],
-            const SizedBox(height: 14),
-            // 5. Calico 分段时长胶囊 ↔ 手指左右滑扫原地变形 Haptic 机械刻度尺（复刻 `v1_1` 帧 12）
-            _buildDurationPresetOrRuler(pal, txt),
-            const SizedBox(height: 16),
-            // 6. 分类色板行
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-              decoration: BoxDecoration(
-                color: pal.bgPill.withValues(alpha: 0.72),
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Row(
-                children: [
-                  Text(
-                    txt.calendar,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                      color: pal.textSecondary,
-                    ),
-                  ),
-                  const Spacer(),
-                  for (final col in CalendarColor.values)
-                    GestureDetector(
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        setState(() {
-                          _color = col;
-                          _manualColorPicked = true;
-                        });
-                        if (_hasNlTokens) _refreshNl();
-                      },
-                      child: Container(
-                        width: 24,
-                        height: 24,
-                        margin: const EdgeInsets.only(left: 8),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: pal
-                              .cardStyled(col, widget.controller.prefs.cardStyle)
-                              .bar,
-                          shape: BoxShape.circle,
-                        ),
-                        child: _color == col
-                            ? Container(
-                                width: 8,
-                                height: 8,
-                                decoration: const BoxDecoration(
-                                  color: Colors.white,
-                                  shape: BoxShape.circle,
-                                ),
-                              )
-                            : null,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-            // 7. 重复规则胶囊 + 次要折叠开关
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  for (final rec in Recurrence.values)
-                    GestureDetector(
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        setState(() => _recurrence = rec);
-                      },
-                      child: Container(
-                        margin: const EdgeInsets.only(right: 6),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 7,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _recurrence == rec
-                              ? pal.textPrimary
-                              : pal.bgPill,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          rec.labelFor(widget.controller.prefs.lang),
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: _recurrence == rec
-                                ? pal.bgWindow
-                                : pal.textSecondary,
-                          ),
-                        ),
-                      ),
-                    ),
-                  GestureDetector(
-                    onTap: () {
-                      HapticFeedback.selectionClick();
-                      setState(() => _secondary = !_secondary);
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 7,
-                      ),
-                      decoration: BoxDecoration(
-                        color: _secondary
-                            ? pal.todayBadgeBg.withValues(alpha: 0.16)
-                            : pal.bgPill,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        txt.secondary,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: _secondary
-                              ? pal.todayBadgeBg
-                              : pal.textSecondary,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-            // 8. 备注
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              decoration: BoxDecoration(
-                color: pal.bgPill.withValues(alpha: 0.72),
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: TextField(
-                controller: _notesCtrl,
-                maxLines: 2,
-                minLines: 1,
-                style: TextStyle(fontSize: 13.5, color: pal.textPrimary),
-                decoration: InputDecoration(
-                  hintText: txt.notesPlaceholder,
-                  hintStyle: TextStyle(fontSize: 13.5, color: pal.textMuted),
-                  border: InputBorder.none,
-                  isDense: true,
-                  contentPadding: EdgeInsets.zero,
-                ),
-              ),
-            ),
           ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildIconCell({
+    required Day0IconEntry entry,
+    required bool selected,
+    required Day0Palette pal,
+    required Color accent,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        HapticFeedback.selectionClick();
+        setState(() {
+          _iconKey = entry.key;
+          _drawer = _InlineDrawer.none;
+        });
+      },
+      child: Container(
+        height: 36,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected ? accent.withValues(alpha: 0.18) : pal.bgElevated,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: selected
+                ? accent.withValues(alpha: 0.65)
+                : pal.border.withValues(alpha: 0.45),
+            width: 0.9,
+          ),
+        ),
+        child: Icon(
+          entry.icon,
+          size: 18,
+          color: selected ? accent : pal.textSecondary,
         ),
       ),
     );
   }
 
+  Widget _buildDualTimeRow(
+    Day0Palette pal,
+    UiText txt,
+    Duration animDur,
+  ) {
+    final startOpen = _drawer == _InlineDrawer.startWheel;
+    final endOpen = _drawer == _InlineDrawer.endWheel;
+    final endDisplayDate = _endMin > 24 * 60 ? _addDays(_date, 1) : _date;
+
+    return Row(
+      children: [
+        Expanded(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _toggleDrawer(_InlineDrawer.startWheel),
+            child: AnimatedContainer(
+              duration: animDur,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: startOpen ? pal.bgPill : Colors.transparent,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 15,
+                        height: 15,
+                        decoration: BoxDecoration(
+                          color: startOpen ? pal.textPrimary : pal.textMuted,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          Icons.north_east_rounded,
+                          size: 10,
+                          color: pal.bgElevated,
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        txt.starts,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: startOpen ? pal.textPrimary : pal.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    txt.fullDayPill(_date),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: pal.textSecondary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const SizedBox(height: 1),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      formatMinutesPadded(_startMin),
+                      style: TextStyle(
+                        fontSize: 28,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.6,
+                        color: pal.textPrimary,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(top: 18, left: 4, right: 4),
+          child: Icon(
+            Icons.chevron_right_rounded,
+            size: 18,
+            color: pal.textMuted,
+          ),
+        ),
+        Expanded(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _toggleDrawer(_InlineDrawer.endWheel),
+            child: AnimatedContainer(
+              duration: animDur,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: endOpen ? pal.bgPill : Colors.transparent,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 15,
+                        height: 15,
+                        decoration: BoxDecoration(
+                          color: endOpen ? pal.textPrimary : pal.textMuted,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          Icons.south_east_rounded,
+                          size: 10,
+                          color: pal.bgElevated,
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        txt.ends,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: endOpen ? pal.textPrimary : pal.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 150),
+                    child: _rulerScrubbing
+                        ? Container(
+                            key: const ValueKey('dur-pill'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: pal.bgPill,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              formatDurationShort(_durationMins),
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: pal.textPrimary,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                          )
+                        : Text(
+                            key: const ValueKey('end-date'),
+                            txt.fullDayPill(endDisplayDate),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: pal.textSecondary,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                  ),
+                  const SizedBox(height: 1),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: Text(
+                      formatMinutesPadded(_endMin),
+                      style: TextStyle(
+                        fontSize: 28,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.6,
+                        color: pal.textPrimary,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildCalicoTimeWheel(Day0Palette pal) {
-    final activeMin = _wheelMode == 1 ? _startMin : _endMin;
-    final activeHour = (activeMin ~/ 60).clamp(0, 23);
-    final activeStep = ((activeMin % 60) ~/ 5).clamp(0, 11);
-    final baseDay = widget.controller.today.subtract(const Duration(days: 30));
-    final dayIndex = _date.difference(baseDay).inDays.clamp(0, 180);
+    final isStart = _drawer == _InlineDrawer.startWheel;
+    final wheelId = isStart ? 1 : 2;
+    final maxH = isStart ? 23 : _maxDayEndHour;
+    final activeMin = isStart ? _startMin : _endMin;
+    final activeHour = (activeMin ~/ 60).clamp(0, maxH);
+    final atMaxEndHour = !isStart && activeHour >= _maxDayEndHour;
+    final activeStep = atMaxEndHour ? 0 : ((activeMin % 60) ~/ 5).clamp(0, 11);
+    final baseDay = _addDays(widget.controller.today, -30);
+    final dayIndex = _daysBetween(baseDay, _date).clamp(0, 180);
 
     void applyTime(DateTime nextDate, int h, int m5) {
-      final mins = h * 60 + m5 * 5;
+      final effM5 = (!isStart && h >= _maxDayEndHour) ? 0 : m5;
+      final mins = h * 60 + effM5 * 5;
+      final clampedEnd = !isStart
+          ? mins.clamp(_startMin + 5, _maxDayEndMins)
+          : _endMin;
       HapticFeedback.selectionClick();
       setState(() {
+        _manualTimeEdited = true;
         _date = nextDate;
-        if (_wheelMode == 1) {
+        if (isStart) {
           final dur = _durationMins;
           _startMin = mins.clamp(0, 23 * 60 + 50);
-          _endMin = (_startMin + dur).clamp(_startMin + 5, 24 * 60);
+          _endMin = (_startMin + dur).clamp(_startMin + 5, _maxDayEndMins);
         } else {
-          _endMin = mins.clamp(_startMin + 5, 24 * 60);
+          _endMin = clampedEnd;
         }
+        _customIntervalMode =
+            !_allDay &&
+            _durationMins != 15 &&
+            _durationMins != 30 &&
+            _durationMins != 60;
       });
+      if (!isStart && h >= _maxDayEndHour) {
+        final ctrl = _minWheelCtrl;
+        if (ctrl != null && ctrl.hasClients && ctrl.selectedItem != 0) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted &&
+                identical(_minWheelCtrl, ctrl) &&
+                _drawer == _InlineDrawer.endWheel &&
+                ctrl.hasClients &&
+                ctrl.selectedItem != 0) {
+              ctrl.jumpToItem(0);
+            }
+          });
+        }
+      } else if (!isStart && clampedEnd > mins) {
+        final clampedH = (clampedEnd ~/ 60).clamp(0, _maxDayEndHour);
+        final clampedS = clampedH >= _maxDayEndHour
+            ? 0
+            : ((clampedEnd % 60) ~/ 5).clamp(0, 11);
+        final hourCtrl = _hourWheelCtrl;
+        final minCtrl = _minWheelCtrl;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _drawer != _InlineDrawer.endWheel) return;
+          if (hourCtrl != null &&
+              identical(_hourWheelCtrl, hourCtrl) &&
+              hourCtrl.hasClients &&
+              hourCtrl.selectedItem != clampedH) {
+            hourCtrl.jumpToItem(clampedH);
+          }
+          if (minCtrl != null &&
+              identical(_minWheelCtrl, minCtrl) &&
+              minCtrl.hasClients &&
+              minCtrl.selectedItem != clampedS) {
+            minCtrl.jumpToItem(clampedS);
+          }
+        });
+      }
+    }
+
+    String hourLabel(int h) {
+      if (h <= 24) return h.toString().padLeft(2, '0');
+      return '+${h - 24}';
     }
 
     return Container(
-      key: ValueKey('wheel-$_wheelMode'),
+      key: ValueKey('wheel-$wheelId'),
       height: 152,
       margin: const EdgeInsets.only(top: 10),
       decoration: BoxDecoration(
@@ -770,7 +1412,7 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
             blendMode: BlendMode.dstIn,
             child: Row(
               children: [
-                // 日期滚轮
+                // 日期滚轮（DST 安全日期加法）
                 Expanded(
                   flex: 3,
                   child: ListWheelScrollView.useDelegate(
@@ -780,26 +1422,31 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                     perspective: 0.0025,
                     physics: const FixedExtentScrollPhysics(),
                     onSelectedItemChanged: (idx) => applyTime(
-                      baseDay.add(Duration(days: idx)),
+                      _addDays(baseDay, idx),
                       activeHour,
                       activeStep,
                     ),
                     childDelegate: ListWheelChildBuilderDelegate(
                       childCount: 181,
                       builder: (_, idx) {
-                        final d = baseDay.add(Duration(days: idx));
+                        final d = _addDays(baseDay, idx);
                         final sel = idx == dayIndex;
                         return Center(
                           child: Text(
                             d == widget.controller.today
                                 ? widget.txt.today
                                 : widget.txt.fullDayPill(d),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 14.5,
                               fontWeight: sel
                                   ? FontWeight.w700
                                   : FontWeight.w400,
                               color: sel ? pal.textPrimary : pal.textMuted,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
                             ),
                           ),
                         );
@@ -807,7 +1454,7 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                     ),
                   ),
                 ),
-                // 小时滚轮
+                // 小时滚轮（结束时间支持 0..dayEndHour，次日显示 +1..+4）
                 Expanded(
                   flex: 1,
                   child: ListWheelScrollView.useDelegate(
@@ -819,12 +1466,12 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                     onSelectedItemChanged: (h) =>
                         applyTime(_date, h, activeStep),
                     childDelegate: ListWheelChildBuilderDelegate(
-                      childCount: 24,
+                      childCount: maxH + 1,
                       builder: (_, h) {
                         final sel = h == activeHour;
                         return Center(
                           child: Text(
-                            h.toString().padLeft(2, '0'),
+                            hourLabel(h),
                             style: TextStyle(
                               fontSize: 15.5,
                               fontWeight: sel
@@ -841,7 +1488,7 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                     ),
                   ),
                 ),
-                // 分钟滚轮（5m 步进）
+                // 分钟滚轮（5m 步进；达到最大日结束小时时锁定 00）
                 Expanded(
                   flex: 1,
                   child: ListWheelScrollView.useDelegate(
@@ -856,6 +1503,7 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                       childCount: 12,
                       builder: (_, s) {
                         final sel = s == activeStep;
+                        final disabled = atMaxEndHour && s > 0;
                         return Center(
                           child: Text(
                             (s * 5).toString().padLeft(2, '0'),
@@ -864,7 +1512,9 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                               fontWeight: sel
                                   ? FontWeight.w700
                                   : FontWeight.w400,
-                              color: sel ? pal.textPrimary : pal.textMuted,
+                              color: disabled
+                                  ? pal.textMuted.withValues(alpha: 0.25)
+                                  : (sel ? pal.textPrimary : pal.textMuted),
                               fontFeatures: const [
                                 FontFeature.tabularFigures(),
                               ],
@@ -883,7 +1533,11 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
     );
   }
 
-  Widget _buildDurationPresetOrRuler(Day0Palette pal, UiText txt) {
+  Widget _buildDurationPresetOrRuler(
+    Day0Palette pal,
+    UiText txt,
+    bool reduce,
+  ) {
     final presets = <(String, int?)>[
       ('15m', 15),
       ('30m', 30),
@@ -894,17 +1548,18 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
     return GestureDetector(
       onHorizontalDragStart: (d) {
         HapticFeedback.lightImpact();
+        FocusManager.instance.primaryFocus?.unfocus();
         setState(() {
           _rulerScrubbing = true;
           _allDay = false;
-          _wheelMode = 0;
+          _allDayOverride = null;
+          _drawer = _InlineDrawer.none;
           _rulerOriginX = d.localPosition.dx;
-          _rulerOriginDur = _durationMins;
+          _rulerOriginDur = _durationMins.clamp(5, 6 * 60);
         });
       },
       onHorizontalDragUpdate: (d) {
         final dx = d.localPosition.dx - _rulerOriginX;
-        // Calico 5 分钟精密刻度步进，每跨过 30m / 1h 给更清晰的物理微震卡顿
         final deltaMins = (dx / 6.0).round() * 5;
         final next = (_rulerOriginDur + deltaMins).clamp(5, 6 * 60);
         if (next != _durationMins) {
@@ -923,8 +1578,8 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
       }),
       onHorizontalDragCancel: () => setState(() => _rulerScrubbing = false),
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
+        duration: reduce ? Duration.zero : kDay0DurationControl,
+        curve: kDay0CurveOut,
         height: _rulerScrubbing ? 56 : 40,
         padding: EdgeInsets.all(_rulerScrubbing ? 0 : 3),
         decoration: BoxDecoration(
@@ -945,7 +1600,6 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                 ),
               )
             : _customIntervalMode && !_allDay
-            // 复刻 `v1_after_ruler.png`：自定义时长后的「↔ 时长   1h 30m ↕」条（滑动继续拨盘，轻点切回快捷档位）
             ? GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: () {
@@ -995,19 +1649,25 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                   for (final item in presets)
                     Expanded(
                       child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
                         onTap: () {
                           HapticFeedback.selectionClick();
                           if (item.$2 == null) {
                             setState(() {
                               _allDay = !_allDay;
-                              _wheelMode = 0;
+                              _allDayOverride = _allDay;
+                              _drawer = _InlineDrawer.none;
                             });
+                            if (_hasNlTokens) _refreshNl();
                           } else {
+                            setState(() => _drawer = _InlineDrawer.none);
                             _setDuration(item.$2!);
                           }
                         },
                         child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
+                          duration: reduce
+                              ? Duration.zero
+                              : const Duration(milliseconds: 180),
                           alignment: Alignment.center,
                           decoration: BoxDecoration(
                             color: (item.$2 == null && _allDay) ||
@@ -1020,10 +1680,15 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                           ),
                           child: Text(
                             item.$1,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 12.5,
                               fontWeight: FontWeight.w600,
                               color: pal.textPrimary,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
                             ),
                           ),
                         ),
@@ -1035,16 +1700,574 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
     );
   }
 
-  Widget _buildNlLivePanel(Day0Palette pal, UiText txt) {
-    final spec = _nlSpec!;
-    final days = _heatmapDays();
-    final exactPerfect =
-        spec.isExactSingle &&
-        _nlCands.length == 1 &&
-        _nlCands.first.tier == CandidateTier.perfect;
+  Widget _buildPrepRowAndDrawer(
+    Day0Palette pal,
+    UiText txt,
+    AppLang lang,
+    Color accent,
+    bool open,
+    Duration animDur,
+  ) {
+    final active = _prepMins > 0;
+    final activeKind = active ? _prepKind.orDefaultPrep : PrepKind.none;
+    final summaryText = active
+        ? '${activeKind.labelFor(lang)} ${formatDurationShort(_prepMins)}'
+        : PrepKind.none.labelFor(lang);
+
+    void updatePrep(int mins, PrepKind kind, {bool haptic = true}) {
+      if (haptic) {
+        HapticFeedback.selectionClick();
+      }
+      setState(() {
+        _manualPrepPicked = true;
+        _prepMins = mins.clamp(0, maxPrepMins);
+        _prepKind = _prepMins == 0 ? PrepKind.none : kind.orDefaultPrep;
+        _hasPrepOverride = true;
+        _prepOverride = _prepMins > 0 ? _prepMins : null;
+        _prepKindOverride = _prepKind;
+      });
+      if (_hasNlTokens) _refreshNl();
+    }
 
     return Container(
-      margin: const EdgeInsets.only(top: 14),
+      decoration: BoxDecoration(
+        color: pal.bgPill.withValues(alpha: 0.72),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _toggleDrawer(_InlineDrawer.prepPicker),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Row(
+                children: [
+                  Icon(
+                    active ? prepKindIcon(activeKind) : Icons.schedule_rounded,
+                    size: 16,
+                    color: active ? accent : pal.textSecondary,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      txt.prepTime,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                        color: pal.textSecondary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    summaryText,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: active ? accent : pal.textMuted,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    open
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    size: 16,
+                    color: pal.textMuted,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          AnimatedSize(
+            duration: animDur,
+            curve: kDay0CurveOut,
+            alignment: Alignment.topCenter,
+            child: !open
+                ? const SizedBox.shrink()
+                : Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Divider(
+                          height: 1,
+                          thickness: 1,
+                          color: pal.border.withValues(alpha: 0.5),
+                        ),
+                        const SizedBox(height: 8),
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          physics: const BouncingScrollPhysics(),
+                          child: Row(
+                            children: [
+                              for (final kind in PrepKind.values) ...[
+                                GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () {
+                                    if (kind == PrepKind.none) {
+                                      updatePrep(0, PrepKind.none);
+                                    } else {
+                                      updatePrep(
+                                        _prepMins > 0 ? _prepMins : 30,
+                                        kind,
+                                      );
+                                    }
+                                  },
+                                  child: Container(
+                                    margin: const EdgeInsets.only(right: 6),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 6,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: activeKind == kind
+                                          ? accent.withValues(alpha: 0.16)
+                                          : pal.bgElevated,
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(
+                                        color: activeKind == kind
+                                            ? accent.withValues(alpha: 0.55)
+                                            : pal.border.withValues(alpha: 0.6),
+                                        width: 0.9,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (kind != PrepKind.none) ...[
+                                          Icon(
+                                            prepKindIcon(kind),
+                                            size: 13.5,
+                                            color: activeKind == kind
+                                                ? accent
+                                                : pal.textSecondary,
+                                          ),
+                                          const SizedBox(width: 4),
+                                        ],
+                                        Text(
+                                          kind.labelFor(lang),
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: activeKind == kind
+                                                ? pal.textPrimary
+                                                : pal.textSecondary,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        if (active) ...[
+                          const SizedBox(height: 8),
+                          Day0ElasticSlider(
+                            key: const ValueKey('composer-prep-slider'),
+                            min: 5,
+                            max: 180,
+                            step: 5,
+                            value: _prepMins.clamp(5, 180).toDouble(),
+                            pal: pal,
+                            accentColor: accent,
+                            tickCount: 5,
+                            labelBuilder: (v) => formatDurationShort(v.round()),
+                            showRestingValue: true,
+                            semanticsLabel: txt.prepTime,
+                            onChanged: (v) => updatePrep(
+                              v.round(),
+                              _prepKind.orDefaultPrep,
+                              haptic: false,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildColorGrid({
+    required Day0Palette pal,
+    required CalendarColor selected,
+    required CardStyle cardStyle,
+    required ValueChanged<CalendarColor> onPick,
+  }) {
+    final row1 = CalendarColor.values.sublist(0, 5);
+    final row2 = CalendarColor.values.sublist(5, 10);
+
+    Widget buildRow(List<CalendarColor> colors) {
+      return Row(
+        children: [
+          for (final col in colors)
+            Expanded(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => onPick(col),
+                child: SizedBox(
+                  height: 36,
+                  child: Center(
+                    child: Builder(
+                      builder: (_) {
+                        final fill = pal.cardStyled(col, cardStyle).bar;
+                        final isSel = selected == col;
+                        final checkColor = _swatchCheckColor(col, fill);
+                        return Container(
+                          width: 28,
+                          height: 28,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: fill,
+                            shape: BoxShape.circle,
+                            border: isSel
+                                ? Border.all(
+                                    color: pal.textPrimary.withValues(
+                                      alpha: 0.32,
+                                    ),
+                                    width: 1.8,
+                                  )
+                                : null,
+                          ),
+                          child: isSel
+                              ? Icon(
+                                  Icons.check_rounded,
+                                  size: 16,
+                                  color: checkColor,
+                                )
+                              : null,
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: pal.bgPill.withValues(alpha: 0.72),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          buildRow(row1),
+          const SizedBox(height: 6),
+          buildRow(row2),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOptionsStrip(
+    Day0Palette pal,
+    UiText txt,
+    AppLang lang,
+    AppPrefs prefs,
+    Color accent,
+  ) {
+    return Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      children: [
+        for (final rec in Recurrence.values)
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              HapticFeedback.selectionClick();
+              setState(() => _recurrence = rec);
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+              decoration: BoxDecoration(
+                color: _recurrence == rec ? pal.textPrimary : pal.bgPill,
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Text(
+                rec.labelFor(lang),
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: _recurrence == rec ? pal.bgWindow : pal.textSecondary,
+                ),
+              ),
+            ),
+          ),
+        _optionToggleChip(
+          label: txt.secondary,
+          active: _secondary,
+          accent: pal.todayBadgeBg,
+          pal: pal,
+          onTap: () {
+            HapticFeedback.selectionClick();
+            setState(() => _secondary = !_secondary);
+          },
+        ),
+        _optionToggleChip(
+          label: txt.striped,
+          icon: Icons.texture_rounded,
+          active: _striped,
+          accent: accent,
+          pal: pal,
+          onTap: () {
+            HapticFeedback.selectionClick();
+            setState(() => _striped = !_striped);
+          },
+        ),
+        if (prefs.cardStyle == CardStyle.mixed)
+          _optionToggleChip(
+            label: txt.solidAccent,
+            icon: Icons.format_color_fill_rounded,
+            active: _solidAccent,
+            accent: accent,
+            pal: pal,
+            onTap: () {
+              HapticFeedback.selectionClick();
+              setState(() => _solidAccent = !_solidAccent);
+            },
+          ),
+      ],
+    );
+  }
+
+  Widget _optionToggleChip({
+    required String label,
+    IconData? icon,
+    required bool active,
+    required Color accent,
+    required Day0Palette pal,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+        decoration: BoxDecoration(
+          color: active ? accent.withValues(alpha: 0.16) : pal.bgPill,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: active ? accent.withValues(alpha: 0.5) : Colors.transparent,
+            width: 0.9,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (icon != null) ...[
+              Icon(
+                icon,
+                size: 13,
+                color: active ? accent : pal.textSecondary,
+              ),
+              const SizedBox(width: 4),
+            ],
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: active ? accent : pal.textSecondary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNotesBox(Day0Palette pal, UiText txt) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: pal.bgPill.withValues(alpha: 0.72),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: TextField(
+        controller: _notesCtrl,
+        focusNode: _notesFocus,
+        maxLines: 3,
+        minLines: 1,
+        style: TextStyle(fontSize: 13.5, color: pal.textPrimary),
+        decoration: InputDecoration(
+          hintText: txt.notesPlaceholder,
+          hintStyle: TextStyle(fontSize: 13.5, color: pal.textMuted),
+          border: InputBorder.none,
+          isDense: true,
+          contentPadding: EdgeInsets.zero,
+        ),
+      ),
+    );
+  }
+
+  // ───────────────────────── 待办模式主体 ─────────────────────────
+
+  Widget _buildTodoBody(
+    Day0Palette pal,
+    UiText txt,
+    AppLang lang,
+    bool reduce,
+  ) {
+    final accent = pal.card(_color).bar;
+    final today = widget.controller.today;
+    final tomorrow = _addDays(today, 1);
+    final thisWeekOffset = today.weekday >= DateTime.saturday
+        ? 7
+        : (DateTime.sunday - today.weekday);
+    final thisWeekEnd = _addDays(today, thisWeekOffset);
+
+    final prioLabels = lang == AppLang.zh
+        ? const ['普通', '重要', '紧急']
+        : const ['通常', '重要', '緊急'];
+    final dueChips = <(String, DateTime?)>[
+      (txt.today, today),
+      (lang == AppLang.zh ? '明天' : '明日', tomorrow),
+      (lang == AppLang.zh ? '本周' : '今週', thisWeekEnd),
+      (lang == AppLang.zh ? '无日期' : '日付なし', null),
+    ];
+
+    bool isDueSelected(DateTime? target) {
+      if (target == null) return _todoDueDate == null;
+      return _todoDueDate != null && dateOnly(_todoDueDate!) == target;
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // 1. 待办实时 NL 解析胶囊（截止日、可选排期时段、优先级、地点）
+        AnimatedSize(
+          duration: reduce ? Duration.zero : kDay0DurationControl,
+          curve: kDay0CurveOut,
+          alignment: Alignment.topCenter,
+          child: _hasNlTokens
+              ? _buildTodoNlLivePanel(pal, txt, lang, prioLabels)
+              : const SizedBox.shrink(),
+        ),
+        const SizedBox(height: 16),
+        // 3. 优先级三段滑动胶囊
+        SlidingSegmentedPill(
+          labels: prioLabels,
+          selectedIndex: _todoPriority.clamp(0, 2),
+          onSelected: (i) {
+            setState(() {
+              _todoPriority = i;
+              _manualPriorityPicked = true;
+            });
+          },
+          pal: pal,
+          height: 36,
+          fontSize: 12.5,
+        ),
+        const SizedBox(height: 12),
+        // 4. 快捷截止日期胶囊（今天 / 明天 / 本周 / 无日期，全 DST 安全）
+        Row(
+          children: [
+            for (var i = 0; i < dueChips.length; i++) ...[
+              if (i > 0) const SizedBox(width: 6),
+              Expanded(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() {
+                      _todoDueDate = dueChips[i].$2;
+                      _manualDuePicked = true;
+                    });
+                  },
+                  child: Container(
+                    height: 34,
+                    alignment: Alignment.center,
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    decoration: BoxDecoration(
+                      color: isDueSelected(dueChips[i].$2)
+                          ? pal.textPrimary
+                          : pal.bgPill,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      dueChips[i].$1,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: isDueSelected(dueChips[i].$2)
+                            ? pal.bgWindow
+                            : pal.textSecondary,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+        if (_todoDueDate != null &&
+            !dueChips.any((c) => isDueSelected(c.$2))) ...[
+          const SizedBox(height: 8),
+          _semanticMetaChip(
+            icon: Icons.event_rounded,
+            label: txt.fullDayPill(_todoDueDate!),
+            pal: pal,
+            accent: accent,
+          ),
+        ],
+        const SizedBox(height: 12),
+        // 5. 2×5 十色色板
+        _buildColorGrid(
+          pal: pal,
+          selected: _color,
+          cardStyle: widget.controller.prefs.cardStyle,
+          onPick: (col) {
+            HapticFeedback.selectionClick();
+            setState(() {
+              _color = col;
+              _manualColorPicked = true;
+            });
+            if (_hasNlTokens) _refreshNl();
+          },
+        ),
+        const SizedBox(height: 10),
+        // 6. 备注
+        _buildNotesBox(pal, txt),
+      ],
+    );
+  }
+
+  Widget _buildTodoNlLivePanel(
+    Day0Palette pal,
+    UiText txt,
+    AppLang lang,
+    List<String> prioLabels,
+  ) {
+    final spec = _nlSpec!;
+    final noDateLbl = lang == AppLang.zh ? '无日期' : '日付なし';
+    final hasSlot = spec.time != null;
+    final slotLabel = hasSlot
+        ? (_nlCands.isNotEmpty
+              ? '${formatMinutes(_nlCands.first.startMin)}–${formatMinutes(_nlCands.first.endMin)}'
+              : spec.timeDisplay(lang))
+        : null;
+
+    return Container(
+      margin: const EdgeInsets.only(top: 12),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: pal.bgSidebar,
@@ -1053,43 +2276,96 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          // 虚线下划线识别词条
+          _buildDottedTokensWrap(spec.tokens, pal),
+          const SizedBox(height: 8),
           Wrap(
-            spacing: 8,
+            spacing: 6,
             runSpacing: 6,
             children: [
-              for (final tok in spec.tokens)
-                Container(
-                  padding: const EdgeInsets.only(bottom: 2),
-                  decoration: BoxDecoration(
-                    border: Border(
-                      bottom: BorderSide(
-                        color: pal.textMuted.withValues(alpha: 0.7),
-                        width: 1.3,
-                        style: BorderStyle.solid,
-                      ),
-                    ),
-                  ),
-                  child: Text(
-                    tok.text,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: pal.textSecondary,
-                    ),
-                  ),
+              if (spec.noDate)
+                _semanticMetaChip(
+                  icon: Icons.event_busy_rounded,
+                  label: noDateLbl,
+                  pal: pal,
+                )
+              else if (spec.date != null)
+                _semanticMetaChip(
+                  icon: Icons.event_rounded,
+                  label: txt.compactDayHeader(spec.date!),
+                  pal: pal,
+                ),
+              if (slotLabel != null)
+                _semanticMetaChip(
+                  icon: Icons.schedule_rounded,
+                  label: slotLabel,
+                  pal: pal,
+                  accent: pal.card(_color).bar,
+                ),
+              if (spec.priority != null)
+                _semanticMetaChip(
+                  icon: Icons.flag_rounded,
+                  label: prioLabels[spec.priority!.clamp(0, 2)],
+                  pal: pal,
+                  accent: spec.priority! >= 2
+                      ? pal.nowRed
+                      : (spec.priority == 1
+                            ? pal.card(CalendarColor.amber).bar
+                            : null),
+                ),
+              if (spec.location != null && spec.location!.trim().isNotEmpty)
+                _semanticMetaChip(
+                  icon: Icons.place_outlined,
+                  label: spec.location!.trim(),
+                  pal: pal,
                 ),
             ],
           ),
-          const SizedBox(height: 10),
-          // 硬 ● ↔ 软 ◎ 约束切换 + 准备/收尾胶囊
-          Row(
+        ],
+      ),
+    );
+  }
+
+  // ───────────────────────── 日程模式 NL 实时面板 ─────────────────────────
+
+  Widget _buildEventNlLivePanel(
+    Day0Palette pal,
+    UiText txt,
+    AppLang lang,
+  ) {
+    final spec = _nlSpec!;
+    final days = _heatmapDays();
+    final exactPerfect =
+        _manualTimeEdited ||
+        (spec.allDay && !spec.daySoft) ||
+        (spec.isExactSingle &&
+            _nlCands.length == 1 &&
+            _nlCands.first.tier == CandidateTier.perfect);
+
+    return Container(
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: pal.bgSidebar,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: pal.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // 虚线下划线词条
+          _buildDottedTokensWrap(spec.tokens, pal),
+          const SizedBox(height: 8),
+          // 硬 ● ↔ 软 ◎ 约束切换 + 地点/重复/全天词条（自动换行杜绝 360px 溢出）
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
             children: [
               if (spec.date != null)
                 _softToggleChip(
-                  label:
-                      '${weekdayShort(spec.date!, widget.controller.prefs.lang)} ${spec.date!.month}/${spec.date!.day}',
+                  label: txt.compactDayHeader(spec.date!),
                   soft: spec.daySoft,
                   pal: pal,
                   onTap: () {
@@ -1098,10 +2374,15 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                     _refreshNl();
                   },
                 ),
-              if (spec.time != null) ...[
-                const SizedBox(width: 6),
+              if (spec.allDay)
+                _semanticMetaChip(
+                  icon: Icons.wb_sunny_outlined,
+                  label: txt.allDay,
+                  pal: pal,
+                )
+              else if (spec.time != null)
                 _softToggleChip(
-                  label: spec.timeDisplay(widget.controller.prefs.lang),
+                  label: spec.timeDisplay(lang),
                   soft: spec.timeSoft,
                   pal: pal,
                   onTap: () {
@@ -1110,50 +2391,73 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                     _refreshNl();
                   },
                 ),
+              if (spec.location != null && spec.location!.trim().isNotEmpty)
+                _semanticMetaChip(
+                  icon: Icons.place_outlined,
+                  label: spec.location!.trim(),
+                  pal: pal,
+                ),
+              if (spec.recurrence.isRecurring)
+                _semanticMetaChip(
+                  icon: Icons.repeat_rounded,
+                  label: spec.recurrence.labelFor(lang),
+                  pal: pal,
+                ),
+            ],
+          ),
+          if (!spec.allDay) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                _bufferChip(
+                  icon: spec.prepMins != null
+                      ? prepKindIcon(spec.prepKind.orDefaultPrep)
+                      : null,
+                  label: spec.prepMins != null
+                      ? '${spec.prepKind.orDefaultPrep.labelFor(lang)} ${formatDurationShort(spec.prepMins!)}'
+                      : txt.addPrepChip,
+                  active: spec.prepMins != null,
+                  pal: pal,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    final nextMins = spec.prepMins == null ? 30 : null;
+                    _manualPrepPicked = true;
+                    _hasPrepOverride = true;
+                    _prepOverride = nextMins;
+                    _prepKindOverride = nextMins == null
+                        ? PrepKind.none
+                        : _prepKind.orDefaultPrep;
+                    _prepMins = nextMins ?? 0;
+                    _prepKind = _prepKindOverride!;
+                    _refreshNl();
+                  },
+                ),
+                _bufferChip(
+                  label: spec.followupMins != null
+                      ? '${txt.followupRow} ${formatDurationShort(spec.followupMins!)}'
+                      : txt.addFollowupChip,
+                  active: spec.followupMins != null,
+                  pal: pal,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    _hasFollowupOverride = true;
+                    _followupOverride = spec.followupMins == null ? 30 : null;
+                    _refreshNl();
+                  },
+                ),
               ],
-            ],
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              _bufferChip(
-                label: spec.prepMins != null
-                    ? '${txt.prepRow} ${formatDurationShort(spec.prepMins!)}'
-                    : txt.addPrepChip,
-                active: spec.prepMins != null,
-                pal: pal,
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  _hasPrepOverride = true;
-                  _prepOverride = spec.prepMins == null ? 30 : null;
-                  _refreshNl();
-                },
-              ),
-              _bufferChip(
-                label: spec.followupMins != null
-                    ? '${txt.followupRow} ${formatDurationShort(spec.followupMins!)}'
-                    : txt.addFollowupChip,
-                active: spec.followupMins != null,
-                pal: pal,
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  _hasFollowupOverride = true;
-                  _followupOverride = spec.followupMins == null ? 30 : null;
-                  _refreshNl();
-                },
-              ),
-            ],
-          ),
+            ),
+          ],
           const SizedBox(height: 10),
-          // 左微型周热力图 + 右高对比深色 CTA
+          // 左 5 日微型热力缩略图 + 右高对比单主按钮 CTA
           Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               Expanded(
                 child: SizedBox(
-                  height: 52,
+                  height: 50,
                   child: CustomPaint(
                     painter: _MiniHeatmapPainter(
                       days: days,
@@ -1164,22 +2468,27 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                   ),
                 ),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 10),
               FilledButton(
                 style: FilledButton.styleFrom(
-                  backgroundColor: _nlCands.isNotEmpty
+                  backgroundColor:
+                      (_nlCands.isNotEmpty || spec.allDay || _manualTimeEdited)
                       ? pal.textPrimary
                       : pal.bgPill,
-                  foregroundColor: _nlCands.isNotEmpty
+                  foregroundColor:
+                      (_nlCands.isNotEmpty || spec.allDay || _manualTimeEdited)
                       ? pal.bgWindow
                       : pal.textMuted,
                   shape: const StadiumBorder(),
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
+                    horizontal: 13,
                     vertical: 10,
                   ),
                 ),
-                onPressed: _nlCands.isEmpty ? null : _submit,
+                onPressed:
+                    (_nlCands.isEmpty && !spec.allDay && !_manualTimeEdited)
+                    ? null
+                    : _submit,
                 child: Text(
                   exactPerfect
                       ? txt.createNow
@@ -1187,10 +2496,76 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                   style: const TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
+                    fontFeatures: [FontFeature.tabularFigures()],
                   ),
                 ),
               ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDottedTokensWrap(List<NlToken> tokens, Day0Palette pal) {
+    return Wrap(
+      spacing: 8,
+      runSpacing: 6,
+      children: [
+        for (final tok in tokens)
+          CustomPaint(
+            painter: _DottedUnderlinePainter(
+              color: pal.textMuted.withValues(alpha: 0.72),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 3),
+              child: Text(
+                tok.text,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: pal.textSecondary,
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _semanticMetaChip({
+    required IconData icon,
+    required String label,
+    required Day0Palette pal,
+    Color? accent,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      decoration: BoxDecoration(
+        color: accent != null ? accent.withValues(alpha: 0.14) : pal.bgElevated,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: accent != null ? accent.withValues(alpha: 0.4) : pal.border,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 12.5, color: accent ?? pal.textSecondary),
+          const SizedBox(width: 4),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 150),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: accent ?? pal.textPrimary,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
           ),
         ],
       ),
@@ -1204,6 +2579,7 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
     required VoidCallback onTap,
   }) {
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: onTap,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -1221,14 +2597,18 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
                 color: pal.textPrimary,
+                fontFeatures: const [FontFeature.tabularFigures()],
               ),
             ),
-            const SizedBox(width: 7),
+            const SizedBox(width: 6),
             SizedBox(
               width: 14,
               height: 14,
               child: CustomPaint(
-                painter: _ConstraintDotPainter(soft: soft, color: pal.textPrimary),
+                painter: _ConstraintDotPainter(
+                  soft: soft,
+                  color: pal.textPrimary,
+                ),
               ),
             ),
           ],
@@ -1238,12 +2618,17 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
   }
 
   Widget _bufferChip({
+    IconData? icon,
     required String label,
     required bool active,
     required Day0Palette pal,
     required VoidCallback onTap,
   }) {
+    final fg = active
+        ? (pal.dark ? const Color(0xFF86EFAC) : const Color(0xFF0B3B23))
+        : pal.textSecondary;
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: onTap,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -1253,19 +2638,48 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
               : pal.bgPill,
           borderRadius: BorderRadius.circular(999),
         ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 11.5,
-            fontWeight: FontWeight.w600,
-            color: active
-                ? (pal.dark ? const Color(0xFF86EFAC) : const Color(0xFF0B3B23))
-                : pal.textSecondary,
-          ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (icon != null) ...[
+              Icon(icon, size: 12.5, color: fg),
+              const SizedBox(width: 4),
+            ],
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: fg,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
         ),
       ),
     );
   }
+}
+
+class _DottedUnderlinePainter extends CustomPainter {
+  final Color color;
+  const _DottedUnderlinePainter({required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final y = size.height - 0.8;
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 1.4
+      ..strokeCap = StrokeCap.round;
+    const step = 4.2;
+    for (double x = 1.0; x < size.width - 0.5; x += step) {
+      canvas.drawLine(Offset(x, y), Offset(math.min(x + 1.2, size.width), y), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DottedUnderlinePainter old) => old.color != color;
 }
 
 class _MechanicalRulerPainter extends CustomPainter {
@@ -1283,13 +2697,12 @@ class _MechanicalRulerPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    // 复刻 `v1_ruler.png`：居中窗口显示 ±90m（每 5m 一竖刻，每 30m 顶部标 30/1h/1.5h，当前处橙色竖针+底部小三角）
     const windowMins = 180.0;
     final minM = math.max(0.0, durationMins - 90.0);
     final maxM = minM + windowMins;
     const padX = 10.0;
     final usableW = math.max(size.width - padX * 2, 40.0);
-    final tickTop = 17.0;
+    const tickTop = 17.0;
     final tickBottom = size.height - 10.0;
 
     String markLabel(int m) {
@@ -1337,11 +2750,12 @@ class _MechanicalRulerPainter extends CustomPainter {
           textDirection: TextDirection.ltr,
         )..layout();
         tp.paint(canvas, Offset(x - tp.width / 2, 2.0));
+        tp.dispose();
       }
     }
 
-    // 橙色底部指示小三角 ▲
-    final nx = padX + ((durationMins - minM) / windowMins).clamp(0.0, 1.0) * usableW;
+    final nx =
+        padX + ((durationMins - minM) / windowMins).clamp(0.0, 1.0) * usableW;
     final tri = Path()
       ..moveTo(nx, size.height - 8.0)
       ..lineTo(nx - 3.6, size.height - 2.5)
@@ -1371,9 +2785,17 @@ class _ConstraintDotPainter extends CustomPainter {
           Paint()..color = color.withValues(alpha: ring.$2),
         );
       }
-      canvas.drawCircle(center, 2.7, Paint()..color = color.withValues(alpha: 0.85));
+      canvas.drawCircle(
+        center,
+        2.7,
+        Paint()..color = color.withValues(alpha: 0.85),
+      );
     } else {
-      canvas.drawCircle(center, 4.2, Paint()..color = color.withValues(alpha: 0.92));
+      canvas.drawCircle(
+        center,
+        4.2,
+        Paint()..color = color.withValues(alpha: 0.92),
+      );
     }
   }
 
@@ -1421,7 +2843,7 @@ class _MiniHeatmapPainter extends CustomPainter {
       );
       for (final ev in controller.eventsForDay(d).where((e) => !e.allDay)) {
         final y0 = toY(ev.startMin);
-        final y1 = toY(ev.endMin);
+        final y1 = toY(ev.effectiveEndMin);
         canvas.drawRRect(
           RRect.fromRectAndRadius(
             Rect.fromLTWH(x + 2, y0, colW - 4, math.max(y1 - y0, 3.0)),

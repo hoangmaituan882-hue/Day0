@@ -1,3 +1,4 @@
+use chrono::{Datelike, NaiveDate};
 use day0_core::model::AppLang;
 
 /// Day0 界面静态本地化文案（简体中文 / 日本語），遵循 macOS 极简克制规范。
@@ -201,9 +202,6 @@ pub struct UiText {
     pub pref_right_todo: &'static str,
     pub pref_light: &'static str,
     pub pref_dark: &'static str,
-    pub pref_compact: &'static str,
-    pub pref_standard: &'static str,
-    pub pref_spacious: &'static str,
     pub pref_card_style: &'static str,
     pub pref_card_classic: &'static str,
     pub pref_card_solid: &'static str,
@@ -246,6 +244,26 @@ pub struct UiText {
     pub backup_now: &'static str,
     pub backup_backing_up: &'static str,
     pub backup_restore_remote: &'static str,
+    pub conflict_title: &'static str,
+    pub conflict_review: &'static str,
+    pub conflict_resolve_btn: &'static str,
+    pub conflict_local: &'static str,
+    pub conflict_remote_fallback: &'static str,
+    pub conflict_rollback_notice: &'static str,
+    pub conflict_badge_rollback: &'static str,
+    pub conflict_badge_time: &'static str,
+    pub conflict_badge_dup: &'static str,
+    pub conflict_badge_both_mod: &'static str,
+    pub conflict_badge_deleted: &'static str,
+    pub conflict_keep_both: &'static str,
+    pub conflict_apply_sync: &'static str,
+    pub conflict_use_all_remote: &'static str,
+    pub conflict_use_all_local: &'static str,
+    pub conflict_safe_added: &'static str,
+    pub conflict_safe_modified: &'static str,
+    pub conflict_safe_deleted: &'static str,
+    pub conflict_resolved_hint: &'static str,
+    pub backup_up_to_date: &'static str,
     pub backup_no_snapshots: &'static str,
     pub backup_safety_tag: &'static str,
     pub hint_backup_exported: &'static str,
@@ -506,9 +524,6 @@ impl UiText {
                 pref_right_todo: "右侧待办",
                 pref_light: "浅色",
                 pref_dark: "深色",
-                pref_compact: "紧凑",
-                pref_standard: "标准",
-                pref_spacious: "舒展",
                 pref_card_style: "卡片",
                 pref_card_classic: "柔和",
                 pref_card_solid: "色块",
@@ -551,6 +566,26 @@ impl UiText {
                 backup_now: "立即备份",
                 backup_backing_up: "备份中…",
                 backup_restore_remote: "从云端恢复",
+                conflict_title: "同步冲突",
+                conflict_review: "查看",
+                conflict_resolve_btn: "解决冲突",
+                conflict_local: "本机",
+                conflict_remote_fallback: "云端",
+                conflict_rollback_notice: "云端版本早于本机已同步记录",
+                conflict_badge_rollback: "版本回退",
+                conflict_badge_time: "时间冲突",
+                conflict_badge_dup: "重复",
+                conflict_badge_both_mod: "双端修改",
+                conflict_badge_deleted: "已删除",
+                conflict_keep_both: "都保留",
+                conflict_apply_sync: "应用并同步",
+                conflict_use_all_remote: "全部采用云端",
+                conflict_use_all_local: "全部保留本机",
+                conflict_safe_added: "+ 新增",
+                conflict_safe_modified: "修改",
+                conflict_safe_deleted: "− 删除",
+                conflict_resolved_hint: "已解决同步冲突",
+                backup_up_to_date: "已是最新",
                 backup_no_snapshots: "暂无快照",
                 backup_safety_tag: "恢复前",
                 hint_backup_exported: "已导出备份",
@@ -807,9 +842,6 @@ impl UiText {
                 pref_right_todo: "タスク",
                 pref_light: "ライト",
                 pref_dark: "ダーク",
-                pref_compact: "コンパクト",
-                pref_standard: "標準",
-                pref_spacious: "ゆったり",
                 pref_card_style: "カード",
                 pref_card_classic: "ソフト",
                 pref_card_solid: "ソリッド",
@@ -852,6 +884,26 @@ impl UiText {
                 backup_now: "今すぐバックアップ",
                 backup_backing_up: "バックアップ中…",
                 backup_restore_remote: "サーバーから復元",
+                conflict_title: "同期の競合",
+                conflict_review: "確認",
+                conflict_resolve_btn: "競合を解決",
+                conflict_local: "この端末",
+                conflict_remote_fallback: "クラウド",
+                conflict_rollback_notice: "クラウド版が同期済みの履歴より古い状態です",
+                conflict_badge_rollback: "ロールバック",
+                conflict_badge_time: "時間重複",
+                conflict_badge_dup: "重複",
+                conflict_badge_both_mod: "両側で編集",
+                conflict_badge_deleted: "削除済み",
+                conflict_keep_both: "両方残す",
+                conflict_apply_sync: "適用して同期",
+                conflict_use_all_remote: "すべてクラウドを採用",
+                conflict_use_all_local: "すべてこの端末を保持",
+                conflict_safe_added: "+ 追加",
+                conflict_safe_modified: "編集",
+                conflict_safe_deleted: "− 削除",
+                conflict_resolved_hint: "競合を解決しました",
+                backup_up_to_date: "最新です",
                 backup_no_snapshots: "スナップショットなし",
                 backup_safety_tag: "復元前",
                 hint_backup_exported: "バックアップを書き出しました",
@@ -1051,5 +1103,37 @@ impl UiText {
             AppLang::Zh => format!("已{label}"),
             AppLang::Ja => format!("{}しました", Self::localize_action(lang, label)),
         }
+    }
+
+    pub fn conflict_count_badge(lang: AppLang, count: usize) -> String {
+        match lang {
+            AppLang::Zh => format!("{count} 处冲突"),
+            AppLang::Ja => format!("{count}件の競合"),
+        }
+    }
+
+    pub fn conflict_added_badge(lang: AppLang, count: usize) -> String {
+        match lang {
+            AppLang::Zh => format!("+{count} 新增"),
+            AppLang::Ja => format!("+{count} 追加"),
+        }
+    }
+
+    pub fn conflict_other_changes_label(lang: AppLang, count: usize) -> String {
+        match lang {
+            AppLang::Zh => format!("其他新增与变更 ({count})"),
+            AppLang::Ja => format!("その他の追加・変更 ({count})"),
+        }
+    }
+
+    pub fn conflict_deleted_on(lang: AppLang, device: &str) -> String {
+        match lang {
+            AppLang::Zh => format!("已在 {device} 删除"),
+            AppLang::Ja => format!("{device} で削除済み"),
+        }
+    }
+
+    pub fn conflict_date_short(_lang: AppLang, date: NaiveDate) -> String {
+        format!("{}月{}日", date.month(), date.day())
     }
 }

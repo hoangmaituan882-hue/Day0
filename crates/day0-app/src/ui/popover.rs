@@ -12,6 +12,7 @@ use crate::kit::{
     h_flex,
     input::Input,
     scroll::ScrollableElement,
+    slider::Slider,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -355,7 +356,7 @@ impl Day0App {
         let picker_outer_h = if has_late_picker_row { 193.0_f32 } else { 164.0_f32 };
         let picker_inner_h = if has_late_picker_row { 185.0_f32 } else { 156.0_f32 };
         let prep_extra_h = if !all_day && draft_prep_mins > 0 {
-            28.0
+            38.0
         } else {
             0.0
         };
@@ -1800,13 +1801,19 @@ impl Day0App {
                                     .when(is_open, |el| {
                                         el.cursor_pointer().on_click(cx.listener(
                                             |this, _, _, cx| {
+                                                let mut toggled = false;
                                                 if let Some(d) = &mut this.draft {
                                                     d.all_day = !d.all_day;
+                                                    toggled = true;
                                                     this.ruler_expanded = false;
                                                     this.popover_time_picker = 0;
                                                     this.popover_icon_picker = false;
                                                     this.trigger_popover_nudge();
                                                     cx.notify();
+                                                }
+                                                if toggled {
+                                                    this.prep_slider
+                                                        .update(cx, |s, cx| s.cancel_drag(cx));
                                                 }
                                             },
                                         ))
@@ -2113,7 +2120,10 @@ impl Day0App {
                                                                 )
                                                                 .when(is_open, |el| {
                                                                     el.on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
+                                                                        move |this, _, window, cx| {
+                                                                            let mut sync_prep = None;
+                                                                            let mut cancel_prep =
+                                                                                false;
                                                                             if let Some(d) =
                                                                                 &mut this.draft
                                                                             {
@@ -2127,6 +2137,8 @@ impl Day0App {
                                                                                     d.prep_mins = 0;
                                                                                     d.prep_kind =
                                                                                         PrepKind::None;
+                                                                                    cancel_prep =
+                                                                                        true;
                                                                                 } else {
                                                                                     d.prep_kind =
                                                                                         kind;
@@ -2136,9 +2148,36 @@ impl Day0App {
                                                                                         d.prep_mins =
                                                                                             30;
                                                                                     }
+                                                                                    sync_prep = Some(
+                                                                                        d.prep_mins,
+                                                                                    );
                                                                                 }
                                                                                 this.trigger_popover_nudge();
                                                                                 cx.notify();
+                                                                            }
+                                                                            if cancel_prep {
+                                                                                this.prep_slider
+                                                                                    .update(
+                                                                                        cx,
+                                                                                        |s, cx| {
+                                                                                            s.cancel_drag(cx)
+                                                                                        },
+                                                                                    );
+                                                                            } else if let Some(
+                                                                                mins,
+                                                                            ) = sync_prep
+                                                                            {
+                                                                                this.prep_slider
+                                                                                    .update(
+                                                                                        cx,
+                                                                                        |s, cx| {
+                                                                                            s.set_value(
+                                                                                                mins as f32,
+                                                                                                window,
+                                                                                                cx,
+                                                                                            )
+                                                                                        },
+                                                                                    );
                                                                             }
                                                                         },
                                                                     ))
@@ -2148,97 +2187,44 @@ impl Day0App {
                                                 )),
                                         )
                                         .when(draft_prep_mins > 0, |box_col| {
-                                            const PREP_PRESETS: [u16; 5] = [15, 30, 45, 60, 90];
-                                            let custom_active =
-                                                !PREP_PRESETS.contains(&draft_prep_mins);
                                             box_col.child(
                                                 h_flex()
                                                     .w_full()
-                                                    .items_center()
-                                                    .justify_end()
-                                                    .gap(px(4.0))
-                                                    .when(custom_active, |row| {
-                                                        row.child(
-                                                            div()
-                                                                .h(px(22.0))
-                                                                .px_2()
-                                                                .rounded(px(6.5))
-                                                                .bg(cc_sel.bar.alpha(0.16))
-                                                                .flex()
-                                                                .items_center()
-                                                                .text_size(px(10.5))
-                                                                .font_semibold()
-                                                                .text_color(cc_sel.bar)
-                                                                .child(format_duration_short(
-                                                                    draft_prep_mins,
-                                                                )),
-                                                        )
-                                                    })
-                                                    .children(
-                                                        PREP_PRESETS.into_iter().enumerate().map(
-                                                            |(idx, mins)| {
-                                                                let active =
-                                                                    draft_prep_mins == mins;
-                                                                div()
-                                                                    .id(("ed-prep-dur", idx))
-                                                                    .h(px(22.0))
-                                                                    .px_2()
-                                                                    .rounded(px(6.5))
-                                                                    .bg(if active {
-                                                                        pal.bg_pill_active
-                                                                    } else {
-                                                                        gpui::transparent_black()
-                                                                    })
-                                                                    .when(active, |el| {
-                                                                        el.shadow_xs()
-                                                                    })
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .text_size(px(10.5))
-                                                                    .font_medium()
-                                                                    .text_color(if active {
-                                                                        pal.text_primary
-                                                                    } else {
-                                                                        pal.text_muted
-                                                                    })
-                                                                    .when(is_open, |el| {
-                                                                        el.cursor_pointer()
-                                                                            .hover(|s| {
-                                                                                s.bg(if active {
-                                                                                    pal.bg_pill_active
-                                                                                } else {
-                                                                                    pal.bg_hover
-                                                                                })
-                                                                            })
-                                                                            .on_click(cx.listener(
-                                                                                move |this,
-                                                                                      _,
-                                                                                      _,
-                                                                                      cx| {
-                                                                                    if let Some(d) =
-                                                                                        &mut this
-                                                                                            .draft
-                                                                                    {
-                                                                                        d.prep_mins =
-                                                                                            mins;
-                                                                                        if !d
-                                                                                            .prep_kind
-                                                                                            .is_active()
-                                                                                        {
-                                                                                            d.prep_kind =
-                                                                                                PrepKind::Prep;
-                                                                                        }
-                                                                                        this.trigger_popover_nudge();
-                                                                                        cx.notify();
-                                                                                    }
-                                                                                },
-                                                                            ))
-                                                                    })
-                                                                    .child(format_duration_short(
-                                                                        mins,
-                                                                    ))
-                                                            },
+                                                    .items_start()
+                                                    .gap_2p5()
+                                                    .pt(px(2.0))
+                                                    .child(
+                                                        div().flex_1().min_w_0().child(
+                                                            Slider::new(&self.prep_slider)
+                                                                .w_full()
+                                                                .ticks(5)
+                                                                .accent(cc_sel.bar)
+                                                                .allow_unclipped_overlay(is_open)
+                                                                .format_value(|v| {
+                                                                    format_duration_short(
+                                                                        v.round().max(5.0) as u16,
+                                                                    )
+                                                                }),
                                                         ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .mt(px(1.5))
+                                                            .min_w(px(46.0))
+                                                            .h(px(22.0))
+                                                            .px_2()
+                                                            .rounded(px(6.5))
+                                                            .bg(cc_sel.bar.alpha(0.16))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(10.5))
+                                                            .font_semibold()
+                                                            .text_color(cc_sel.bar)
+                                                            .child(format_duration_short(
+                                                                draft_prep_mins,
+                                                            )),
                                                     ),
                                             )
                                         }),

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use day0_core::backup::{
-    SnapshotSlot, parse_and_verify_backup, select_gfs_prune_ids, sha256_hex,
+    BackupEnvelope, SnapshotSlot, parse_and_verify_backup, select_gfs_prune_ids, sha256_hex,
 };
 use day0_core::google_cal::export_events_to_ics;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,8 @@ pub struct RevisionMeta {
     pub events_count: usize,
     pub todos_count: usize,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_time_checksum: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -44,18 +46,21 @@ impl Default for StoreIndex {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveResult {
     pub rev: u64,
     pub checksum: String,
     pub events_count: usize,
     pub todos_count: usize,
     pub exported_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_time_checksum: Option<String>,
 }
 
 #[derive(Debug)]
 pub enum StoreError {
     InvalidPayload(String),
+    HeadConflict { head_rev: Option<u64> },
     Internal(String),
 }
 
@@ -197,13 +202,49 @@ impl BackupStore {
         self.index.revisions.len()
     }
 
+    #[allow(dead_code)]
     pub fn save_backup(&mut self, raw_json: &str) -> Result<SaveResult, StoreError> {
-        let env = parse_and_verify_backup(raw_json).map_err(StoreError::InvalidPayload)?;
+        self.save_backup_checked(raw_json, None)
+    }
 
-        // 内容哈希去重：若与当前 head_rev 的 SHA-256 完全一致且文件仍在磁盘，直接复用 head 避免挤掉真实历史快照
+    #[allow(dead_code)]
+    pub fn save_backup_checked(
+        &mut self,
+        raw_json: &str,
+        expected_head_rev: Option<u64>,
+    ) -> Result<SaveResult, StoreError> {
+        let env = parse_and_verify_backup(raw_json).map_err(StoreError::InvalidPayload)?;
+        self.save_backup_verified(raw_json, env, expected_head_rev)
+    }
+
+    pub fn save_backup_verified(
+        &mut self,
+        raw_json: &str,
+        env: BackupEnvelope,
+        expected_head_rev: Option<u64>,
+    ) -> Result<SaveResult, StoreError> {
+        if let Some(expected) = expected_head_rev
+            && self.index.head_rev.unwrap_or(0) != expected
+        {
+            return Err(StoreError::HeadConflict {
+                head_rev: self.index.head_rev,
+            });
+        }
+
+        let same_screen_time = |existing_cs: &Option<String>, incoming_cs: &Option<String>| {
+            match (existing_cs, incoming_cs) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            }
+        };
+
+        // 内容哈希去重：仅当日历主数据与屏幕时间 SHA-256 均一致且文件仍在磁盘时才复用 head，
+        // 避免仅更新屏幕时间但日历未变化时被错误去重丢弃。
         if let Some(head) = self.index.head_rev
             && let Some(existing) = self.index.revisions.iter().find(|r| r.rev == head)
             && existing.checksum.eq_ignore_ascii_case(&env.checksum)
+            && same_screen_time(&existing.screen_time_checksum, &env.screen_time_checksum)
             && is_safe_filename(&existing.filename)
             && self.revisions_dir.join(&existing.filename).is_file()
         {
@@ -213,6 +254,7 @@ impl BackupStore {
                 events_count: existing.events_count,
                 todos_count: existing.todos_count,
                 exported_at: existing.exported_at.clone(),
+                screen_time_checksum: existing.screen_time_checksum.clone(),
             });
         }
 
@@ -233,6 +275,7 @@ impl BackupStore {
             events_count: env.stats.events_count,
             todos_count: env.stats.todos_count,
             size_bytes: raw_json.len() as u64,
+            screen_time_checksum: env.screen_time_checksum.clone(),
         };
 
         self.index.next_rev = rev.saturating_add(1);
@@ -286,12 +329,13 @@ impl BackupStore {
             events_count: env.stats.events_count,
             todos_count: env.stats.todos_count,
             exported_at: env.exported_at,
+            screen_time_checksum: env.screen_time_checksum,
         })
     }
 
     pub fn list_revisions(&self) -> (Option<u64>, Vec<RevisionMeta>) {
         let mut list = self.index.revisions.clone();
-        list.sort_by(|a, b| b.rev.cmp(&a.rev));
+        list.sort_by_key(|a| std::cmp::Reverse(a.rev));
         (self.index.head_rev, list)
     }
 

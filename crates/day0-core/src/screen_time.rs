@@ -8,16 +8,21 @@
 //! - 同时输出「Hindsight 多日/对照分桶块」与「简洁版并行泳道主题与精确时刻块」，零帧级重复 SQL，所有排序 100% 确定性。
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use chrono::{Duration, Local, NaiveDate, TimeZone, Timelike};
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Timelike, Utc};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 
 use crate::model::{AppLang, CalendarColor};
+use crate::screen_time_sync::{
+    SCREEN_TIME_SYNC_DETAIL_DAYS, SCREEN_TIME_SYNC_MAX_MOMENTS_PER_DAY, SCREEN_TIME_SYNC_SCHEMA,
+    SCREEN_TIME_SYNC_SUMMARY_DAYS, SYNC_NONE_APP, ScreenTimeSyncSnapshot, SyncAppEntry, SyncBlock,
+    SyncBlockApp, SyncCategoryEntry, SyncDayDetail, SyncDaySummary, SyncMoment, SyncThreadEntry,
+};
 
 pub const BUCKET_GRANULARITIES: [u16; 4] = [5, 15, 30, 60];
 pub const MERGE_GAP_OPTIONS: [u16; 4] = [0, 2, 5, 15];
@@ -144,17 +149,15 @@ impl ScreenTimeBlock {
     }
 
     pub fn suggested_event_title(&self) -> String {
-        if let Some(ref title) = self.primary_title {
-            if !title.trim().is_empty() {
+        if let Some(ref title) = self.primary_title
+            && !title.trim().is_empty() {
                 return format!("{} · {}", self.dominant_cat_name, truncate_chars(title, 32));
             }
-        }
         if let Some(top_app) = self.apps.first() {
-            if top_app.is_browser {
-                if let Some(top_dom) = top_app.domains.first() {
+            if top_app.is_browser
+                && let Some(top_dom) = top_app.domains.first() {
                     return format!("{} · {}", self.dominant_cat_name, top_dom.friendly_name);
                 }
-            }
             format!("{} · {}", self.dominant_cat_name, top_app.display_name)
         } else {
             self.dominant_cat_name.clone()
@@ -478,7 +481,7 @@ pub fn friendly_site_name(host: &str) -> String {
     }
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     let mut out = String::new();
     for (idx, ch) in s.chars().enumerate() {
         if idx >= max {
@@ -493,8 +496,8 @@ fn truncate_chars(s: &str, max: usize) -> String {
 fn strip_leading_unread_badge(s: &str) -> &str {
     let trimmed = s.trim_start();
     for (open, close) in [('(', ')'), ('[', ']')] {
-        if let Some(rest) = trimmed.strip_prefix(open) {
-            if let Some(end_idx) = rest.find(close) {
+        if let Some(rest) = trimmed.strip_prefix(open)
+            && let Some(end_idx) = rest.find(close) {
                 let inside = &rest[..end_idx];
                 if !inside.is_empty()
                     && inside.len() <= 4
@@ -506,7 +509,6 @@ fn strip_leading_unread_badge(s: &str) -> &str {
                     }
                 }
             }
-        }
     }
     for bullet in ["● ", "• "] {
         if let Some(after) = trimmed.strip_prefix(bullet) {
@@ -521,8 +523,8 @@ fn strip_leading_unread_badge(s: &str) -> &str {
 
 fn strip_edge_tab_count_tail(s: &str) -> &str {
     let trimmed = s.trim_end();
-    if let Some(without_suffix) = trimmed.strip_suffix("个页面") {
-        if let Some(pos) = without_suffix.rfind("和另外") {
+    if let Some(without_suffix) = trimmed.strip_suffix("个页面")
+        && let Some(pos) = without_suffix.rfind("和另外") {
             let mid = without_suffix[pos + "和另外".len()..].trim();
             if !mid.is_empty() && mid.chars().all(|c| c.is_ascii_digit()) {
                 let head = without_suffix[..pos].trim_end();
@@ -531,9 +533,8 @@ fn strip_edge_tab_count_tail(s: &str) -> &str {
                 }
             }
         }
-    }
-    if let Some(without_suffix) = trimmed.strip_suffix("ページ") {
-        if let Some(pos) = without_suffix.rfind("および他") {
+    if let Some(without_suffix) = trimmed.strip_suffix("ページ")
+        && let Some(pos) = without_suffix.rfind("および他") {
             let mid = without_suffix[pos + "および他".len()..].trim();
             if !mid.is_empty() && mid.chars().all(|c| c.is_ascii_digit()) {
                 let head = without_suffix[..pos].trim_end();
@@ -542,10 +543,9 @@ fn strip_edge_tab_count_tail(s: &str) -> &str {
                 }
             }
         }
-    }
     for tail_kw in [" more pages", " more page"] {
-        if let Some(without_suffix) = trimmed.strip_suffix(tail_kw) {
-            if let Some(pos) = without_suffix.rfind(" and ") {
+        if let Some(without_suffix) = trimmed.strip_suffix(tail_kw)
+            && let Some(pos) = without_suffix.rfind(" and ") {
                 let mid = without_suffix[pos + " and ".len()..].trim();
                 if !mid.is_empty() && mid.chars().all(|c| c.is_ascii_digit()) {
                     let head = without_suffix[..pos].trim_end();
@@ -554,7 +554,6 @@ fn strip_edge_tab_count_tail(s: &str) -> &str {
                     }
                 }
             }
-        }
     }
     trimmed
 }
@@ -675,11 +674,10 @@ pub fn clean_window_title_text(raw: &str, app_name: &str) -> String {
         cur = strip_edge_tab_count_tail(cur);
         let mut best_split: Option<(usize, usize)> = None;
         for sep in [" - ", " — ", " – ", " | "] {
-            if let Some(pos) = cur.rfind(sep) {
-                if best_split.is_none_or(|(bp, _)| pos > bp) {
+            if let Some(pos) = cur.rfind(sep)
+                && best_split.is_none_or(|(bp, _)| pos > bp) {
                     best_split = Some((pos, sep.len()));
                 }
-            }
         }
         let Some((pos, sep_len)) = best_split else {
             break;
@@ -748,8 +746,8 @@ fn looks_like_github_repo_title(title: &str) -> bool {
     for sep in [": ", "：", " · "] {
         if let Some((head, _)) = t.split_once(sep) {
             let candidate = head.rsplit(' ').next().unwrap_or(head).trim();
-            if let Some((owner, repo)) = candidate.split_once('/') {
-                if !owner.is_empty()
+            if let Some((owner, repo)) = candidate.split_once('/')
+                && !owner.is_empty()
                     && !repo.is_empty()
                     && !repo.contains('/')
                     && owner.len() <= 39
@@ -763,7 +761,6 @@ fn looks_like_github_repo_title(title: &str) -> bool {
                 {
                     return true;
                 }
-            }
         }
     }
     false
@@ -876,11 +873,10 @@ pub fn infer_browser_domain(
     }
     if !subwindow_name.is_empty() {
         let clean_sub = clean_window_title_text(subwindow_name, app_name);
-        if !clean_sub.is_empty() {
-            if let Some(d) = infer_domain_from_title(&clean_sub) {
+        if !clean_sub.is_empty()
+            && let Some(d) = infer_domain_from_title(&clean_sub) {
                 return Some(d);
             }
-        }
     }
     if !raw_title.is_empty() {
         let clean_raw = clean_window_title_text(raw_title, app_name);
@@ -1013,13 +1009,11 @@ pub struct CategoryClassifier {
 impl CategoryClassifier {
     pub fn load_from_dir(data_dir: &Path, lang: AppLang) -> Self {
         let path = data_dir.join("categories.json");
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<RawCategoriesFile>(&raw) {
-                if !parsed.categories.is_empty() {
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(parsed) = serde_json::from_str::<RawCategoriesFile>(&raw)
+                && !parsed.categories.is_empty() {
                     return Self::from_parsed(parsed, lang);
                 }
-            }
-        }
         Self::builtin_default(lang)
     }
 
@@ -1425,11 +1419,10 @@ impl CategoryClassifier {
                 if let Some(r_idx) = best_rule_idx {
                     let r = &self.domain_rules[r_idx];
                     // 尊重 ClipFlow 的视频学习判定：若 B 站 / YouTube 被标为 create/flow 则归入工作学习而非纯娱乐
-                    if r.is_video && matches!(stage, "flow" | "create") {
-                        if let Some(w_idx) = self.cat_work {
+                    if r.is_video && matches!(stage, "flow" | "create")
+                        && let Some(w_idx) = self.cat_work {
                             return &self.cat_list[w_idx];
                         }
-                    }
                     return &self.cat_list[r.cat_idx];
                 }
             }
@@ -1631,11 +1624,10 @@ pub fn discover_clipflow_candidates(override_dir: Option<&str>) -> Vec<PathBuf> 
         let p = PathBuf::from(raw);
         if has_db(&p) {
             push_priority(p);
-        } else if p.file_name().is_some_and(|n| n == "chenocr.db") && p.is_file() {
-            if let Some(parent) = p.parent() {
+        } else if p.file_name().is_some_and(|n| n == "chenocr.db") && p.is_file()
+            && let Some(parent) = p.parent() {
                 push_priority(parent.to_path_buf());
             }
-        }
     }
 
     // 2. ClipFlow 插件启动器注入的环境变量
@@ -1644,31 +1636,27 @@ pub fn discover_clipflow_candidates(override_dir: Option<&str>) -> Vec<PathBuf> 
     }
     if let Some(db) = std::env::var_os("CLIPFLOW_DB_PATH").filter(|s| !s.is_empty()) {
         let p = PathBuf::from(db);
-        if p.is_file() {
-            if let Some(parent) = p.parent() {
+        if p.is_file()
+            && let Some(parent) = p.parent() {
                 push_priority(parent.to_path_buf());
             }
-        }
     }
 
     // 3. ClipFlow 启动时发布的 `%LOCALAPPDATA%\ClipFlow\runtime.json`（优先）或 `%APPDATA%\ClipFlow\runtime.json`
     for env_key in ["LOCALAPPDATA", "APPDATA"] {
         if let Some(base) = std::env::var_os(env_key) {
             let rt_file = PathBuf::from(base).join("ClipFlow").join("runtime.json");
-            if let Ok(raw) = std::fs::read_to_string(&rt_file) {
-                if let Ok(ptr) = serde_json::from_str::<ClipFlowRuntimePointer>(&raw) {
+            if let Ok(raw) = std::fs::read_to_string(&rt_file)
+                && let Ok(ptr) = serde_json::from_str::<ClipFlowRuntimePointer>(&raw) {
                     if let Some(dir) = ptr.data_dir.map(PathBuf::from) {
                         push_priority(dir);
                     }
-                    if let Some(db) = ptr.db_path.map(PathBuf::from) {
-                        if db.is_file() {
-                            if let Some(parent) = db.parent() {
+                    if let Some(db) = ptr.db_path.map(PathBuf::from)
+                        && db.is_file()
+                            && let Some(parent) = db.parent() {
                                 push_priority(parent.to_path_buf());
                             }
-                        }
-                    }
                 }
-            }
         }
     }
 
@@ -1683,8 +1671,8 @@ pub fn discover_clipflow_candidates(override_dir: Option<&str>) -> Vec<PathBuf> 
         }
     };
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent() {
             let mut cur = exe_dir;
             for _ in 0..6 {
                 push_fb(cur.to_path_buf());
@@ -1696,7 +1684,6 @@ pub fn discover_clipflow_candidates(override_dir: Option<&str>) -> Vec<PathBuf> 
                 }
             }
         }
-    }
 
     if let Ok(cwd) = std::env::current_dir() {
         let mut cur = cwd.as_path();
@@ -1715,13 +1702,11 @@ pub fn discover_clipflow_candidates(override_dir: Option<&str>) -> Vec<PathBuf> 
         for name in ["ClipFlow", "DATO OCR", "DATO COR", "CHENOCR"] {
             let dir = appdata.join(name);
             // 解析 ClipFlow 设置里迁出数据目录的 `data-location.json`
-            if let Ok(raw) = std::fs::read_to_string(dir.join("data-location.json")) {
-                if let Ok(loc) = serde_json::from_str::<ClipFlowDataLocation>(&raw) {
-                    if let Some(root) = loc.root.map(PathBuf::from) {
+            if let Ok(raw) = std::fs::read_to_string(dir.join("data-location.json"))
+                && let Ok(loc) = serde_json::from_str::<ClipFlowDataLocation>(&raw)
+                    && let Some(root) = loc.root.map(PathBuf::from) {
                         push_fb(root);
                     }
-                }
-            }
             push_fb(dir);
         }
     }
@@ -1963,13 +1948,11 @@ impl ClipFlowScreenTimeReader {
             .map_err(|e| format!("读取活跃日期失败：{e}"))?;
         let mut out = HashSet::new();
         for item in rows {
-            if let Some(s) = item.map_err(|e| format!("解析活跃日期失败：{e}"))? {
-                if let Ok(d) = NaiveDate::parse_from_str(&s, "%Y-%m-%d") {
-                    if d >= start_date && d <= end_date {
+            if let Some(s) = item.map_err(|e| format!("解析活跃日期失败：{e}"))?
+                && let Ok(d) = NaiveDate::parse_from_str(&s, "%Y-%m-%d")
+                    && d >= start_date && d <= end_date {
                         out.insert(d);
                     }
-                }
-            }
         }
         Ok(out)
     }
@@ -2287,11 +2270,10 @@ impl ClipFlowScreenTimeReader {
                 if !is_browser {
                     return None;
                 }
-                if !sub_clean.is_empty() {
-                    if let Some(d) = infer_domain_from_title(&sub_clean) {
+                if !sub_clean.is_empty()
+                    && let Some(d) = infer_domain_from_title(&sub_clean) {
                         return Some(d);
                     }
-                }
                 if !r.raw_title.is_empty() {
                     let rc = clean_window_title_text(&r.raw_title, &display_name);
                     let dom = if !rc.is_empty() {
@@ -2412,7 +2394,7 @@ impl ClipFlowScreenTimeReader {
         day_indices: &[usize],
         resolved_cache: &mut HashMap<(i64, Option<i64>), ResolvedTitleInfo>,
     ) -> ScreenTimeDayData {
-        let bucket_count = (1440usize + bucket_mins as usize - 1) / bucket_mins as usize;
+        let bucket_count = 1440usize.div_ceil(bucket_mins as usize);
         let lang = self.lang;
 
         #[derive(Default)]
@@ -2528,7 +2510,12 @@ impl ClipFlowScreenTimeReader {
                 .min(bucket_count.saturating_sub(1));
 
             let total_span_mins = (end_min_f - start_min_f).max(0.001);
-            for b_idx in first_b..=last_b {
+            for (b_idx, b) in buckets
+                .iter_mut()
+                .enumerate()
+                .take(last_b + 1)
+                .skip(first_b)
+            {
                 let b_s = (b_idx * bucket_mins as usize) as f32;
                 let b_e = ((b_idx + 1) * bucket_mins as usize).min(1440) as f32;
                 let ov_mins = (end_min_f.min(b_e) - start_min_f.max(b_s)).max(0.0);
@@ -2536,7 +2523,6 @@ impl ClipFlowScreenTimeReader {
                 if ov <= 0 {
                     continue;
                 }
-                let b = &mut buckets[b_idx];
                 b.active_ms += ov;
                 if is_manual {
                     b.has_manual = true;
@@ -2941,6 +2927,488 @@ impl ClipFlowScreenTimeReader {
             last_active_min,
         }
     }
+
+    /// 查询 `[start_date, end_date]` 导出窗口内最新活跃非离开会话的结束时间戳（毫秒，裁剪至窗口右边界）。
+    fn query_latest_active_end_ms(
+        &self,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> Option<i64> {
+        let range_start_ms = local_day_start_ms(start_date);
+        let range_end_ms = local_day_start_ms(end_date + Duration::days(1));
+        let lower_seek = range_start_ms.saturating_sub(SESSION_LOOKBACK_MS);
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT MAX(MIN(end_ms, ?2))
+                 FROM sr_sessions
+                 WHERE start_ms >= ?3
+                   AND start_ms < ?2
+                   AND end_ms > ?1
+                   AND end_ms > start_ms
+                   AND COALESCE(stage, '') != 'away'
+                   AND COALESCE(source, '') != 'away'",
+            )
+            .ok()?;
+        let ts: Option<i64> = stmt
+            .query_row(params![range_start_ms, range_end_ms, lower_seek], |r| {
+                r.get(0)
+            })
+            .optional()
+            .ok()
+            .flatten()?;
+        ts.filter(|&ms| ms > 0)
+    }
+
+    /// 导出跨端同步用的紧凑屏幕时间快照（最近 365 天每日汇总 + 最近 30 天完整分桶与泳道详情）。
+    /// 始终保留清洗后的标题（<=52 字符）、应用名、域名与分类，绝不导出本机文件系统路径（如 `icon_path`）。
+    pub fn build_sync_snapshot(
+        &mut self,
+        today: NaiveDate,
+        source_device: &str,
+    ) -> Result<ScreenTimeSyncSnapshot, String> {
+        let summary_start = today - Duration::days((SCREEN_TIME_SYNC_SUMMARY_DAYS - 1) as i64);
+        let detail_start = today - Duration::days((SCREEN_TIME_SYNC_DETAIL_DAYS - 1) as i64);
+
+        let summary_map = self.query_daily_summaries(summary_start, today)?;
+        let detail_days = self.query_range_days(detail_start, today, 15)?;
+
+        let detail_by_date: BTreeMap<NaiveDate, ScreenTimeDayData> = detail_days
+            .into_iter()
+            .filter(|d| d.total_active_ms > 0)
+            .map(|d| (d.date, d))
+            .collect();
+
+        let mut all_dates: BTreeSet<NaiveDate> = BTreeSet::new();
+        for (&date, sum) in &summary_map {
+            if date < detail_start && sum.total_active_ms > 0 {
+                all_dates.insert(date);
+            }
+        }
+        for &date in detail_by_date.keys() {
+            all_dates.insert(date);
+        }
+
+        let mut categories: Vec<SyncCategoryEntry> = Vec::new();
+        let mut cat_lookup: HashMap<String, u16> = HashMap::new();
+        let mut apps: Vec<SyncAppEntry> = Vec::new();
+        let mut app_lookup: HashMap<(String, String), u16> = HashMap::new();
+        let mut threads: Vec<SyncThreadEntry> = Vec::new();
+        let mut thread_lookup: HashMap<String, u16> = HashMap::new();
+
+        let mut intern_cat = |id: &str, name: &str, color: u32| -> u16 {
+            if let Some(&idx) = cat_lookup.get(id) {
+                return idx;
+            }
+            if categories.len() >= (u16::MAX as usize) {
+                return 0;
+            }
+            let idx = categories.len() as u16;
+            categories.push(SyncCategoryEntry {
+                id: id.to_string(),
+                name: name.to_string(),
+                color,
+            });
+            cat_lookup.insert(id.to_string(), idx);
+            idx
+        };
+
+        let mut intern_app = |exe: &str, name: &str, cat: u16, browser: bool| -> u16 {
+            let key = (exe.to_ascii_lowercase(), name.to_string());
+            if let Some(&idx) = app_lookup.get(&key) {
+                return idx;
+            }
+            if apps.len() >= (SYNC_NONE_APP as usize) {
+                return SYNC_NONE_APP;
+            }
+            let idx = apps.len() as u16;
+            apps.push(SyncAppEntry {
+                exe: exe.to_string(),
+                name: name.to_string(),
+                cat,
+                browser,
+            });
+            app_lookup.insert(key, idx);
+            idx
+        };
+
+        let mut intern_thread = |key: &str,
+                                 name: &str,
+                                 cat: u16,
+                                 color_idx: u8,
+                                 domain: Option<String>|
+         -> Option<u16> {
+            if let Some(&idx) = thread_lookup.get(key) {
+                return Some(idx);
+            }
+            if threads.len() >= (u16::MAX as usize) {
+                return None;
+            }
+            let idx = threads.len() as u16;
+            threads.push(SyncThreadEntry {
+                key: key.to_string(),
+                name: name.to_string(),
+                cat,
+                color_idx,
+                domain,
+            });
+            thread_lookup.insert(key.to_string(), idx);
+            Some(idx)
+        };
+
+        let ms_to_sec = |ms: i64| -> u32 {
+            if ms <= 0 {
+                0
+            } else {
+                ((ms + 500) / 1000).clamp(1, u32::MAX as i64) as u32
+            }
+        };
+        let min_f_to_tenths = |m: f32| -> u16 { (m * 10.0).round().clamp(0.0, 14400.0) as u16 };
+
+        let mut summaries: Vec<SyncDaySummary> = Vec::with_capacity(all_dates.len());
+        let mut days: Vec<SyncDayDetail> = Vec::with_capacity(detail_by_date.len());
+
+        for date in all_dates {
+            if let Some(day) = detail_by_date.get(&date) {
+                let day_cats: Vec<(u16, u32)> = day
+                    .categories
+                    .iter()
+                    .filter(|c| c.duration_ms > 0)
+                    .map(|c| {
+                        (
+                            intern_cat(&c.category_id, &c.name, c.color_hex),
+                            ms_to_sec(c.duration_ms),
+                        )
+                    })
+                    .collect();
+
+                let mut sync_blocks: Vec<SyncBlock> = Vec::with_capacity(day.blocks.len());
+                for blk in &day.blocks {
+                    if blk.active_ms <= 0 {
+                        continue;
+                    }
+                    let dom_cat = intern_cat(
+                        &blk.dominant_cat_id,
+                        &blk.dominant_cat_name,
+                        blk.dominant_color,
+                    );
+                    let blk_cats: Vec<(u16, u32)> = blk
+                        .categories
+                        .iter()
+                        .filter(|c| c.duration_ms > 0)
+                        .map(|c| {
+                            (
+                                intern_cat(&c.category_id, &c.name, c.color_hex),
+                                ms_to_sec(c.duration_ms),
+                            )
+                        })
+                        .collect();
+
+                    let mut blk_apps: Vec<SyncBlockApp> = Vec::with_capacity(blk.apps.len().min(5));
+                    for app in blk.apps.iter().take(5) {
+                        if app.duration_ms <= 0 {
+                            continue;
+                        }
+                        let app_cat =
+                            intern_cat(&app.category_id, &app.category_name, app.category_color);
+                        let app_idx = intern_app(
+                            &app.exe_key,
+                            &app.display_name,
+                            app_cat,
+                            app.is_browser,
+                        );
+                        if app_idx == SYNC_NONE_APP {
+                            continue;
+                        }
+                        let doms: Vec<(String, u32)> = app
+                            .domains
+                            .iter()
+                            .take(3)
+                            .filter(|d| d.duration_ms > 0)
+                            .map(|d| (d.domain.clone(), ms_to_sec(d.duration_ms)))
+                            .collect();
+                        let title = app
+                            .primary_title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| truncate_chars(s, 52));
+                        blk_apps.push(SyncBlockApp {
+                            app: app_idx,
+                            sec: ms_to_sec(app.duration_ms),
+                            doms,
+                            title,
+                        });
+                    }
+
+                    let s = blk.start_min.min(1440);
+                    let e = blk.end_min.clamp(s, 1440);
+                    let title = blk
+                        .primary_title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| truncate_chars(s, 52));
+                    sync_blocks.push(SyncBlock {
+                        s,
+                        e,
+                        cat: dom_cat,
+                        sec: ms_to_sec(blk.active_ms),
+                        cats: blk_cats,
+                        apps: blk_apps,
+                        title,
+                    });
+                }
+
+                let sync_gaps: Vec<(u16, u16, u32)> = day
+                    .away_gaps
+                    .iter()
+                    .map(|g| {
+                        let gs = min_f_to_tenths(g.start_min_f);
+                        let ge = min_f_to_tenths(g.end_min_f).max(gs);
+                        (gs, ge, ms_to_sec(g.duration_ms))
+                    })
+                    .collect();
+
+                // 预处理时刻：同主题相邻间隔 <= 2.0 分钟（且不跨越任何 away_gap）先合并
+                struct PreMoment {
+                    thread_key: String,
+                    thread_name: String,
+                    color_index: usize,
+                    start_min_f: f32,
+                    end_min_f: f32,
+                    duration_ms: i64,
+                    rep_dur_ms: i64,
+                    title: String,
+                    app_name: String,
+                    exe_key: String,
+                    domain: Option<String>,
+                    category_id: String,
+                    category_name: String,
+                    category_color: u32,
+                    session_count: usize,
+                }
+
+                let mut pre_moments: Vec<PreMoment> = Vec::with_capacity(day.moments.len());
+                let mut last_by_thread: HashMap<String, usize> = HashMap::new();
+                for m in &day.moments {
+                    if m.duration_ms <= 0 {
+                        continue;
+                    }
+                    let can_merge = last_by_thread.get(&m.thread_key).copied().filter(|&pi| {
+                        let prev = &pre_moments[pi];
+                        let gap = m.start_min_f - prev.end_min_f;
+                        let crossed_away = day.away_gaps.iter().any(|g| {
+                            g.end_min_f > prev.end_min_f && g.start_min_f < m.start_min_f
+                        });
+                        !crossed_away && (-0.25..=2.0).contains(&gap)
+                    });
+                    if let Some(pi) = can_merge {
+                        let prev = &mut pre_moments[pi];
+                        prev.end_min_f = prev.end_min_f.max(m.end_min_f);
+                        prev.duration_ms += m.duration_ms;
+                        prev.session_count = prev.session_count.saturating_add(m.session_count);
+                        if m.duration_ms > prev.rep_dur_ms && !m.title.trim().is_empty() {
+                            prev.rep_dur_ms = m.duration_ms;
+                            prev.title = m.title.clone();
+                            prev.app_name = m.app_name.clone();
+                            prev.exe_key = m.exe_key.clone();
+                            prev.category_id = m.category_id.clone();
+                            prev.category_name = m.category_name.clone();
+                            prev.category_color = m.category_color;
+                        }
+                    } else {
+                        let idx = pre_moments.len();
+                        last_by_thread.insert(m.thread_key.clone(), idx);
+                        pre_moments.push(PreMoment {
+                            thread_key: m.thread_key.clone(),
+                            thread_name: m.thread_name.clone(),
+                            color_index: m.color_index,
+                            start_min_f: m.start_min_f,
+                            end_min_f: m.end_min_f,
+                            duration_ms: m.duration_ms,
+                            rep_dur_ms: m.duration_ms,
+                            title: m.title.clone(),
+                            app_name: m.app_name.clone(),
+                            exe_key: m.exe_key.clone(),
+                            domain: m.domain.clone(),
+                            category_id: m.category_id.clone(),
+                            category_name: m.category_name.clone(),
+                            category_color: m.category_color,
+                            session_count: m.session_count.max(1),
+                        });
+                    }
+                }
+
+                // 仅当当日存在 >= 15s 正式时刻时过滤 < 15s 瞬时切换（稀疏日完整保留）
+                if pre_moments.iter().any(|m| m.duration_ms >= 15_000) {
+                    pre_moments.retain(|m| m.duration_ms >= 15_000);
+                }
+
+                // 单日超过 200 条时按时长保留 Top 200，再按时间顺序输出
+                if pre_moments.len() > SCREEN_TIME_SYNC_MAX_MOMENTS_PER_DAY {
+                    pre_moments.sort_by(|a, b| {
+                        b.duration_ms
+                            .cmp(&a.duration_ms)
+                            .then_with(|| a.start_min_f.total_cmp(&b.start_min_f))
+                            .then_with(|| a.thread_key.cmp(&b.thread_key))
+                    });
+                    pre_moments.truncate(SCREEN_TIME_SYNC_MAX_MOMENTS_PER_DAY);
+                }
+                pre_moments.sort_by(|a, b| {
+                    a.start_min_f
+                        .total_cmp(&b.start_min_f)
+                        .then_with(|| a.thread_key.cmp(&b.thread_key))
+                        .then_with(|| a.end_min_f.total_cmp(&b.end_min_f))
+                });
+
+                let thread_meta_by_key: HashMap<&str, &DayThreadSummary> =
+                    day.threads.iter().map(|t| (t.key.as_str(), t)).collect();
+
+                let mut sync_moments: Vec<SyncMoment> = Vec::with_capacity(pre_moments.len());
+                for m in pre_moments {
+                    let (th_cat_id, th_cat_name, th_cat_color, th_domain, th_color_idx, th_name) =
+                        if let Some(tm) = thread_meta_by_key.get(m.thread_key.as_str()) {
+                            (
+                                tm.category_id.as_str(),
+                                tm.category_name.as_str(),
+                                tm.category_color,
+                                tm.domain.clone(),
+                                (tm.color_index % THREAD_PALETTE_LIGHT.len()) as u8,
+                                tm.name.as_str(),
+                            )
+                        } else {
+                            (
+                                m.category_id.as_str(),
+                                m.category_name.as_str(),
+                                m.category_color,
+                                m.domain.clone(),
+                                (m.color_index % THREAD_PALETTE_LIGHT.len()) as u8,
+                                m.thread_name.as_str(),
+                            )
+                        };
+                    let th_cat = intern_cat(th_cat_id, th_cat_name, th_cat_color);
+                    let Some(th_idx) = intern_thread(
+                        &m.thread_key,
+                        th_name,
+                        th_cat,
+                        th_color_idx,
+                        th_domain,
+                    ) else {
+                        continue;
+                    };
+
+                    let app_idx = if !m.exe_key.is_empty() || !m.app_name.is_empty() {
+                        let m_cat = intern_cat(&m.category_id, &m.category_name, m.category_color);
+                        intern_app(
+                            &m.exe_key,
+                            &m.app_name,
+                            m_cat,
+                            is_browser_exe(&m.exe_key),
+                        )
+                    } else {
+                        SYNC_NONE_APP
+                    };
+
+                    let s = min_f_to_tenths(m.start_min_f);
+                    let e = min_f_to_tenths(m.end_min_f).max(s);
+                    let trimmed_t = m.title.trim();
+                    let t = if trimmed_t.is_empty() || trimmed_t.eq_ignore_ascii_case(th_name) {
+                        None
+                    } else {
+                        Some(truncate_chars(trimmed_t, 52))
+                    };
+                    sync_moments.push(SyncMoment {
+                        th: th_idx,
+                        app: app_idx,
+                        s,
+                        e,
+                        sec: ms_to_sec(m.duration_ms),
+                        n: m.session_count.clamp(1, u16::MAX as usize) as u16,
+                        t,
+                    });
+                }
+                sync_moments.sort_by_key(|m| (m.s, m.th, m.e));
+
+                let day_sec = ms_to_sec(day.total_active_ms);
+                let first_m = day.first_active_min.map(|v| v.min(1440));
+                let last_m = day
+                    .last_active_min
+                    .map(|v| v.min(1440).max(first_m.unwrap_or(0)));
+                summaries.push(SyncDaySummary {
+                    d: date,
+                    sec: day_sec,
+                    cats: day_cats.clone(),
+                });
+                days.push(SyncDayDetail {
+                    d: date,
+                    sec: day_sec,
+                    first_m,
+                    last_m,
+                    cats: day_cats,
+                    gaps: sync_gaps,
+                    blocks: sync_blocks,
+                    moments: sync_moments,
+                });
+            } else if let Some(sum) = summary_map.get(&date) {
+                let sum_cats: Vec<(u16, u32)> = sum
+                    .categories
+                    .iter()
+                    .filter(|c| c.duration_ms > 0)
+                    .map(|c| {
+                        (
+                            intern_cat(&c.category_id, &c.name, c.color_hex),
+                            ms_to_sec(c.duration_ms),
+                        )
+                    })
+                    .collect();
+                summaries.push(SyncDaySummary {
+                    d: date,
+                    sec: ms_to_sec(sum.total_active_ms),
+                    cats: sum_cats,
+                });
+            }
+        }
+
+        let dev = if source_device.trim().is_empty() {
+            "Day0-Desktop".to_string()
+        } else {
+            source_device.trim().to_string()
+        };
+
+        // 确定性导出时间戳：严格源自导出窗口内最新活跃会话结束时间（而非墙钟 Local::now），
+        // 保证无新活动时 screen_time_checksum 100% 稳定，避免击穿 UpToDate / 服务端去重。
+        let exported_at = self
+            .query_latest_active_end_ms(summary_start, today)
+            .and_then(DateTime::<Utc>::from_timestamp_millis)
+            .map(|dt| dt.to_rfc3339())
+            .or_else(|| {
+                days.last().and_then(|d| {
+                    let lm = d.last_m?;
+                    let base = d.d.and_hms_opt(0, 0, 0)?.and_utc();
+                    Some((base + Duration::minutes(i64::from(lm))).to_rfc3339())
+                })
+            })
+            .unwrap_or_else(|| {
+                let latest_date = summaries
+                    .last()
+                    .map(|s| s.d)
+                    .or_else(|| days.last().map(|d| d.d))
+                    .unwrap_or(today);
+                format!("{}T00:00:00Z", latest_date.format("%Y-%m-%d"))
+            });
+
+        Ok(ScreenTimeSyncSnapshot {
+            schema_version: SCREEN_TIME_SYNC_SCHEMA,
+            exported_at,
+            source_device: dev,
+            categories,
+            apps,
+            threads,
+            summaries,
+            days,
+        })
+    }
 }
 
 /// 区间并集计算当日精确活跃时长（杜绝重叠会话双算）、起止时刻及 >=25m 可折叠离开段。
@@ -2956,12 +3424,11 @@ fn compute_union_stats_and_gaps(
     intervals.sort_by_key(|&(s, e)| (s, e));
     let mut merged: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
     for &(s, e) in intervals.iter() {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1 {
                 last.1 = last.1.max(e);
                 continue;
             }
-        }
         merged.push((s, e));
     }
 
@@ -3055,15 +3522,14 @@ fn local_day_start_ms(date: NaiveDate) -> i64 {
     for mins in 0..180u32 {
         let h = mins / 60;
         let m = mins % 60;
-        if let Some(naive) = date.and_hms_opt(h, m, 0) {
-            if let Some(dt) = Local
+        if let Some(naive) = date.and_hms_opt(h, m, 0)
+            && let Some(dt) = Local
                 .from_local_datetime(&naive)
                 .earliest()
                 .or_else(|| Local.from_local_datetime(&naive).latest())
             {
                 return dt.timestamp_millis();
             }
-        }
     }
     date.and_hms_opt(0, 0, 0)
         .map(|n| n.and_utc().timestamp_millis())
@@ -3285,6 +3751,142 @@ mod tests {
             clf.classify("chrome.exe", None, "", "browse").id,
             "browsing"
         );
+
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_sync_snapshot_exports_compact_valid_data_without_icon_paths_and_caps_moments() {
+        let dir = setup_mock_clipflow_dir("sync_snapshot");
+        let day = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let older_day = day - Duration::days(45);
+        let d_old = local_day_start_ms(older_day);
+        let d_cur = local_day_start_ms(day);
+
+        // 注入本机图标相对路径、45 天前历史会话（仅 summary，无 detail）以及超过 200 条独立时刻以验证 200 条上限
+        {
+            let conn = Connection::open(dir.join("chenocr.db")).unwrap();
+            conn.execute(
+                "UPDATE sr_apps SET icon_rel_path = 'icons/secret_local_icon.png' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+            // 45 天前仅应出现在 summaries，不应出现在最近 30 天 days
+            conn.execute(
+                "INSERT INTO sr_sessions (start_ms, end_ms, app_id, title_id, stage, source, manual_note)
+                 VALUES (?1, ?2, 1, 3, 'flow', 'auto', NULL)",
+                params![d_old + 9 * 3_600_000, d_old + 10 * 3_600_000],
+            )
+            .unwrap();
+
+            // 在 day+1 上插入 225 条间隔 4 分钟（> 2m 不预合并）且每条 30s（>= 15s 不被过滤）的时刻，验证上限 200 与时间升序
+            let busy_day = day + Duration::days(1);
+            let d_busy = local_day_start_ms(busy_day);
+            let mut stmt = conn
+                .prepare(
+                    "INSERT INTO sr_sessions (start_ms, end_ms, app_id, title_id, stage, source, manual_note)
+                     VALUES (?1, ?2, 1, 3, 'flow', 'auto', NULL)",
+                )
+                .unwrap();
+            for i in 0..225i64 {
+                let s = d_busy + i * 4 * 60_000;
+                let dur = (20 + (i % 40)) * 1_000;
+                stmt.execute(params![s, s + dur]).unwrap();
+            }
+            // 在 day 上额外加一条 12:20 的 8s 短切换（< 15s），应被 moments 过滤且不产生新离开空白
+            conn.execute(
+                "INSERT INTO sr_sessions (start_ms, end_ms, app_id, title_id, stage, source, manual_note)
+                 VALUES (?1, ?2, 2, 2, 'distract', 'auto', NULL)",
+                params![
+                    d_cur + 12 * 3_600_000 + 20 * 60_000,
+                    d_cur + 12 * 3_600_000 + 20 * 60_000 + 8_000
+                ],
+            )
+            .unwrap();
+        }
+
+        let today = day + Duration::days(1);
+        let mut reader = ClipFlowScreenTimeReader::open(dir.clone(), AppLang::Zh).unwrap();
+        let snap = reader.build_sync_snapshot(today, "Desktop-Main").unwrap();
+
+        crate::screen_time_sync::validate_sync_snapshot(&snap).expect("snapshot must validate");
+        assert_eq!(snap.source_device, "Desktop-Main");
+        // summaries 应覆盖 older_day、day、today 共 3 天；days 仅覆盖最近 30 天（day 与 today）
+        assert_eq!(snap.summaries.len(), 3);
+        assert_eq!(snap.days.len(), 2);
+        assert!(snap.summaries.iter().any(|s| s.d == older_day && s.sec == 3600));
+        assert!(!snap.days.iter().any(|d| d.d == older_day));
+
+        // 验证 summaries 与 detail 对最近 30 天完全一致
+        let detail_day = snap.days.iter().find(|d| d.d == day).unwrap();
+        let sum_day = snap.summaries.iter().find(|s| s.d == day).unwrap();
+        assert_eq!(detail_day.sec, sum_day.sec);
+        assert_eq!(detail_day.cats, sum_day.cats);
+        assert_eq!(detail_day.gaps.len(), 1);
+        // 8s 瞬时切换（12:20 = 7400 tenths）已被过滤
+        assert!(!detail_day.moments.iter().any(|m| m.s >= 7400));
+
+        // 验证 225 条时刻被裁剪为 200 条且严格保持时间升序
+        let busy_detail = snap.days.iter().find(|d| d.d == today).unwrap();
+        assert_eq!(busy_detail.moments.len(), SCREEN_TIME_SYNC_MAX_MOMENTS_PER_DAY);
+        for w in busy_detail.moments.windows(2) {
+            assert!(w[0].s <= w[1].s, "moments must remain chronological");
+        }
+
+        // 验证序列化 JSON 零本机路径泄漏且体积极紧凑
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(!json.contains("secret_local_icon.png"));
+        assert!(!json.contains("icon_path"));
+        assert!(json.len() < 32_000, "unexpectedly large json: {}", json.len());
+
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_sync_snapshot_exported_at_and_checksum_are_deterministic_until_new_session() {
+        let dir = setup_mock_clipflow_dir("sync_deterministic");
+        let day = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let d0 = local_day_start_ms(day);
+
+        let mut reader = ClipFlowScreenTimeReader::open(dir.clone(), AppLang::Zh).unwrap();
+        let snap1 = reader.build_sync_snapshot(day, "Desktop-Det").unwrap();
+        let cs1 = crate::backup::compute_screen_time_checksum(&snap1).unwrap();
+
+        // 跨越墙钟秒边界后再次导出，exported_at 与 checksum 必须完全一致
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let snap2 = reader.build_sync_snapshot(day, "Desktop-Det").unwrap();
+        let cs2 = crate::backup::compute_screen_time_checksum(&snap2).unwrap();
+        assert_eq!(snap1.exported_at, snap2.exported_at);
+        assert_eq!(cs1, cs2);
+        assert!(DateTime::parse_from_rfc3339(&snap1.exported_at).is_ok());
+
+        // 新增一条更晚的活跃会话后，exported_at 与 checksum 均必须同步变更
+        {
+            let conn = Connection::open(dir.join("chenocr.db")).unwrap();
+            conn.execute(
+                "INSERT INTO sr_sessions (start_ms, end_ms, app_id, title_id, stage, source, manual_note)
+                 VALUES (?1, ?2, 1, 3, 'flow', 'auto', NULL)",
+                params![
+                    d0 + 15 * 3_600_000,
+                    d0 + 15 * 3_600_000 + 20 * 60_000,
+                ],
+            )
+            .unwrap();
+        }
+        let snap3 = reader.build_sync_snapshot(day, "Desktop-Det").unwrap();
+        let cs3 = crate::backup::compute_screen_time_checksum(&snap3).unwrap();
+        assert_ne!(snap1.exported_at, snap3.exported_at);
+        assert_ne!(cs1, cs3);
+        let t1 = DateTime::parse_from_rfc3339(&snap1.exported_at).unwrap();
+        let t3 = DateTime::parse_from_rfc3339(&snap3.exported_at).unwrap();
+        assert!(t3 > t1);
+
+        // 空窗口回落到确定性 UTC 午夜时间戳
+        let empty_day = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+        let snap_empty = reader.build_sync_snapshot(empty_day, "Desktop-Det").unwrap();
+        assert_eq!(snap_empty.exported_at, "2020-01-01T00:00:00Z");
 
         drop(reader);
         let _ = std::fs::remove_dir_all(&dir);

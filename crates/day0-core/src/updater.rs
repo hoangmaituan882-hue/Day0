@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::AppLang;
 
@@ -114,8 +114,17 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
+/// 目标平台（决定从 GitHub Releases 资产列表中挑选安装包的类型）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ReleasePlatform {
+    #[default]
+    Windows,
+    Android,
+    Ios,
+}
+
 /// 从 GitHub Releases API 解析出的远端发布信息。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReleaseInfo {
     pub tag_name: String,
     pub version: String,
@@ -162,6 +171,14 @@ struct GhAssetPayload {
 
 /// 解析 GitHub `/releases/latest` 返回的 JSON，并挑选适配 Windows x86_64 的安装包与 SHA-256 校验值。
 pub fn parse_github_release_json(raw_json: &str) -> Result<ReleaseInfo, String> {
+    parse_github_release_json_for(raw_json, ReleasePlatform::Windows)
+}
+
+/// 按目标平台解析 GitHub `/releases/latest` JSON 并挑选对应平台的安装包与 SHA-256。
+pub fn parse_github_release_json_for(
+    raw_json: &str,
+    platform: ReleasePlatform,
+) -> Result<ReleaseInfo, String> {
     let payload: GhReleasePayload =
         serde_json::from_str(raw_json).map_err(|e| format!("解析 GitHub 发布信息失败：{e}"))?;
     if payload.draft {
@@ -191,7 +208,11 @@ pub fn parse_github_release_json(raw_json: &str) -> Result<ReleaseInfo, String> 
         .trim()
         .to_string();
 
-    let selected = select_windows_asset(&payload.assets);
+    let selected = match platform {
+        ReleasePlatform::Windows => select_windows_asset(&payload.assets),
+        ReleasePlatform::Android => select_android_asset(&payload.assets),
+        ReleasePlatform::Ios => None,
+    };
     let (asset_name, download_url, asset_size, asset_digest) = match selected {
         Some(a) => (
             Some(a.name.clone()),
@@ -201,7 +222,13 @@ pub fn parse_github_release_json(raw_json: &str) -> Result<ReleaseInfo, String> 
         ),
         None => (None, None, 0, None),
     };
-    let sha256 = asset_digest.or_else(|| extract_sha256_from_body(&body));
+    let sha256 = asset_digest.or_else(|| {
+        extract_sha256_for_asset_in_body(&body, asset_name.as_deref()).or_else(|| {
+            (platform == ReleasePlatform::Windows)
+                .then(|| extract_sha256_from_body(&body))
+                .flatten()
+        })
+    });
 
     Ok(ReleaseInfo {
         tag_name,
@@ -216,6 +243,40 @@ pub fn parse_github_release_json(raw_json: &str) -> Result<ReleaseInfo, String> 
         asset_size,
         sha256,
     })
+}
+
+fn select_android_asset(assets: &[GhAssetPayload]) -> Option<&GhAssetPayload> {
+    if let Some(a) = assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("day0-android-arm64-v8a.apk"))
+    {
+        return Some(a);
+    }
+    if let Some(a) = assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.ends_with(".apk") && lower.contains("arm64")
+    }) {
+        return Some(a);
+    }
+    assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with(".apk"))
+}
+
+fn extract_sha256_for_asset_in_body(body: &str, asset_name: Option<&str>) -> Option<String> {
+    let target = asset_name?.to_ascii_lowercase();
+    for line in body.lines() {
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains(&target) {
+            continue;
+        }
+        for token in line.split(|c: char| !c.is_ascii_hexdigit()) {
+            if is_sha256_hex(token) {
+                return Some(token.to_ascii_lowercase());
+            }
+        }
+    }
+    None
 }
 
 fn select_windows_asset(assets: &[GhAssetPayload]) -> Option<&GhAssetPayload> {
@@ -294,8 +355,9 @@ pub fn is_trusted_download_url(url: &str) -> bool {
         || host.ends_with(".githubusercontent.com")
 }
 
-/// 结构化更新公告块，供 GPUI 原生排版渲染（无需引入完整 Markdown 渲染器）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 结构化更新公告块，供 GPUI / Flutter 原生排版渲染（无需引入完整 Markdown 渲染器）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "text", rename_all = "lowercase")]
 pub enum ReleaseNoteBlock {
     Heading(String),
     Bullet(String),
@@ -360,20 +422,18 @@ fn strip_inline_md(s: &str) -> String {
             continue;
         }
         // 简化 [label](url) -> label
-        if chars[i] == '[' {
-            if let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']') {
+        if chars[i] == '['
+            && let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']') {
                 let end_b = i + 1 + close_bracket;
-                if end_b + 1 < chars.len() && chars[end_b + 1] == '(' {
-                    if let Some(close_paren) = chars[end_b + 2..].iter().position(|&c| c == ')') {
+                if end_b + 1 < chars.len() && chars[end_b + 1] == '('
+                    && let Some(close_paren) = chars[end_b + 2..].iter().position(|&c| c == ')') {
                         for &ch in &chars[i + 1..end_b] {
                             out.push(ch);
                         }
                         i = end_b + 2 + close_paren + 1;
                         continue;
                     }
-                }
             }
-        }
         out.push(chars[i]);
         i += 1;
     }

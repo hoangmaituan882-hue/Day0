@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -5,10 +6,14 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Local, Utc};
 
 use day0_core::backup::{
-    BackupEnvelope, SnapshotSlot, build_backup_envelope, parse_and_verify_backup,
-    select_gfs_prune_ids, serialize_backup_envelope,
+    BackupEnvelope, SnapshotSlot, build_backup_envelope_with_screen_time,
+    compute_screen_time_checksum, parse_and_verify_backup, select_gfs_prune_ids,
+    serialize_backup_envelope,
 };
 use day0_core::model::{AppLang, AppPrefs, CalendarEvent, TodoItem};
+use day0_core::screen_time::ClipFlowScreenTimeReader;
+use day0_core::screen_time_sync::ScreenTimeSyncSnapshot;
+use day0_core::sync_diff::{ConflictResolutionChoice, SyncDiffReport};
 
 use crate::ui::google_sync::http_request;
 
@@ -35,6 +40,93 @@ pub struct PendingBackupRestore {
     pub envelope: BackupEnvelope,
 }
 
+/// 待用户决策的云端三向同步冲突（远端与本机各自有新变更，或远端发生回滚）。
+#[derive(Clone, Debug)]
+pub struct PendingServerConflict {
+    pub remote_rev: u64,
+    pub envelope: BackupEnvelope,
+    pub diff: SyncDiffReport,
+    pub choices: BTreeMap<String, ConflictResolutionChoice>,
+    pub excluded_safe_ids: BTreeSet<String>,
+    pub safe_expanded: bool,
+    pub overflow_open: bool,
+    pub sheet_open: bool,
+    pub banner_dismissed: bool,
+}
+
+impl PendingServerConflict {
+    pub fn from_diff(
+        remote_rev: u64,
+        envelope: BackupEnvelope,
+        diff: SyncDiffReport,
+    ) -> Self {
+        let mut choices = BTreeMap::new();
+        for ec in &diff.event_conflicts {
+            choices.insert(ec.conflict_id.clone(), ec.default_choice);
+        }
+        for tc in &diff.todo_conflicts {
+            choices.insert(tc.conflict_id.clone(), tc.default_choice);
+        }
+        let safe_expanded =
+            diff.remote_rolled_back && diff.event_conflicts.is_empty() && diff.todo_conflicts.is_empty();
+        Self {
+            remote_rev,
+            envelope,
+            diff,
+            choices,
+            excluded_safe_ids: BTreeSet::new(),
+            safe_expanded,
+            overflow_open: false,
+            sheet_open: false,
+            banner_dismissed: false,
+        }
+    }
+
+    pub fn refresh_diff(&mut self, live_diff: SyncDiffReport) -> bool {
+        let mut had_new_conflicts = false;
+        let mut next_choices = BTreeMap::new();
+        for ec in &live_diff.event_conflicts {
+            if let Some(&existing) = self.choices.get(&ec.conflict_id) {
+                next_choices.insert(ec.conflict_id.clone(), existing);
+            } else {
+                had_new_conflicts = true;
+                next_choices.insert(ec.conflict_id.clone(), ec.default_choice);
+            }
+        }
+        for tc in &live_diff.todo_conflicts {
+            if let Some(&existing) = self.choices.get(&tc.conflict_id) {
+                next_choices.insert(tc.conflict_id.clone(), existing);
+            } else {
+                had_new_conflicts = true;
+                next_choices.insert(tc.conflict_id.clone(), tc.default_choice);
+            }
+        }
+        let valid_safe_ids: BTreeSet<&str> = live_diff
+            .safe_changes
+            .iter()
+            .map(|sc| sc.change_id.as_str())
+            .collect();
+        self.excluded_safe_ids
+            .retain(|id| valid_safe_ids.contains(id.as_str()));
+        if live_diff.remote_rolled_back
+            && live_diff.event_conflicts.is_empty()
+            && live_diff.todo_conflicts.is_empty()
+        {
+            self.safe_expanded = true;
+        }
+        self.choices = next_choices;
+        self.diff = live_diff;
+        had_new_conflicts
+    }
+}
+
+/// 上传备份至自托管服务器的细粒度错误（区分乐观并发 409 冲突与常规网络/鉴权失败）。
+#[derive(Clone, Debug)]
+pub enum UploadServerError {
+    Conflict { head_rev: u64 },
+    Failed(String),
+}
+
 /// 备份与自托管服务器运行时状态（不持久化）。
 #[derive(Default)]
 pub struct BackupRuntime {
@@ -44,9 +136,15 @@ pub struct BackupRuntime {
     /// 代次号：切换数据库目录或整库恢复时递增，自动作废在途的旧库异步回调
     pub backup_gen: u64,
     pub last_fingerprint: u64,
+    pub last_local_attempt_ts: i64,
+    pub last_remote_attempt_ts: i64,
+    pub last_freshness_check_ts: i64,
+    pub edit_sync_gen: u64,
+    pub pending_post_edit_sync: bool,
     pub local_snapshots: Vec<LocalBackupEntry>,
     pub snapshots_open: bool,
     pub pending_restore: Option<PendingBackupRestore>,
+    pub pending_conflict: Option<PendingServerConflict>,
     pub status_msg: Option<String>,
     pub error: Option<String>,
 }
@@ -66,16 +164,23 @@ pub fn resolve_backups_dir_for_db(db_path: &Path, custom_dir: &str) -> PathBuf {
     }
 }
 
-/// 生成并原子写入一份本地 `.day0backup` 快照至指定目录，返回 `(文件路径, 信封对象, 序列化 JSON)`。
-pub fn write_local_backup_snapshot(
+/// 生成并原子写入一份本地 `.day0backup` 快照至指定目录（可选附带屏幕时间同步快照），返回 `(文件路径, 信封对象, 序列化 JSON)`。
+pub fn write_local_backup_snapshot_with_screen_time(
     dir: &Path,
     events: &[CalendarEvent],
     todos: &[TodoItem],
     prefs: &AppPrefs,
     device_name: &str,
     is_safety: bool,
+    screen_time: Option<ScreenTimeSyncSnapshot>,
 ) -> Result<(PathBuf, BackupEnvelope, String), String> {
-    let env = build_backup_envelope(events, todos, prefs, device_name)?;
+    let env = build_backup_envelope_with_screen_time(
+        events,
+        todos,
+        prefs,
+        device_name,
+        screen_time,
+    )?;
     let json = serialize_backup_envelope(&env)?;
     fs::create_dir_all(dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
 
@@ -94,6 +199,43 @@ pub fn write_local_backup_snapshot(
 
     write_backup_to_path(&path, &json)?;
     Ok((path, env, json))
+}
+
+/// 生成并原子写入一份本地 `.day0backup` 快照至指定目录（不含屏幕时间载荷，适合轻量恢复前安全快照）。
+pub fn write_local_backup_snapshot(
+    dir: &Path,
+    events: &[CalendarEvent],
+    todos: &[TodoItem],
+    prefs: &AppPrefs,
+    device_name: &str,
+    is_safety: bool,
+) -> Result<(PathBuf, BackupEnvelope, String), String> {
+    write_local_backup_snapshot_with_screen_time(
+        dir,
+        events,
+        todos,
+        prefs,
+        device_name,
+        is_safety,
+        None,
+    )
+}
+
+/// 在后台线程中以只读方式采集本机 ClipFlow 屏幕时间同步快照及规范校验和；若无数据则返回 `None`。
+pub fn build_desktop_screen_time_snapshot(
+    override_dir: Option<&str>,
+    lang: AppLang,
+    device_name: &str,
+) -> Option<(ScreenTimeSyncSnapshot, String)> {
+    let mut reader = ClipFlowScreenTimeReader::open_best(override_dir, lang).ok()?;
+    let st = reader
+        .build_sync_snapshot(Local::now().date_naive(), device_name)
+        .ok()?;
+    if st.summaries.is_empty() && st.days.is_empty() {
+        return None;
+    }
+    let checksum = compute_screen_time_checksum(&st).ok()?;
+    Some((st, checksum))
 }
 
 /// 扫描并按时间倒序返回指定目录的本地快照列表（优先仅读取文件头部元数据，避免反序列化完整数据载荷）。
@@ -251,12 +393,8 @@ pub fn read_and_verify_backup_file(path: &Path) -> Result<BackupEnvelope, String
     parse_and_verify_backup(&raw)
 }
 
-/// 上传备份 JSON 至自托管 `day0-server`（`POST /api/backups`），返回服务端分配的 `rev`。
-pub fn upload_backup_to_server(
-    server_url: &str,
-    token: &str,
-    body_json: &str,
-) -> Result<u64, String> {
+/// 查询自托管 `day0-server` 当前最新修订号（`GET /api/backups`）；若云端尚无备份（`head_rev` 为 `null` 或缺失）则返回 `Ok(0)`。
+pub fn fetch_server_head_rev(server_url: &str, token: &str) -> Result<u64, String> {
     let base = server_url.trim().trim_end_matches('/');
     let tok = token.trim();
     if base.is_empty() || tok.is_empty() {
@@ -267,19 +405,86 @@ pub fn upload_backup_to_server(
     }
     let url = format!("{base}/api/backups");
     let auth = format!("Bearer {tok}");
-    let headers = [
+    let (status, resp_body) = http_request("GET", &url, &[("Authorization", auth.as_str())], None)?;
+    match status {
+        200 => {
+            if !resp_body.trim_start().starts_with('{') {
+                return Err("备份服务器返回格式无效".to_string());
+            }
+            Ok(extract_json_u64_field(&resp_body, "head_rev").unwrap_or(0))
+        }
+        401 | 403 => Err("访问令牌无效或无权限 (HTTP 401)".to_string()),
+        429 => Err("请求过于频繁，请稍后重试 (HTTP 429)".to_string()),
+        500..=599 => Err(format!("备份服务器内部错误 (HTTP {status})")),
+        _ => Err(format!("查询云端版本失败 (HTTP {status})")),
+    }
+}
+
+/// 上传备份 JSON 至自托管 `day0-server`（`POST /api/backups`），支持可选 `X-Expected-Head-Rev` 乐观并发检查。
+pub fn upload_backup_to_server_checked(
+    server_url: &str,
+    token: &str,
+    body_json: &str,
+    expected_head_rev: Option<u64>,
+) -> Result<u64, UploadServerError> {
+    let base = server_url.trim().trim_end_matches('/');
+    let tok = token.trim();
+    if base.is_empty() || tok.is_empty() {
+        return Err(UploadServerError::Failed(
+            "请先填写备份服务器地址与访问令牌".to_string(),
+        ));
+    }
+    if !base.starts_with("https://") && !base.starts_with("http://") {
+        return Err(UploadServerError::Failed(
+            "服务器地址需以 https:// 或 http:// 开头".to_string(),
+        ));
+    }
+    let url = format!("{base}/api/backups");
+    let auth = format!("Bearer {tok}");
+    let exp_str = expected_head_rev.map(|v| v.to_string());
+    let mut headers: Vec<(&str, &str)> = vec![
         ("Authorization", auth.as_str()),
         ("Content-Type", "application/json; charset=utf-8"),
     ];
-    let (status, resp_body) = http_request("POST", &url, &headers, Some(body_json.as_bytes()))?;
+    if let Some(ref exp) = exp_str {
+        headers.push(("X-Expected-Head-Rev", exp.as_str()));
+    }
+    let (status, resp_body) = http_request("POST", &url, &headers, Some(body_json.as_bytes()))
+        .map_err(UploadServerError::Failed)?;
     match status {
         200 | 201 => Ok(extract_json_u64_field(&resp_body, "rev").unwrap_or(0)),
-        401 | 403 => Err("访问令牌无效或无权限 (HTTP 401)".to_string()),
-        413 => Err("备份体积超过服务器限制 (HTTP 413)".to_string()),
-        429 => Err("请求过于频繁，请稍后重试 (HTTP 429)".to_string()),
-        500..=599 => Err(format!("备份服务器内部错误 (HTTP {status})")),
-        _ => Err(format!("上传备份失败 (HTTP {status})")),
+        409 => Err(UploadServerError::Conflict {
+            head_rev: extract_json_u64_field(&resp_body, "head_rev").unwrap_or(0),
+        }),
+        401 | 403 => Err(UploadServerError::Failed(
+            "访问令牌无效或无权限 (HTTP 401)".to_string(),
+        )),
+        413 => Err(UploadServerError::Failed(
+            "备份体积超过服务器限制 (HTTP 413)".to_string(),
+        )),
+        429 => Err(UploadServerError::Failed(
+            "请求过于频繁，请稍后重试 (HTTP 429)".to_string(),
+        )),
+        500..=599 => Err(UploadServerError::Failed(format!(
+            "备份服务器内部错误 (HTTP {status})"
+        ))),
+        _ => Err(UploadServerError::Failed(format!(
+            "上传备份失败 (HTTP {status})"
+        ))),
     }
+}
+
+/// 上传备份 JSON 至自托管 `day0-server`（`POST /api/backups`），返回服务端分配的 `rev`。
+#[allow(dead_code)]
+pub fn upload_backup_to_server(
+    server_url: &str,
+    token: &str,
+    body_json: &str,
+) -> Result<u64, String> {
+    upload_backup_to_server_checked(server_url, token, body_json, None).map_err(|err| match err {
+        UploadServerError::Conflict { head_rev } => format!("云端版本冲突 (Rev #{head_rev})"),
+        UploadServerError::Failed(msg) => msg,
+    })
 }
 
 /// 从自托管 `day0-server` 拉取并校验最新备份快照（`GET /api/backups/latest`）。
@@ -818,5 +1023,202 @@ mod tests {
     #[test]
     fn win_folder_dialog_com_instantiates() {
         assert!(win_folder_dialog::can_instantiate_dialog());
+    }
+
+    #[test]
+    fn extract_head_rev_handles_null_missing_and_number() {
+        assert_eq!(
+            extract_json_u64_field(r#"{"head_rev":null,"revisions":[]}"#, "head_rev").unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            extract_json_u64_field(r#"{"revisions":[]}"#, "head_rev").unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            extract_json_u64_field(r#"{"head_rev":42,"revisions":[{"rev":42}]}"#, "head_rev"),
+            Some(42)
+        );
+        assert_eq!(
+            extract_json_u64_field(r#"{"error":"conflict","head_rev":17}"#, "head_rev"),
+            Some(17)
+        );
+    }
+
+    #[test]
+    fn pending_conflict_from_diff_seeds_choices_and_calm_defaults() {
+        use chrono::NaiveDate;
+        use day0_core::backup::build_backup_envelope;
+        use day0_core::model::{CalendarColor, PrepKind, Recurrence};
+        use day0_core::sync_diff::{SyncBaseSnapshot, compute_sync_diff};
+
+        let day = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let mk_ev = |id: &str, title: &str| CalendarEvent {
+            id: id.to_string(),
+            title: title.to_string(),
+            notes: String::new(),
+            start_date: day,
+            end_date: day,
+            all_day: false,
+            start_min: 14 * 60,
+            end_min: 15 * 60,
+            color: CalendarColor::Sky,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+        };
+
+        let base = SyncBaseSnapshot {
+            rev: 3,
+            events: Vec::new(),
+            todos: Vec::new(),
+        };
+        let local_events = vec![mk_ev("ev-local", "Design Review")];
+        let remote_events = vec![mk_ev("ev-remote", "Dentist")];
+        let remote_env =
+            build_backup_envelope(&remote_events, &[], &AppPrefs::default(), "Pixel-9").unwrap();
+        let diff = compute_sync_diff(
+            Some(&base),
+            &local_events,
+            &[],
+            Utc::now().timestamp(),
+            &remote_env,
+            4,
+            3,
+        );
+        assert!(!diff.can_auto_merge);
+        assert_eq!(diff.event_conflicts.len(), 1);
+        let cid = diff.event_conflicts[0].conflict_id.clone();
+
+        let pending = PendingServerConflict::from_diff(4, remote_env, diff);
+        assert_eq!(pending.remote_rev, 4);
+        assert_eq!(
+            pending.choices.get(&cid).copied(),
+            Some(ConflictResolutionChoice::KeepBoth)
+        );
+        assert!(pending.excluded_safe_ids.is_empty());
+        assert!(!pending.safe_expanded);
+        assert!(!pending.overflow_open);
+        assert!(!pending.sheet_open);
+        assert!(!pending.banner_dismissed);
+    }
+
+    #[test]
+    fn pending_conflict_refresh_diff_preserves_choices_seeds_new_and_expands_rollback_only() {
+        use chrono::NaiveDate;
+        use day0_core::backup::build_backup_envelope;
+        use day0_core::model::{CalendarColor, PrepKind, Recurrence};
+        use day0_core::sync_diff::{SyncBaseSnapshot, compute_sync_diff};
+
+        let day = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let mk_ev = |id: &str, title: &str, start_min: u16, end_min: u16| CalendarEvent {
+            id: id.to_string(),
+            title: title.to_string(),
+            notes: String::new(),
+            start_date: day,
+            end_date: day,
+            all_day: false,
+            start_min,
+            end_min,
+            color: CalendarColor::Sky,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+        };
+
+        let base = SyncBaseSnapshot {
+            rev: 5,
+            events: vec![mk_ev("ev-base", "Base", 9 * 60, 10 * 60)],
+            todos: Vec::new(),
+        };
+        let ev_l1 = mk_ev("ev-l1", "Design Review", 14 * 60, 15 * 60);
+        let ev_r1 = mk_ev("ev-r1", "Dentist", 14 * 60, 15 * 60);
+        let ev_r2 = mk_ev("ev-r2", "Dinner", 18 * 60, 19 * 60);
+        let remote_env = build_backup_envelope(
+            &[mk_ev("ev-base", "Base", 9 * 60, 10 * 60), ev_r1, ev_r2],
+            &[],
+            &AppPrefs::default(),
+            "Pixel-9",
+        )
+        .unwrap();
+
+        let initial_diff = compute_sync_diff(
+            Some(&base),
+            &[mk_ev("ev-base", "Base", 9 * 60, 10 * 60), ev_l1.clone()],
+            &[],
+            Utc::now().timestamp(),
+            &remote_env,
+            6,
+            5,
+        );
+        let cid1 = initial_diff.event_conflicts[0].conflict_id.clone();
+        let mut pending = PendingServerConflict::from_diff(6, remote_env.clone(), initial_diff);
+        pending
+            .choices
+            .insert(cid1.clone(), ConflictResolutionChoice::KeepLocal);
+        pending
+            .excluded_safe_ids
+            .insert("safe:ev:add:remote:ev-r2".to_string());
+        pending
+            .excluded_safe_ids
+            .insert("safe:ev:add:local:obsolete".to_string());
+
+        // User adds a new local event colliding with ev-r2 at 18:00-19:00 -> new conflict appears,
+        // ev-r2 moves out of safe_changes so its excluded_safe_id is pruned, and cid1 choice is preserved!
+        let ev_l2 = mk_ev("ev-l2", "Gym", 18 * 60, 19 * 60);
+        let live_diff = compute_sync_diff(
+            Some(&base),
+            &[mk_ev("ev-base", "Base", 9 * 60, 10 * 60), ev_l1, ev_l2],
+            &[],
+            Utc::now().timestamp(),
+            &remote_env,
+            6,
+            5,
+        );
+        assert!(pending.refresh_diff(live_diff.clone()));
+        assert_eq!(
+            pending.choices.get(&cid1).copied(),
+            Some(ConflictResolutionChoice::KeepLocal)
+        );
+        assert_eq!(
+            pending.choices.get("ev:time:ev-l2|ev-r2").copied(),
+            Some(ConflictResolutionChoice::KeepBoth)
+        );
+        assert!(pending.excluded_safe_ids.is_empty());
+
+        // Refreshing again with no new conflicts returns false
+        assert!(!pending.refresh_diff(live_diff));
+
+        // Rollback-only diff with 0 item conflicts defaults safe_expanded = true
+        let rb_env = build_backup_envelope(&[], &[], &AppPrefs::default(), "Pixel-9").unwrap();
+        let rb_diff = compute_sync_diff(
+            Some(&base),
+            &[mk_ev("ev-base", "Base", 9 * 60, 10 * 60)],
+            &[],
+            Utc::now().timestamp(),
+            &rb_env,
+            3,
+            5,
+        );
+        assert!(rb_diff.remote_rolled_back);
+        assert!(rb_diff.event_conflicts.is_empty());
+        let rb_pending = PendingServerConflict::from_diff(3, rb_env, rb_diff);
+        assert!(rb_pending.safe_expanded);
     }
 }

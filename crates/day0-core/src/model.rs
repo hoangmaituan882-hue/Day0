@@ -68,6 +68,7 @@ impl CalendarColor {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "coral" | "red" => Self::Coral,
@@ -144,6 +145,7 @@ impl Recurrence {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "daily" => Self::Daily,
@@ -234,6 +236,7 @@ impl PrepKind {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "drive" | "car" => Self::Drive,

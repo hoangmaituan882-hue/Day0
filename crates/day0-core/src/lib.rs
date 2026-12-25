@@ -7,6 +7,8 @@ pub mod lunar;
 pub mod model;
 pub mod nlp;
 pub mod screen_time;
+pub mod screen_time_sync;
 pub mod storage;
+pub mod sync_diff;
 pub mod updater;
 pub mod weather;

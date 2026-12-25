@@ -1,6 +1,7 @@
 pub mod agenda;
 pub mod app;
 pub mod backup_sync;
+pub mod conflict_sheet;
 pub mod drag;
 pub mod editor;
 pub mod glass;

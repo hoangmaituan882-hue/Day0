@@ -12,12 +12,23 @@ class Day0Controller extends ChangeNotifier {
   }
 
   Day0Bridge? _bridge;
+  Day0Bridge? get bridge => _bridge;
+
   bool initialized = false;
   String? initError;
 
   List<CalendarEvent> events = [];
   List<TodoItem> todos = [];
   AppPrefs prefs = const AppPrefs();
+  MobileUiState mobileUiState = const MobileUiState();
+
+  int eventsRev = 0;
+  int todosRev = 0;
+  int screenTimeRev = 0;
+  int syncRestoreEpoch = 0;
+  bool canUndo = false;
+  bool canRedo = false;
+  String? lastUndoToast;
 
   MobileViewMode viewMode = MobileViewMode.timeline;
   DateTime today = dateOnly(DateTime.now());
@@ -25,16 +36,18 @@ class Day0Controller extends ChangeNotifier {
   DateTime selectedDate = dateOnly(DateTime.now());
   DateTime focusedMonth = DateTime(DateTime.now().year, DateTime.now().month);
 
-  // 时间轴双向双指捏合状态（1–7 天 × 24–108 px/h）
+  // 时间轴双向双指捏合状态（1–7 天 × 24–108 px/h，持久化至 mobile_ui_state 不污染桌面端 AppPrefs）
   int timelineDays = 1;
   double timelineHourHeight = 62.0;
 
   final Set<CalendarColor> hiddenColors = {};
 
-  // 底部非阻塞三段式 Peek 详情状态（不挡列表，点另一条无缝切换）
+  // 底部非阻塞三段式 Peek 详情状态（不挡列表，点另一条无缝切换；日程 Peek 与屏幕时间 Peek 严格互斥）
   CalendarEvent? peekEvent;
   DateTime? peekEventDate;
   bool peekExpanded = false;
+  StInspectorItem? peekStItem;
+  bool peekStExpanded = false;
 
   // 自然语言候选落位态（时间轴直接高亮绿/黄/红候选时段）
   bool nlPicking = false;
@@ -42,6 +55,8 @@ class Day0Controller extends ChangeNotifier {
   ParsedSchedule? nlSpec;
   List<SlotCandidate> nlCandidates = [];
   int? nlSelectedCandidateId;
+  ({String? icon, bool solidAccent, bool striped, bool secondary})?
+  nlEventOverrides;
 
   // 底部自动收隐控制（时间轴滚动时丝滑隐藏导航层，仅留居中 Now 胶囊）
   bool dockCollapsed = false;
@@ -50,12 +65,30 @@ class Day0Controller extends ChangeNotifier {
   int weekGridMiniCalSlot = 0;
   final Map<int, WeekCardSize> weekGridDaySizes = {};
 
+  // 按 eventsRev 自动失效的增量布局缓存
+  int _cacheEventsRev = -1;
+  final Map<String, LayoutAdaptiveResult> _adaptiveCache = {};
+  final Map<String, List<MonthWeekLayout>> _monthCache = {};
+  final Map<String, YearCalendarIndex> _yearCache = {};
+  final Map<String, List<CalendarEvent>> _eventsForDayCache = {};
+
+  // 屏幕时间按需懒加载有界缓存（冷启动零开销；随 screenTimeRev / lang 失效）
+  int _stCacheRev = -1;
+  AppLang? _stCacheLang;
+  StMeta? _stMetaCache;
+  final Map<String, List<StDayView>> _stRangeDaysCache = {};
+  final Map<String, Map<String, StDaySummary>> _stSummariesCache = {};
+
+  Timer? _clockTimer;
+  final Map<String, String> _lunarCache = {};
+
   WeekCardSize weekCardSizeFor(int weekdayIndex) =>
       weekGridDaySizes[weekdayIndex] ?? WeekCardSize.medium;
 
   void setWeekCardSize(int weekdayIndex, WeekCardSize size) {
     if (weekGridDaySizes[weekdayIndex] == size) return;
     weekGridDaySizes[weekdayIndex] = size;
+    _persistMobileUiState();
     notifyListeners();
   }
 
@@ -63,11 +96,100 @@ class Day0Controller extends ChangeNotifier {
     final clamped = slot.clamp(0, 7);
     if (weekGridMiniCalSlot == clamped) return;
     weekGridMiniCalSlot = clamped;
+    _persistMobileUiState();
     notifyListeners();
   }
 
-  Timer? _clockTimer;
-  final Map<String, String> _lunarCache = {};
+  void setMonthSplitMode(bool splitMode) {
+    if (mobileUiState.monthSplitMode == splitMode) return;
+    mobileUiState = mobileUiState.copyWith(monthSplitMode: splitMode);
+    _persistMobileUiState();
+    notifyListeners();
+  }
+
+  MobileDockStyle get dockStyle => mobileUiState.dockStyle;
+
+  void setDockStyle(MobileDockStyle style) {
+    if (mobileUiState.dockStyle == style) return;
+    mobileUiState = mobileUiState.copyWith(dockStyle: style);
+    if (style == MobileDockStyle.compact) {
+      dockCollapsed = false;
+    }
+    _persistMobileUiState();
+    notifyListeners();
+  }
+
+  double dockBottomClearance({
+    required double bottomSafe,
+    bool includePeek = true,
+    double extra = 16.0,
+  }) {
+    if (includePeek && (peekEvent != null || peekStItem != null)) {
+      return 190.0 + bottomSafe;
+    }
+    final dockHeight = dockStyle == MobileDockStyle.compact ? 58.0 : 98.0;
+    return dockHeight + extra + bottomSafe;
+  }
+
+  ScreenTimeRange get stRange => mobileUiState.stRange;
+
+  void setStRange(ScreenTimeRange range) {
+    if (mobileUiState.stRange == range && peekStItem == null) return;
+    mobileUiState = mobileUiState.copyWith(stRange: range);
+    peekStItem = null;
+    peekStExpanded = false;
+    _persistMobileUiState();
+    notifyListeners();
+  }
+
+  int get stMobileMaxLanes => mobileUiState.stMobileMaxLanes.clamp(3, 5);
+
+  void setStMobileMaxLanes(int lanes) {
+    final clamped = lanes.clamp(3, 5);
+    if (mobileUiState.stMobileMaxLanes == clamped) return;
+    mobileUiState = mobileUiState.copyWith(stMobileMaxLanes: clamped);
+    _persistMobileUiState();
+    notifyListeners();
+  }
+
+  void setScreenTimeEnabled(bool enabled) {
+    final nextCompare = (!enabled || !prefs.screenTimeEnabled)
+        ? false
+        : prefs.gridCompareScreenTime;
+    updatePrefs(
+      prefs.copyWith(
+        screenTimeEnabled: enabled,
+        gridCompareScreenTime: nextCompare,
+      ),
+    );
+  }
+
+  void _clearStCaches() {
+    _stMetaCache = null;
+    _stRangeDaysCache.clear();
+    _stSummariesCache.clear();
+    _stCacheRev = -1;
+    _stCacheLang = null;
+  }
+
+  void _ensureStCacheFresh() {
+    if (_stCacheRev != screenTimeRev || _stCacheLang != prefs.lang) {
+      _clearStCaches();
+      _stCacheRev = screenTimeRev;
+      _stCacheLang = prefs.lang;
+    }
+  }
+
+  void _enforceScreenTimeDisabledInvariant() {
+    if (prefs.screenTimeEnabled) return;
+    if (viewMode == MobileViewMode.screenTime) {
+      viewMode = MobileViewMode.timeline;
+      _persistMobileUiState();
+    }
+    peekStItem = null;
+    peekStExpanded = false;
+    _clearStCaches();
+  }
 
   Future<void> init({String? customDbPath}) async {
     try {
@@ -75,11 +197,23 @@ class Day0Controller extends ChangeNotifier {
       final dbPath =
           customDbPath ??
           '${(await getApplicationDocumentsDirectory()).path}/day0.db';
-      _bridge!.initDb(dbPath);
+      final initRes = _bridge!.initDb(dbPath);
+      eventsRev = initRes.eventsRev;
+      todosRev = initRes.todosRev;
+      screenTimeRev = initRes.screenTimeRev;
       _reloadSnapshot();
-      timelineDays = prefs.daysCount.clamp(1, 7);
-      timelineHourHeight = prefs.hourHeight.clamp(24.0, 108.0);
+      timelineDays = mobileUiState.timelineDays.clamp(1, 7);
+      timelineHourHeight = mobileUiState.timelineHourHeight.clamp(24.0, 108.0);
+      viewMode = MobileViewMode.fromJson(mobileUiState.viewMode);
+      weekGridMiniCalSlot = mobileUiState.weekGridMiniCalSlot.clamp(0, 7);
+      weekGridDaySizes
+        ..clear()
+        ..addAll(mobileUiState.weekGridDaySizes);
+      if (dockStyle == MobileDockStyle.compact) {
+        dockCollapsed = false;
+      }
       initialized = true;
+      _enforceScreenTimeDisabledInvariant();
       _startClock();
       notifyListeners();
     } catch (e) {
@@ -104,11 +238,125 @@ class Day0Controller extends ChangeNotifier {
     super.dispose();
   }
 
+  void _invalidateLayoutCaches() {
+    _adaptiveCache.clear();
+    _monthCache.clear();
+    _yearCache.clear();
+    _eventsForDayCache.clear();
+    _cacheEventsRev = eventsRev;
+  }
+
+  void _ensureCacheFresh() {
+    if (_cacheEventsRev != eventsRev) {
+      _invalidateLayoutCaches();
+    }
+  }
+
+  void _syncMeta({
+    int? nextEventsRev,
+    int? nextTodosRev,
+    bool? nextCanUndo,
+    bool? nextCanRedo,
+    bool forceInvalidateLayout = false,
+  }) {
+    final revChanged = nextEventsRev != null && nextEventsRev != eventsRev;
+    if (nextEventsRev != null) eventsRev = nextEventsRev;
+    if (nextTodosRev != null) todosRev = nextTodosRev;
+    if (nextCanUndo != null) canUndo = nextCanUndo;
+    if (nextCanRedo != null) canRedo = nextCanRedo;
+    if (revChanged || forceInvalidateLayout) {
+      _invalidateLayoutCaches();
+    }
+  }
+
+  void _persistMobileUiState() {
+    mobileUiState = mobileUiState.copyWith(
+      timelineDays: timelineDays,
+      timelineHourHeight: timelineHourHeight,
+      viewMode: viewMode.toJson(),
+      weekGridMiniCalSlot: weekGridMiniCalSlot,
+      weekGridDaySizes: Map<int, WeekCardSize>.from(weekGridDaySizes),
+    );
+    if (initialized && _bridge != null) {
+      _bridge!.saveMobileUiState(mobileUiState);
+    }
+  }
+
   void _reloadSnapshot() {
     final snap = _bridge!.snapshot();
+    final stRevChanged = snap.screenTimeRev != screenTimeRev;
+    final langChanged = snap.prefs.lang != prefs.lang;
     events = snap.events;
     todos = snap.todos;
     prefs = snap.prefs;
+    screenTimeRev = snap.screenTimeRev;
+    mobileUiState = snap.mobileUiState ?? const MobileUiState();
+    if (dockStyle == MobileDockStyle.compact) {
+      dockCollapsed = false;
+    }
+    if (stRevChanged || langChanged) {
+      _clearStCaches();
+      if (stRevChanged) {
+        peekStItem = null;
+        peekStExpanded = false;
+      }
+    }
+    _syncMeta(
+      nextEventsRev: snap.eventsRev,
+      nextTodosRev: snap.todosRev,
+      nextCanUndo: snap.canUndo,
+      nextCanRedo: snap.canRedo,
+      forceInvalidateLayout: true,
+    );
+    _reconcilePeekEvent();
+    _enforceScreenTimeDisabledInvariant();
+  }
+
+  void reloadSnapshot() {
+    if (_bridge == null || !initialized) return;
+    _reloadSnapshot();
+    _lunarCache.clear();
+    notifyListeners();
+  }
+
+  void _reconcilePeekEvent() {
+    final active = peekEvent;
+    if (active == null) return;
+    final idx = events.indexWhere((e) => e.id == active.id);
+    if (idx >= 0) {
+      peekEvent = events[idx];
+    } else {
+      peekEvent = null;
+      peekEventDate = null;
+      peekExpanded = false;
+    }
+  }
+
+  void _replaceOrAddEventInMemory(CalendarEvent ev) {
+    final idx = events.indexWhere((e) => e.id == ev.id);
+    if (idx >= 0) {
+      events[idx] = ev;
+    } else {
+      events.add(ev);
+    }
+    if (peekEvent?.id == ev.id) {
+      peekEvent = ev;
+    }
+  }
+
+  void _replaceOrInsertTodoInMemory(TodoItem todo) {
+    final idx = todos.indexWhere((t) => t.id == todo.id);
+    if (idx >= 0) {
+      todos[idx] = todo;
+    } else {
+      todos.insert(0, todo);
+    }
+  }
+
+  String get _hiddenColorsKey {
+    if (hiddenColors.isEmpty) return '';
+    final names = hiddenColors.map((c) => c.name).toList()..sort();
+    return names.join(',');
   }
 
   List<CalendarEvent> get visibleEvents =>
@@ -117,16 +365,28 @@ class Day0Controller extends ChangeNotifier {
   int get pendingTodoCount => todos.where((t) => !t.completed).length;
 
   void setViewMode(MobileViewMode mode) {
+    if (mode == MobileViewMode.screenTime && !prefs.screenTimeEnabled) return;
     if (viewMode == mode) return;
     viewMode = mode;
     dockCollapsed = false;
+    if (mode == MobileViewMode.screenTime &&
+        dateOnly(selectedDate).isAfter(dateOnly(today))) {
+      selectedDate = dateOnly(today);
+      focusedMonth = DateTime(selectedDate.year, selectedDate.month);
+    }
     if (mode != MobileViewMode.timeline) {
       exitNlPicking();
     }
+    if (mode != MobileViewMode.screenTime && mode != MobileViewMode.timeline) {
+      peekStItem = null;
+      peekStExpanded = false;
+    }
+    _persistMobileUiState();
     notifyListeners();
   }
 
   void setDockCollapsed(bool collapsed) {
+    if (dockStyle == MobileDockStyle.compact && collapsed) return;
     if (dockCollapsed == collapsed) return;
     dockCollapsed = collapsed;
     notifyListeners();
@@ -164,14 +424,12 @@ class Day0Controller extends ChangeNotifier {
       }
     }
     if (persist) {
-      prefs = prefs.copyWith(
-        daysCount: timelineDays,
-        hourHeight: timelineHourHeight,
-      );
-      _bridge?.savePrefs(prefs);
+      _persistMobileUiState();
     }
     if (changed) notifyListeners();
   }
+
+  // ───────────────────────── 增量缓存布局接口 ─────────────────────────
 
   LayoutAdaptiveResult layoutAdaptive({
     required List<DateTime> days,
@@ -185,42 +443,151 @@ class Day0Controller extends ChangeNotifier {
         columns: [],
       );
     }
-    return _bridge!.layoutAdaptive(
+    _ensureCacheFresh();
+    final dayEndHour = prefs.clampedDayEndHour;
+    final key =
+        '$eventsRev|${days.map(formatIsoDate).join(',')}|${hourHeight.toStringAsFixed(1)}|${colWidth.toStringAsFixed(1)}|${prefs.focusMask}|$dayEndHour|$_hiddenColorsKey';
+    final cached = _adaptiveCache[key];
+    if (cached != null) return cached;
+
+    final result = _bridge!.layoutAdaptive(
       days: days,
       hourHeight: hourHeight,
       colWidth: colWidth,
       focusMask: prefs.focusMask,
       hiddenColors: hiddenColors,
+      dayEndHour: dayEndHour,
     );
+    if (_adaptiveCache.length >= 48) _adaptiveCache.clear();
+    _adaptiveCache[key] = result;
+    return result;
   }
 
-  List<CalendarEvent> eventsForDay(DateTime day) {
+  List<MonthWeekLayout> layoutMonth(
+    int year,
+    int month, {
+    MonthSortOrder? sortOrder,
+  }) {
+    if (_bridge == null || !initialized) return const [];
+    _ensureCacheFresh();
+    final effectiveSort = sortOrder ?? prefs.monthSortOrder;
+    final key =
+        '$eventsRev|$year-$month|${prefs.focusMask}|${effectiveSort.name}|$_hiddenColorsKey';
+    final cached = _monthCache[key];
+    if (cached != null) return cached;
+
+    final weeks = _bridge!.layoutMonth(
+      year: year,
+      month: month,
+      focusMask: prefs.focusMask,
+      sortOrder: effectiveSort,
+      hiddenColors: hiddenColors,
+    );
+    if (_monthCache.length >= 24) _monthCache.clear();
+    _monthCache[key] = weeks;
+    return weeks;
+  }
+
+  YearCalendarIndex yearIndex(int year) {
+    if (_bridge == null || !initialized) {
+      return YearCalendarIndex(year: year, totalEvents: 0, months: const []);
+    }
+    _ensureCacheFresh();
+    final key = '$eventsRev|$year|${prefs.focusMask}|$_hiddenColorsKey';
+    final cached = _yearCache[key];
+    if (cached != null) return cached;
+
+    final index = _bridge!.yearIndex(
+      year: year,
+      focusMask: prefs.focusMask,
+      hiddenColors: hiddenColors,
+    );
+    if (_yearCache.length >= 6) _yearCache.clear();
+    _yearCache[key] = index;
+    return index;
+  }
+
+  static int _calendarSourceRank(CalendarEvent ev) {
+    final src = ev.externalSource;
+    if (src == null || src.isEmpty) return 0;
+    if (src.startsWith('gcal:')) return 1;
+    if (src.startsWith('icloud:')) return 2;
+    return 3;
+  }
+
+  static int _compareTimedEvents(
+    CalendarEvent a,
+    CalendarEvent b,
+    MonthSortOrder sortOrder,
+  ) {
+    int compareByTime() {
+      final cs = a.startMin.compareTo(b.startMin);
+      if (cs != 0) return cs;
+      final ce = b.effectiveEndMin.compareTo(a.effectiveEndMin);
+      return ce != 0 ? ce : a.title.compareTo(b.title);
+    }
+
+    switch (sortOrder) {
+      case MonthSortOrder.time:
+        return compareByTime();
+      case MonthSortOrder.color:
+        final cc = a.color.index.compareTo(b.color.index);
+        return cc != 0 ? cc : compareByTime();
+      case MonthSortOrder.title:
+        final ct = a.title.toLowerCase().compareTo(b.title.toLowerCase());
+        return ct != 0 ? ct : compareByTime();
+      case MonthSortOrder.calendar:
+        final cr = _calendarSourceRank(a).compareTo(_calendarSourceRank(b));
+        if (cr != 0) return cr;
+        final cs = (a.externalSource ?? '').compareTo(b.externalSource ?? '');
+        if (cs != 0) return cs;
+        final cc = a.color.index.compareTo(b.color.index);
+        return cc != 0 ? cc : compareByTime();
+    }
+  }
+
+  List<CalendarEvent> eventsForDay(DateTime day, {MonthSortOrder? sortOrder}) {
+    _ensureCacheFresh();
     final d = dateOnly(day);
+    final effectiveSort = sortOrder ?? prefs.monthSortOrder;
+    final key =
+        '$eventsRev|${formatIsoDate(d)}|${effectiveSort.name}|$_hiddenColorsKey';
+    final cached = _eventsForDayCache[key];
+    if (cached != null) return cached;
+
     final res = visibleEvents.where((ev) {
-      if (ev.allDay) {
-        if (ev.recurrence.isRecurring) {
-          return ev.recurrence.matchesDay(ev.startDate, d);
-        }
-        final sd = dateOnly(ev.startDate);
-        final ed = dateOnly(ev.endDate).isBefore(sd) ? sd : dateOnly(ev.endDate);
-        return !d.isBefore(sd) && !d.isAfter(ed);
+      if (ev.recurrence.isRecurring) {
+        return ev.recurrence.matchesDay(ev.startDate, d);
       }
-      return ev.recurrence.matchesDay(ev.startDate, d);
+      final sd = dateOnly(ev.startDate);
+      final ed = dateOnly(ev.endDate).isBefore(sd) ? sd : dateOnly(ev.endDate);
+      return !d.isBefore(sd) && !d.isAfter(ed);
     }).toList();
     res.sort((a, b) {
       if (a.allDay != b.allDay) return a.allDay ? -1 : 1;
-      final c = a.startMin.compareTo(b.startMin);
-      return c != 0 ? c : a.title.compareTo(b.title);
+      if (a.allDay && b.allDay) {
+        final cs = a.startMin.compareTo(b.startMin);
+        if (cs != 0) return cs;
+        final ce = b.endMin.compareTo(a.endMin);
+        return ce != 0 ? ce : a.title.compareTo(b.title);
+      }
+      return _compareTimedEvents(a, b, effectiveSort);
     });
+    if (_eventsForDayCache.length >= 128) _eventsForDayCache.clear();
+    _eventsForDayCache[key] = res;
     return res;
   }
 
   /// 获取今日当前进行中或下一场日程（用于手机底部「下一场倒计时」迷你胶囊）。
   ({CalendarEvent event, bool isOngoing, int diffMins})? get upNextInfo {
-    final todayTimed = eventsForDay(today).where((e) => !e.allDay).toList();
+    final todayTimed = eventsForDay(
+      today,
+      sortOrder: MonthSortOrder.time,
+    ).where((e) => !e.allDay).toList();
     for (final ev in todayTimed) {
-      if (nowMins >= ev.startMin && nowMins < ev.endMin) {
-        return (event: ev, isOngoing: true, diffMins: ev.endMin - nowMins);
+      final effEnd = ev.effectiveEndMin;
+      if (nowMins >= ev.startMin && nowMins < effEnd) {
+        return (event: ev, isOngoing: true, diffMins: effEnd - nowMins);
       }
     }
     for (final ev in todayTimed) {
@@ -242,7 +609,11 @@ class Day0Controller extends ChangeNotifier {
     return val;
   }
 
+  // ───────────────────────── Peek 详情状态 ─────────────────────────
+
   void openPeek(CalendarEvent event, DateTime day, {bool expanded = false}) {
+    peekStItem = null;
+    peekStExpanded = false;
     peekEvent = event;
     peekEventDate = dateOnly(day);
     peekExpanded = expanded;
@@ -263,92 +634,410 @@ class Day0Controller extends ChangeNotifier {
     notifyListeners();
   }
 
-  void upsertEvent(CalendarEvent ev) {
-    _bridge!.upsertEvent(ev);
-    final idx = events.indexWhere((e) => e.id == ev.id);
-    if (idx >= 0) {
-      events[idx] = ev;
+  void openStPeek(StInspectorItem item) {
+    peekEvent = null;
+    peekEventDate = null;
+    peekExpanded = false;
+    peekStItem = item;
+    peekStExpanded = false;
+    dockCollapsed = false;
+    notifyListeners();
+  }
+
+  void setStPeekExpanded(bool expanded) {
+    if (peekStExpanded == expanded) return;
+    peekStExpanded = expanded;
+    notifyListeners();
+  }
+
+  void closeStPeek() {
+    if (peekStItem == null) return;
+    peekStItem = null;
+    peekStExpanded = false;
+    notifyListeners();
+  }
+
+  // ───────────────────────── 屏幕时间按需读取与有界缓存 ─────────────────────────
+
+  StMeta? stMeta() {
+    if (_bridge == null || !initialized) return null;
+    _ensureStCacheFresh();
+    if (_stMetaCache != null) return _stMetaCache;
+    final meta = _bridge!.stMeta(lang: prefs.lang);
+    if (meta.screenTimeRev != screenTimeRev) {
+      screenTimeRev = meta.screenTimeRev;
+      _clearStCaches();
+      _stCacheRev = screenTimeRev;
+      _stCacheLang = prefs.lang;
+    }
+    _stMetaCache = meta;
+    return meta;
+  }
+
+  List<StDayView> stRangeDays({
+    required DateTime start,
+    required DateTime end,
+    int? bucketMins,
+    int? mergeGapMins,
+    int? maxLanes,
+  }) {
+    if (!prefs.screenTimeEnabled || _bridge == null || !initialized) {
+      return const [];
+    }
+    final s = dateOnly(start);
+    final e = dateOnly(end);
+    if (e.isBefore(s)) return const [];
+    _ensureStCacheFresh();
+    final key =
+        '$screenTimeRev|${prefs.lang.toJson()}|${formatIsoDate(s)}|${formatIsoDate(e)}|${bucketMins ?? ''}|${mergeGapMins ?? ''}|${maxLanes ?? ''}';
+    final cached = _stRangeDaysCache[key];
+    if (cached != null) return cached;
+
+    final res = _bridge!.stRangeDays(
+      startDate: s,
+      endDate: e,
+      bucketMins: bucketMins,
+      mergeGapMins: mergeGapMins,
+      maxLanes: maxLanes,
+      lang: prefs.lang,
+    );
+    if (res.screenTimeRev != screenTimeRev) {
+      screenTimeRev = res.screenTimeRev;
+      _clearStCaches();
+      _stCacheRev = screenTimeRev;
+      _stCacheLang = prefs.lang;
+    }
+    if (_stRangeDaysCache.length >= 16) {
+      _stRangeDaysCache.remove(_stRangeDaysCache.keys.first);
+    }
+    final storeKey =
+        '$screenTimeRev|${prefs.lang.toJson()}|${formatIsoDate(s)}|${formatIsoDate(e)}|${bucketMins ?? ''}|${mergeGapMins ?? ''}|${maxLanes ?? ''}';
+    _stRangeDaysCache[storeKey] = res.days;
+    return res.days;
+  }
+
+  Map<String, StDaySummary> stSummaries({
+    required DateTime start,
+    required DateTime end,
+  }) {
+    if (!prefs.screenTimeEnabled || _bridge == null || !initialized) {
+      return const {};
+    }
+    final s = dateOnly(start);
+    final e = dateOnly(end);
+    if (e.isBefore(s)) return const {};
+    _ensureStCacheFresh();
+    final key =
+        '$screenTimeRev|${prefs.lang.toJson()}|${formatIsoDate(s)}|${formatIsoDate(e)}';
+    final cached = _stSummariesCache[key];
+    if (cached != null) return cached;
+
+    final res = _bridge!.stSummaries(
+      startDate: s,
+      endDate: e,
+      lang: prefs.lang,
+    );
+    if (res.screenTimeRev != screenTimeRev) {
+      screenTimeRev = res.screenTimeRev;
+      _clearStCaches();
+      _stCacheRev = screenTimeRev;
+      _stCacheLang = prefs.lang;
+    }
+    final map = <String, StDaySummary>{
+      for (final d in res.days) formatIsoDate(d.date): d,
+    };
+    if (_stSummariesCache.length >= 8) {
+      _stSummariesCache.remove(_stSummariesCache.keys.first);
+    }
+    final storeKey =
+        '$screenTimeRev|${prefs.lang.toJson()}|${formatIsoDate(s)}|${formatIsoDate(e)}';
+    _stSummariesCache[storeKey] = map;
+    return map;
+  }
+
+  void clearScreenTime() {
+    if (_bridge != null && initialized) {
+      screenTimeRev = _bridge!.stClear();
     } else {
-      events.add(ev);
+      screenTimeRev += 1;
     }
-    if (peekEvent?.id == ev.id) {
-      peekEvent = ev;
-    }
-    if (ev.todoId != null) {
-      final tidx = todos.indexWhere((t) => t.id == ev.todoId);
-      if (tidx >= 0 && todos[tidx].completed != ev.completed) {
-        final next = todos[tidx].copyWith(completed: ev.completed);
-        todos[tidx] = next;
-        _bridge!.upsertTodo(next);
+    _clearStCaches();
+    peekStItem = null;
+    peekStExpanded = false;
+    notifyListeners();
+  }
+
+  // ───────────────────────── 日程与待办变更（带 Rust 原子同步与撤销栈） ─────────────────────────
+
+  void upsertEvent(CalendarEvent ev, {bool recordUndo = true, String? label}) {
+    if (_bridge != null) {
+      final res = _bridge!.upsertEvent(
+        ev,
+        recordUndo: recordUndo,
+        label: label,
+      );
+      _replaceOrAddEventInMemory(ev);
+      if (res.syncedTodo != null) {
+        _replaceOrInsertTodoInMemory(res.syncedTodo!);
       }
+      _syncMeta(
+        nextEventsRev: res.eventsRev,
+        nextTodosRev: res.todosRev,
+        nextCanUndo: res.canUndo,
+        nextCanRedo: res.canRedo,
+        forceInvalidateLayout: true,
+      );
+    } else {
+      _replaceOrAddEventInMemory(ev);
+      if (ev.todoId != null) {
+        final tidx = todos.indexWhere((t) => t.id == ev.todoId);
+        if (tidx >= 0 && todos[tidx].completed != ev.completed) {
+          todos[tidx] = todos[tidx].copyWith(completed: ev.completed);
+        }
+      }
+      _syncMeta(nextEventsRev: eventsRev + 1, forceInvalidateLayout: true);
     }
     notifyListeners();
   }
 
-  void deleteEvent(String id) {
-    _bridge!.deleteEvent(id);
-    events.removeWhere((e) => e.id == id);
-    if (peekEvent?.id == id) {
-      peekEvent = null;
-      peekExpanded = false;
-    }
-    for (var i = 0; i < todos.length; i++) {
-      if (todos[i].scheduledEventId == id) {
-        final next = TodoItem(
-          id: todos[i].id,
-          title: todos[i].title,
-          notes: todos[i].notes,
-          dueDate: todos[i].dueDate,
-          priority: todos[i].priority,
-          color: todos[i].color,
-          completed: todos[i].completed,
-          scheduledEventId: null,
-          createdAtMs: todos[i].createdAtMs,
-        );
-        todos[i] = next;
-        _bridge!.upsertTodo(next);
+  void deleteEvent(String id, {bool recordUndo = true}) {
+    if (_bridge != null) {
+      final res = _bridge!.deleteEvent(id, recordUndo: recordUndo);
+      events.removeWhere((e) => e.id == id);
+      if (peekEvent?.id == id) {
+        peekEvent = null;
+        peekEventDate = null;
+        peekExpanded = false;
       }
+      if (res.unlinkedTodo != null) {
+        _replaceOrInsertTodoInMemory(res.unlinkedTodo!);
+      }
+      _syncMeta(
+        nextEventsRev: res.eventsRev,
+        nextTodosRev: res.todosRev,
+        nextCanUndo: res.canUndo,
+        nextCanRedo: res.canRedo,
+        forceInvalidateLayout: true,
+      );
+    } else {
+      events.removeWhere((e) => e.id == id);
+      if (peekEvent?.id == id) {
+        peekEvent = null;
+        peekEventDate = null;
+        peekExpanded = false;
+      }
+      for (var i = 0; i < todos.length; i++) {
+        if (todos[i].scheduledEventId == id) {
+          todos[i] = todos[i].copyWith(clearScheduledEventId: true);
+        }
+      }
+      _syncMeta(nextEventsRev: eventsRev + 1, forceInvalidateLayout: true);
     }
     notifyListeners();
   }
 
-  void addTodo(String title) {
+  void toggleEventSolidAccent(String eventId) {
+    final idx = events.indexWhere((e) => e.id == eventId);
+    if (idx < 0) return;
+    final ev = events[idx];
+    upsertEvent(
+      ev.copyWith(solidAccent: !ev.solidAccent),
+      label: 'toggle_style',
+    );
+  }
+
+  void toggleEventStriped(String eventId) {
+    final idx = events.indexWhere((e) => e.id == eventId);
+    if (idx < 0) return;
+    final ev = events[idx];
+    upsertEvent(ev.copyWith(striped: !ev.striped), label: 'toggle_style');
+  }
+
+  void setEventPrep(
+    String eventId, {
+    required int prepMins,
+    PrepKind prepKind = PrepKind.prep,
+  }) {
+    final idx = events.indexWhere((e) => e.id == eventId);
+    if (idx < 0) return;
+    final ev = events[idx];
+    final clamped = prepMins.clamp(0, maxPrepMins);
+    final effectiveKind = clamped == 0 ? PrepKind.none : prepKind.orDefaultPrep;
+    upsertEvent(
+      ev.copyWith(prepMins: clamped, prepKind: effectiveKind),
+      label: 'prep',
+    );
+  }
+
+  void upsertTodo(TodoItem todo, {bool recordUndo = true}) {
+    if (_bridge != null) {
+      final res = _bridge!.upsertTodo(todo, recordUndo: recordUndo);
+      _replaceOrInsertTodoInMemory(todo);
+      if (res.syncedEvent != null) {
+        _replaceOrAddEventInMemory(res.syncedEvent!);
+      }
+      _syncMeta(
+        nextEventsRev: res.eventsRev,
+        nextTodosRev: res.todosRev,
+        nextCanUndo: res.canUndo,
+        nextCanRedo: res.canRedo,
+        forceInvalidateLayout: res.syncedEvent != null,
+      );
+    } else {
+      _replaceOrInsertTodoInMemory(todo);
+      if (todo.scheduledEventId != null) {
+        final eidx = events.indexWhere((e) => e.id == todo.scheduledEventId);
+        if (eidx >= 0) {
+          events[eidx] = events[eidx].copyWith(completed: todo.completed);
+        }
+      }
+      _syncMeta(nextTodosRev: todosRev + 1, forceInvalidateLayout: true);
+    }
+    notifyListeners();
+  }
+
+  void addTodo(
+    String title, {
+    DateTime? dueDate,
+    int priority = 1,
+    CalendarColor color = CalendarColor.amber,
+    String notes = '',
+  }) {
     final trimmed = title.trim();
     if (trimmed.isEmpty) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final todo = TodoItem(
       id: 'todo-$nowMs',
       title: trimmed,
-      dueDate: selectedDate,
-      priority: 1,
-      color: CalendarColor.amber,
+      notes: notes,
+      dueDate: dueDate ?? selectedDate,
+      priority: priority,
+      color: color,
       createdAtMs: nowMs,
     );
-    _bridge!.upsertTodo(todo);
-    todos.insert(0, todo);
-    notifyListeners();
+    upsertTodo(todo);
   }
 
   void toggleTodo(String id) {
     final idx = todos.indexWhere((t) => t.id == id);
     if (idx < 0) return;
     final next = todos[idx].copyWith(completed: !todos[idx].completed);
-    todos[idx] = next;
-    _bridge!.upsertTodo(next);
-    if (next.scheduledEventId != null) {
-      final eidx = events.indexWhere((e) => e.id == next.scheduledEventId);
-      if (eidx >= 0) {
-        final nextEv = events[eidx].copyWith(completed: next.completed);
-        events[eidx] = nextEv;
-        _bridge!.upsertEvent(nextEv);
+    upsertTodo(next);
+  }
+
+  void deleteTodo(
+    String id, {
+    bool deleteLinkedEvent = true,
+    bool recordUndo = true,
+  }) {
+    final removedIdx = todos.indexWhere((t) => t.id == id);
+    final linkedEvId = removedIdx >= 0
+        ? todos[removedIdx].scheduledEventId
+        : null;
+
+    if (_bridge != null) {
+      final res = _bridge!.deleteTodo(
+        id,
+        deleteLinkedEvent: deleteLinkedEvent,
+        recordUndo: recordUndo,
+      );
+      todos.removeWhere((t) => t.id == id);
+      if (res.deletedEventId != null) {
+        events.removeWhere((e) => e.id == res.deletedEventId);
+        if (peekEvent?.id == res.deletedEventId) {
+          peekEvent = null;
+          peekEventDate = null;
+          peekExpanded = false;
+        }
+      } else if (!deleteLinkedEvent && linkedEvId != null) {
+        final eidx = events.indexWhere((e) => e.id == linkedEvId);
+        if (eidx >= 0 && events[eidx].todoId == id) {
+          final unlinked = events[eidx].copyWith(clearTodoId: true);
+          events[eidx] = unlinked;
+          if (peekEvent?.id == linkedEvId) {
+            peekEvent = unlinked;
+          }
+        }
       }
+      _syncMeta(
+        nextEventsRev: res.eventsRev,
+        nextTodosRev: res.todosRev,
+        nextCanUndo: res.canUndo,
+        nextCanRedo: res.canRedo,
+        forceInvalidateLayout:
+            res.deletedEventId != null || (!deleteLinkedEvent && linkedEvId != null),
+      );
+    } else {
+      todos.removeWhere((t) => t.id == id);
+      if (deleteLinkedEvent && linkedEvId != null) {
+        events.removeWhere((e) => e.id == linkedEvId);
+      } else if (!deleteLinkedEvent && linkedEvId != null) {
+        final eidx = events.indexWhere((e) => e.id == linkedEvId);
+        if (eidx >= 0 && events[eidx].todoId == id) {
+          events[eidx] = events[eidx].copyWith(clearTodoId: true);
+        }
+      }
+      _reconcilePeekEvent();
+      _syncMeta(nextTodosRev: todosRev + 1, forceInvalidateLayout: true);
     }
     notifyListeners();
   }
 
-  void deleteTodo(String id) {
-    _bridge!.deleteTodo(id);
-    todos.removeWhere((t) => t.id == id);
+  void scheduleTodo({
+    required String todoId,
+    required DateTime date,
+    required int startMin,
+    required int endMin,
+    bool allDay = false,
+  }) {
+    final target = dateOnly(date);
+    if (_bridge != null) {
+      final res = _bridge!.scheduleTodo(
+        todoId: todoId,
+        date: target,
+        startMin: startMin,
+        endMin: endMin,
+        allDay: allDay,
+      );
+      _replaceOrInsertTodoInMemory(res.todo);
+      _replaceOrAddEventInMemory(res.event);
+      selectedDate = target;
+      focusedMonth = DateTime(target.year, target.month);
+      _syncMeta(
+        nextEventsRev: res.eventsRev,
+        nextTodosRev: res.todosRev,
+        nextCanUndo: res.canUndo,
+        nextCanRedo: res.canRedo,
+        forceInvalidateLayout: true,
+      );
+    } else {
+      final idx = todos.indexWhere((t) => t.id == todoId);
+      if (idx < 0) return;
+      final todo = todos[idx];
+      final evId = 'ev-${DateTime.now().millisecondsSinceEpoch}';
+      final ev = CalendarEvent(
+        id: evId,
+        title: todo.title,
+        notes: todo.notes,
+        startDate: target,
+        endDate: target,
+        allDay: allDay,
+        startMin: startMin,
+        endMin: endMin,
+        color: todo.color,
+        todoId: todo.id,
+        completed: todo.completed,
+      );
+      events.add(ev);
+      todos[idx] = todo.copyWith(scheduledEventId: evId, dueDate: target);
+      selectedDate = target;
+      focusedMonth = DateTime(target.year, target.month);
+      _syncMeta(
+        nextEventsRev: eventsRev + 1,
+        nextTodosRev: todosRev + 1,
+        forceInvalidateLayout: true,
+      );
+    }
     notifyListeners();
   }
 
@@ -363,31 +1052,323 @@ class Day0Controller extends ChangeNotifier {
         : 9 * 60;
     while (start + 60 <= 23 * 60) {
       final clash = dayTimed.any(
-        (e) => e.startMin < start + 60 && e.endMin > start,
+        (e) => e.startMin < start + 60 && e.effectiveEndMin > start,
       );
       if (!clash) break;
       start += 30;
     }
-    final evId = 'ev-${DateTime.now().millisecondsSinceEpoch}';
-    final ev = CalendarEvent(
-      id: evId,
-      title: todo.title,
-      notes: todo.notes,
-      startDate: target,
-      endDate: target,
+    scheduleTodo(
+      todoId: todo.id,
+      date: target,
       startMin: start,
       endMin: (start + 60).clamp(15, 24 * 60),
-      color: todo.color,
-      todoId: todo.id,
-      completed: todo.completed,
     );
-    _bridge!.upsertEvent(ev);
-    events.add(ev);
-    final updated = todo.copyWith(scheduledEventId: evId, dueDate: target);
-    todos[idx] = updated;
-    _bridge!.upsertTodo(updated);
-    selectedDate = target;
+  }
+
+  void unscheduleTodo(String todoId) {
+    if (_bridge != null) {
+      final res = _bridge!.unscheduleTodo(todoId);
+      _replaceOrInsertTodoInMemory(res.todo);
+      if (res.removedEventId != null) {
+        events.removeWhere((e) => e.id == res.removedEventId);
+        if (peekEvent?.id == res.removedEventId) {
+          peekEvent = null;
+          peekEventDate = null;
+          peekExpanded = false;
+        }
+      }
+      _syncMeta(
+        nextEventsRev: res.eventsRev,
+        nextTodosRev: res.todosRev,
+        nextCanUndo: res.canUndo,
+        nextCanRedo: res.canRedo,
+        forceInvalidateLayout: true,
+      );
+    } else {
+      final idx = todos.indexWhere((t) => t.id == todoId);
+      if (idx < 0) return;
+      final evId = todos[idx].scheduledEventId;
+      todos[idx] = todos[idx].copyWith(clearScheduledEventId: true);
+      if (evId != null) {
+        events.removeWhere((e) => e.id == evId);
+      }
+      _reconcilePeekEvent();
+      _syncMeta(
+        nextEventsRev: eventsRev + 1,
+        nextTodosRev: todosRev + 1,
+        forceInvalidateLayout: true,
+      );
+    }
     notifyListeners();
+  }
+
+  TodoItem? convertEventToTodo(String eventId, {bool removeEvent = false}) {
+    if (_bridge != null) {
+      final res = _bridge!.convertEventToTodo(
+        eventId,
+        removeEvent: removeEvent,
+      );
+      _replaceOrInsertTodoInMemory(res.todo);
+      if (res.removedEventId != null) {
+        events.removeWhere((e) => e.id == res.removedEventId);
+        for (var i = 0; i < todos.length; i++) {
+          if (todos[i].scheduledEventId == res.removedEventId) {
+            todos[i] = todos[i].copyWith(clearScheduledEventId: true);
+          }
+        }
+        if (peekEvent?.id == res.removedEventId) {
+          peekEvent = null;
+          peekEventDate = null;
+          peekExpanded = false;
+        }
+      }
+      _syncMeta(
+        nextEventsRev: res.eventsRev,
+        nextTodosRev: res.todosRev,
+        nextCanUndo: res.canUndo,
+        nextCanRedo: res.canRedo,
+        forceInvalidateLayout: res.removedEventId != null,
+      );
+      notifyListeners();
+      return res.todo;
+    }
+
+    final idx = events.indexWhere((e) => e.id == eventId);
+    if (idx < 0) return null;
+    final ev = events[idx];
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final todo = TodoItem(
+      id: 'todo-$nowMs',
+      title: ev.title,
+      notes: ev.notes,
+      dueDate: ev.startDate,
+      priority: 1,
+      color: ev.color,
+      completed: ev.completed,
+      scheduledEventId: null,
+      createdAtMs: nowMs,
+    );
+    todos.insert(0, todo);
+    if (removeEvent) {
+      events.removeAt(idx);
+      for (var i = 0; i < todos.length; i++) {
+        if (todos[i].scheduledEventId == eventId) {
+          todos[i] = todos[i].copyWith(clearScheduledEventId: true);
+        }
+      }
+      if (peekEvent?.id == eventId) {
+        peekEvent = null;
+        peekEventDate = null;
+        peekExpanded = false;
+      }
+    }
+    _syncMeta(
+      nextEventsRev: eventsRev + 1,
+      nextTodosRev: todosRev + 1,
+      forceInvalidateLayout: true,
+    );
+    notifyListeners();
+    return todo;
+  }
+
+  /// 批量写入/删除日程并同步内存与布局缓存（适用于外部同步或批量导入）。
+  void applyEventBatch({
+    List<CalendarEvent> upserts = const [],
+    List<String> deleteIds = const [],
+  }) {
+    if (_bridge != null) {
+      final nextRev = _bridge!.applyEventBatch(
+        upserts: upserts,
+        deleteIds: deleteIds,
+      );
+      if (deleteIds.isNotEmpty) {
+        final delSet = deleteIds.toSet();
+        events.removeWhere((e) => delSet.contains(e.id));
+      }
+      for (final ev in upserts) {
+        _replaceOrAddEventInMemory(ev);
+      }
+      _reconcilePeekEvent();
+      _syncMeta(nextEventsRev: nextRev, forceInvalidateLayout: true);
+    } else {
+      if (deleteIds.isNotEmpty) {
+        final delSet = deleteIds.toSet();
+        events.removeWhere((e) => delSet.contains(e.id));
+      }
+      for (final ev in upserts) {
+        _replaceOrAddEventInMemory(ev);
+      }
+      _reconcilePeekEvent();
+      _syncMeta(nextEventsRev: eventsRev + 1, forceInvalidateLayout: true);
+    }
+    notifyListeners();
+  }
+
+  /// 解析并应用只读 `.ics` 订阅源，自动重载快照与全部缓存。
+  ({int upserted, int deleted}) icsParseAndApply({
+    required String raw,
+    required String feedId,
+    required CalendarColor color,
+  }) {
+    if (_bridge == null || !initialized) {
+      return (upserted: 0, deleted: 0);
+    }
+    final res = _bridge!.icsParseAndApply(
+      raw: raw,
+      feedId: feedId,
+      color: color,
+    );
+    _reloadSnapshot();
+    _reconcilePeekEvent();
+    notifyListeners();
+    return (upserted: res.upserted, deleted: res.deleted);
+  }
+
+  /// 恢复 `.day0backup` 快照（合并或整库替换），同步刷新内存、偏好、历史栈与所有布局缓存。
+  ({int restoredEvents, int restoredTodos, String? safetyPath}) backupRestore({
+    required String raw,
+    required RestoreMode mode,
+    String? safetyBackupDir,
+    String? deviceName,
+  }) {
+    if (_bridge == null || !initialized) {
+      throw StateError('Day0Controller not initialized');
+    }
+    final res = _bridge!.backupRestore(
+      raw: raw,
+      mode: mode,
+      safetyBackupDir: safetyBackupDir,
+      deviceName: deviceName,
+    );
+    events = res.events;
+    todos = res.todos;
+    prefs = res.prefs;
+    screenTimeRev = res.screenTimeRev;
+    _clearStCaches();
+    peekStItem = null;
+    peekStExpanded = false;
+    _reconcilePeekEvent();
+    _lunarCache.clear();
+    _syncMeta(
+      nextEventsRev: res.eventsRev,
+      nextTodosRev: res.todosRev,
+      nextCanUndo: res.canUndo,
+      nextCanRedo: res.canRedo,
+      forceInvalidateLayout: true,
+    );
+    _enforceScreenTimeDisabledInvariant();
+    syncRestoreEpoch += 1;
+    notifyListeners();
+    return (
+      restoredEvents: res.restoredEvents,
+      restoredTodos: res.restoredTodos,
+      safetyPath: res.safetyPath,
+    );
+  }
+
+  /// 保存或清除本地三向同步基线快照（`rev == 0` 时清除；提供 `raw` 时从指定快照解析，避免并发编辑漂移）。
+  int backupSaveSyncBase(int rev, {String? raw}) {
+    if (_bridge == null || !initialized) return 0;
+    return _bridge!.backupSaveSyncBase(rev, raw: raw);
+  }
+
+  /// 执行三向冲突解决并同步刷新内存、偏好、历史栈与全部布局/屏幕时间缓存。
+  BackupResolveResult backupResolveConflict({
+    required String remoteRaw,
+    required int remoteRev,
+    int? lastRemoteRev,
+    int? localEditTs,
+    ConflictResolutionRequest resolution = const ConflictResolutionRequest(),
+    String? safetyBackupDir,
+    String? deviceName,
+  }) {
+    if (_bridge == null || !initialized) {
+      throw StateError('Day0Controller not initialized');
+    }
+    final res = _bridge!.backupResolveConflict(
+      remoteRaw: remoteRaw,
+      remoteRev: remoteRev,
+      lastRemoteRev: lastRemoteRev,
+      localEditTs: localEditTs,
+      resolution: resolution,
+      safetyBackupDir: safetyBackupDir,
+      deviceName: deviceName,
+    );
+    events = res.events;
+    todos = res.todos;
+    prefs = res.prefs;
+    screenTimeRev = res.screenTimeRev;
+    _clearStCaches();
+    peekStItem = null;
+    peekStExpanded = false;
+    _reconcilePeekEvent();
+    _lunarCache.clear();
+    _syncMeta(
+      nextEventsRev: res.eventsRev,
+      nextTodosRev: res.todosRev,
+      nextCanUndo: res.canUndo,
+      nextCanRedo: res.canRedo,
+      forceInvalidateLayout: true,
+    );
+    _enforceScreenTimeDisabledInvariant();
+    syncRestoreEpoch += 1;
+    notifyListeners();
+    return res;
+  }
+
+  bool undo() {
+    if (_bridge == null || !initialized) return false;
+    final res = _bridge!.undo(prefs.lang);
+    if (res.applied) {
+      events = res.events;
+      todos = res.todos;
+      lastUndoToast = res.label;
+      _reconcilePeekEvent();
+    }
+    _syncMeta(
+      nextEventsRev: res.eventsRev,
+      nextTodosRev: res.todosRev,
+      nextCanUndo: res.canUndo,
+      nextCanRedo: res.canRedo,
+      forceInvalidateLayout: res.applied,
+    );
+    notifyListeners();
+    return res.applied;
+  }
+
+  bool redo() {
+    if (_bridge == null || !initialized) return false;
+    final res = _bridge!.redo(prefs.lang);
+    if (res.applied) {
+      events = res.events;
+      todos = res.todos;
+      lastUndoToast = res.label;
+      _reconcilePeekEvent();
+    }
+    _syncMeta(
+      nextEventsRev: res.eventsRev,
+      nextTodosRev: res.todosRev,
+      nextCanUndo: res.canUndo,
+      nextCanRedo: res.canRedo,
+      forceInvalidateLayout: res.applied,
+    );
+    notifyListeners();
+    return res.applied;
+  }
+
+  void clearUndoToast() {
+    if (lastUndoToast == null) return;
+    lastUndoToast = null;
+    notifyListeners();
+  }
+
+  void flush() {
+    _bridge?.flush();
+  }
+
+  void shrinkMemory() {
+    _clearStCaches();
+    _bridge?.shrinkMemory();
   }
 
   // ───────────────────────── 自然语言约束求解 ─────────────────────────
@@ -400,9 +1381,12 @@ class Day0Controller extends ChangeNotifier {
     int? durationMins,
     int? prepMins,
     bool hasPrepOverride = false,
+    PrepKind? prepKind,
     int? followupMins,
     bool hasFollowupOverride = false,
     CalendarColor? color,
+    NlTargetKind? target,
+    bool? allDay,
   }) {
     return _bridge!.parseAndSolveNl(
       input: input,
@@ -415,9 +1399,12 @@ class Day0Controller extends ChangeNotifier {
       durationMins: durationMins,
       prepMins: prepMins,
       hasPrepOverride: hasPrepOverride,
+      prepKind: prepKind,
       followupMins: followupMins,
       hasFollowupOverride: hasFollowupOverride,
       color: color,
+      target: target,
+      allDay: allDay,
       hiddenColors: hiddenColors,
     );
   }
@@ -426,12 +1413,20 @@ class Day0Controller extends ChangeNotifier {
     required String query,
     required ParsedSchedule spec,
     required List<SlotCandidate> candidates,
+    ({String? icon, bool solidAccent, bool striped, bool secondary})?
+    eventOverrides,
   }) {
     nlPicking = true;
     nlPickingQuery = query;
     nlSpec = spec;
     nlCandidates = candidates;
     nlSelectedCandidateId = candidates.isNotEmpty ? candidates.first.id : null;
+    nlEventOverrides = eventOverrides;
+    peekEvent = null;
+    peekEventDate = null;
+    peekExpanded = false;
+    peekStItem = null;
+    peekStExpanded = false;
     viewMode = MobileViewMode.timeline;
     dockCollapsed = false;
     if (candidates.isNotEmpty) {
@@ -451,18 +1446,75 @@ class Day0Controller extends ChangeNotifier {
     notifyListeners();
   }
 
-  void commitNlCandidate(SlotCandidate candidate, {ParsedSchedule? spec}) {
+  ({
+    List<CalendarEvent> createdEvents,
+    TodoItem? createdTodo,
+    bool canUndo,
+    bool canRedo,
+    int eventsRev,
+    int todosRev,
+  })?
+  commitNl({
+    ParsedSchedule? spec,
+    SlotCandidate? candidate,
+    ({String? icon, bool solidAccent, bool striped, bool secondary})?
+    eventOverrides,
+  }) {
     final activeSpec = spec ?? nlSpec;
-    if (activeSpec == null) return;
-    final created = _bridge!.commitNlCandidate(
+    if (activeSpec == null || _bridge == null) return null;
+    final overrides = eventOverrides ?? nlEventOverrides;
+    final res = _bridge!.commitNl(
       spec: activeSpec,
       candidate: candidate,
       lang: prefs.lang,
+      icon: overrides?.icon,
+      solidAccent: overrides?.solidAccent ?? false,
+      striped: overrides?.striped ?? false,
+      secondary: overrides?.secondary ?? false,
     );
-    events.addAll(created);
-    selectedDate = candidate.date;
-    focusedMonth = DateTime(selectedDate.year, selectedDate.month);
-    exitNlPicking();
+    for (final ev in res.createdEvents) {
+      _replaceOrAddEventInMemory(ev);
+    }
+    if (res.createdTodo != null) {
+      _replaceOrInsertTodoInMemory(res.createdTodo!);
+    }
+    if (candidate != null) {
+      selectedDate = dateOnly(candidate.date);
+      focusedMonth = DateTime(selectedDate.year, selectedDate.month);
+    } else if (res.createdEvents.isNotEmpty) {
+      selectedDate = dateOnly(res.createdEvents.first.startDate);
+      focusedMonth = DateTime(selectedDate.year, selectedDate.month);
+    }
+    _syncMeta(
+      nextEventsRev: res.eventsRev,
+      nextTodosRev: res.todosRev,
+      nextCanUndo: res.canUndo,
+      nextCanRedo: res.canRedo,
+      forceInvalidateLayout: true,
+    );
+    if (nlPicking) {
+      nlPicking = false;
+      nlPickingQuery = '';
+      nlSpec = null;
+      nlCandidates = [];
+      nlSelectedCandidateId = null;
+      nlEventOverrides = null;
+    }
+    notifyListeners();
+    return res;
+  }
+
+  void commitNlCandidate(
+    SlotCandidate candidate, {
+    ParsedSchedule? spec,
+    ({String? icon, bool solidAccent, bool striped, bool secondary})?
+    eventOverrides,
+  }) {
+    commitNl(
+      spec: spec,
+      candidate: candidate,
+      eventOverrides: eventOverrides,
+    );
   }
 
   void exitNlPicking() {
@@ -472,16 +1524,42 @@ class Day0Controller extends ChangeNotifier {
     nlSpec = null;
     nlCandidates = [];
     nlSelectedCandidateId = null;
+    nlEventOverrides = null;
     notifyListeners();
   }
 
   // ───────────────────────── 偏好与设置 ─────────────────────────
 
   void updatePrefs(AppPrefs next) {
-    prefs = next;
-    _bridge?.savePrefs(prefs);
+    final langChanged = next.lang != prefs.lang;
+    prefs = _bridge?.savePrefs(next) ?? next;
     _lunarCache.clear();
+    if (langChanged) {
+      _clearStCaches();
+    }
+    _invalidateLayoutCaches();
+    _enforceScreenTimeDisabledInvariant();
     notifyListeners();
+  }
+
+  void toggleMonthDarkDay(DateTime day) {
+    final key = formatIsoDate(day);
+    final next = Set<String>.from(prefs.monthDarkDays);
+    if (!next.remove(key)) {
+      next.add(key);
+    }
+    updatePrefs(prefs.copyWith(monthDarkDays: next));
+  }
+
+  void setDayIcon(DateTime day, String? iconKey) {
+    final key = formatIsoDate(day);
+    final next = Map<String, String>.from(prefs.dayIcons);
+    if (iconKey == null || iconKey.trim().isEmpty) {
+      next.remove(key);
+    } else {
+      next[key] = iconKey.trim();
+    }
+    updatePrefs(prefs.copyWith(dayIcons: next));
   }
 
   void toggleHiddenColor(CalendarColor c) {
@@ -490,6 +1568,7 @@ class Day0Controller extends ChangeNotifier {
     } else {
       hiddenColors.add(c);
     }
+    _invalidateLayoutCaches();
     notifyListeners();
   }
 }

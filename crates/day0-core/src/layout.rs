@@ -1,7 +1,7 @@
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{CalendarColor, CalendarEvent, MAX_DAY_END_MINS, MonthSortOrder};
+use crate::model::{CalendarColor, CalendarEvent, MAX_DAY_END_MINS, MonthSortOrder, Recurrence};
 
 /// 跨天全天通栏条目的布局几何。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,49 +397,139 @@ pub fn layout_day_timed_adaptive(
     hour_height: f32,
     col_width: f32,
 ) -> Vec<AdaptiveGridBlock> {
-    let mut day_events: Vec<CalendarEvent> = events
-        .iter()
-        .filter(|ev| !ev.all_day && ev.recurrence.matches_day(ev.start_date, day))
-        .cloned()
-        .collect();
+    layout_days_timed_adaptive_batch(events, &[day], focus_mask, hour_height, col_width, 24 * 60)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
 
+/// 批量计算多天自适应 LOD 排布（单遍 O(N) 扫描 + 支持 `day_end_mins` 24–28h 深夜同日延伸与次日尾段拆分 + 纳入准备时间防重叠）。
+pub fn layout_days_timed_adaptive_batch(
+    events: &[CalendarEvent],
+    days: &[NaiveDate],
+    focus_mask: bool,
+    hour_height: f32,
+    col_width: f32,
+    day_end_mins: u16,
+) -> Vec<Vec<AdaptiveGridBlock>> {
+    if days.is_empty() {
+        return Vec::new();
+    }
+    let limit = day_end_mins.clamp(24 * 60, MAX_DAY_END_MINS);
+    let mut per_day: Vec<Vec<(CalendarEvent, u16, u16)>> =
+        (0..days.len()).map(|_| Vec::new()).collect();
+
+    let first_day = days[0];
+    let last_day = days[days.len() - 1];
+    let is_contiguous = days.windows(2).all(|w| w[1] == w[0] + Duration::days(1));
+
+    for ev in events {
+        if ev.all_day {
+            continue;
+        }
+        let eff_end = ev.effective_end_min();
+        let disp_end = if eff_end <= limit {
+            eff_end.max(ev.start_min.saturating_add(15))
+        } else {
+            (24 * 60).max(ev.start_min.saturating_add(15))
+        };
+        let has_tail = eff_end > limit;
+        let tail_end = if has_tail {
+            eff_end.saturating_sub(24 * 60).clamp(15, 24 * 60)
+        } else {
+            0
+        };
+
+        if ev.recurrence == Recurrence::None && is_contiguous {
+            let offset = (ev.start_date - first_day).num_days();
+            if offset >= 0 && (offset as usize) < days.len() {
+                per_day[offset as usize].push((ev.clone(), ev.start_min, disp_end));
+            }
+            if has_tail {
+                let tail_offset = offset + 1;
+                if tail_offset >= 0 && (tail_offset as usize) < days.len() {
+                    per_day[tail_offset as usize].push((ev.clone(), 0, tail_end));
+                }
+            }
+        } else {
+            if is_contiguous && ev.start_date > last_day {
+                continue;
+            }
+            for (idx, &day) in days.iter().enumerate() {
+                if ev.recurrence.matches_day(ev.start_date, day) {
+                    per_day[idx].push((ev.clone(), ev.start_min, disp_end));
+                }
+                if has_tail {
+                    let prev_day = day - Duration::days(1);
+                    if ev.recurrence.matches_day(ev.start_date, prev_day) {
+                        per_day[idx].push((ev.clone(), 0, tail_end));
+                    }
+                }
+            }
+        }
+    }
+
+    per_day
+        .into_iter()
+        .map(|day_events| finalize_day_adaptive_blocks(day_events, focus_mask, hour_height, col_width))
+        .collect()
+}
+
+fn adaptive_visual_start(blk: &AdaptiveGridBlock) -> u16 {
+    match &blk.kind {
+        AdaptiveBlockKind::Event { event } if blk.start_min == event.start_min => {
+            blk.start_min.saturating_sub(event.effective_prep_mins())
+        }
+        _ => blk.start_min,
+    }
+}
+
+fn finalize_day_adaptive_blocks(
+    mut day_events: Vec<(CalendarEvent, u16, u16)>,
+    focus_mask: bool,
+    hour_height: f32,
+    col_width: f32,
+) -> Vec<AdaptiveGridBlock> {
     day_events.sort_by(|a, b| {
-        a.start_min
-            .cmp(&b.start_min)
-            .then_with(|| b.end_min.cmp(&a.end_min))
-            .then_with(|| a.title.cmp(&b.title))
+        a.1.cmp(&b.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.title.cmp(&b.0.title))
     });
 
     // 1. 先处理 focus_mask 折叠次要事件，同时保留完整事件列表
     let mut blocks: Vec<AdaptiveGridBlock> = Vec::new();
     if focus_mask {
-        let mut sec_bucket: Vec<CalendarEvent> = Vec::new();
-        for ev in day_events {
+        let mut sec_bucket: Vec<(CalendarEvent, u16, u16)> = Vec::new();
+        for (ev, s, e) in day_events {
             if ev.secondary {
-                sec_bucket.push(ev);
+                sec_bucket.push((ev, s, e));
             } else {
                 blocks.push(AdaptiveGridBlock {
-                    start_min: ev.start_min,
-                    end_min: ev.end_min.max(ev.start_min + 15),
+                    start_min: s,
+                    end_min: e.max(s + 15),
                     kind: AdaptiveBlockKind::Event { event: ev },
                     sub_col: 0,
                     sub_cols: 1,
                 });
             }
         }
-        push_grouped_events(sec_bucket, 30, &mut blocks);
-        blocks.sort_by(|a, b| a.start_min.cmp(&b.start_min).then_with(|| b.end_min.cmp(&a.end_min)));
+        push_grouped_events_spans(sec_bucket, 30, &mut blocks);
     } else {
-        for ev in day_events {
+        for (ev, s, e) in day_events {
             blocks.push(AdaptiveGridBlock {
-                start_min: ev.start_min,
-                end_min: ev.end_min.max(ev.start_min + 15),
+                start_min: s,
+                end_min: e.max(s + 15),
                 kind: AdaptiveBlockKind::Event { event: ev },
                 sub_col: 0,
                 sub_cols: 1,
             });
         }
     }
+    blocks.sort_by(|a, b| {
+        adaptive_visual_start(a)
+            .cmp(&adaptive_visual_start(b))
+            .then_with(|| b.end_min.cmp(&a.end_min))
+    });
 
     // 2. 纵向压紧（如一屏塞进 24 小时）：把紧密相连且视觉高度不足以舒适双行显示的事件聚合成灰卡
     let tight_vertical = hour_height <= 31.0;
@@ -461,8 +551,8 @@ pub fn layout_day_timed_adaptive(
             if evts.len() == 1 {
                 let ev = evts.remove(0);
                 out.push(AdaptiveGridBlock {
-                    start_min: ev.start_min,
-                    end_min: ev.end_min.max(ev.start_min + 15),
+                    start_min: rs,
+                    end_min: re.max(rs + 15),
                     kind: AdaptiveBlockKind::Event { event: ev },
                     sub_col: 0,
                     sub_cols: 1,
@@ -484,6 +574,7 @@ pub fn layout_day_timed_adaptive(
         };
 
         for blk in blocks {
+            let blk_vstart = adaptive_visual_start(&blk);
             let blk_evts = match blk.kind {
                 AdaptiveBlockKind::Event { event } => vec![event],
                 AdaptiveBlockKind::Cluster { events, .. } => events,
@@ -492,7 +583,8 @@ pub fn layout_day_timed_adaptive(
                 run_start = blk.start_min;
                 run_end = blk.end_min;
                 run_events = blk_evts;
-            } else if blk.start_min <= run_end.saturating_add(15) {
+            } else if blk_vstart <= run_end.saturating_add(15) {
+                run_start = run_start.min(blk.start_min);
                 run_end = run_end.max(blk.end_min);
                 run_events.extend(blk_evts);
             } else {
@@ -506,24 +598,24 @@ pub fn layout_day_timed_adaptive(
         blocks = merged;
     }
 
-    // 3. 连通重叠簇分列；当列宽变窄（4–7 天视图）导致子列 < 44px 或重叠簇 >= 3 项时自动合并成清晰灰卡
+    // 3. 连通重叠簇分列（纳入准备时间视觉起点防重叠）；列宽过窄时自动合并成清晰灰卡
     let mut final_blocks: Vec<AdaptiveGridBlock> = Vec::new();
     let n = blocks.len();
     let mut i = 0;
     while i < n {
         let mut cluster_end = i + 1;
         let mut max_end = blocks[i].end_min;
-        while cluster_end < n && blocks[cluster_end].start_min < max_end {
+        while cluster_end < n && adaptive_visual_start(&blocks[cluster_end]) < max_end {
             max_end = max_end.max(blocks[cluster_end].end_min);
             cluster_end += 1;
         }
 
-        // 先试算该连通重叠簇所需子列数
         let mut col_ends: Vec<u16> = Vec::new();
         for blk in &mut blocks[i..cluster_end] {
+            let v_start = adaptive_visual_start(blk);
             let mut placed = None;
             for (c_idx, c_end) in col_ends.iter_mut().enumerate() {
-                if *c_end <= blk.start_min {
+                if *c_end <= v_start {
                     *c_end = blk.end_min;
                     placed = Some(c_idx);
                     break;
@@ -579,34 +671,47 @@ pub fn layout_day_timed_adaptive(
     final_blocks
 }
 
-fn push_grouped_events(
-    bucket: Vec<CalendarEvent>,
+fn push_grouped_events_spans(
+    mut bucket: Vec<(CalendarEvent, u16, u16)>,
     max_gap_mins: u16,
     out: &mut Vec<AdaptiveGridBlock>,
 ) {
-    let mut group: Vec<CalendarEvent> = Vec::new();
+    bucket.sort_by(|a, b| {
+        let va = if a.1 == a.0.start_min {
+            a.1.saturating_sub(a.0.effective_prep_mins())
+        } else {
+            a.1
+        };
+        let vb = if b.1 == b.0.start_min {
+            b.1.saturating_sub(b.0.effective_prep_mins())
+        } else {
+            b.1
+        };
+        va.cmp(&vb).then_with(|| b.2.cmp(&a.2))
+    });
+    let mut group: Vec<(CalendarEvent, u16, u16)> = Vec::new();
     let mut group_end = 0u16;
-    let flush = |grp: &mut Vec<CalendarEvent>, dst: &mut Vec<AdaptiveGridBlock>| {
+    let flush = |grp: &mut Vec<(CalendarEvent, u16, u16)>, dst: &mut Vec<AdaptiveGridBlock>| {
         if grp.is_empty() {
             return;
         }
         if grp.len() == 1 {
-            let ev = grp.remove(0);
+            let (ev, s, e) = grp.remove(0);
             dst.push(AdaptiveGridBlock {
-                start_min: ev.start_min,
-                end_min: ev.end_min.max(ev.start_min + 15),
+                start_min: s,
+                end_min: e.max(s + 15),
                 kind: AdaptiveBlockKind::Event { event: ev },
                 sub_col: 0,
                 sub_cols: 1,
             });
         } else {
-            let start_min = grp.iter().map(|e| e.start_min).min().unwrap_or(0);
+            let start_min = grp.iter().map(|(_, s, _)| *s).min().unwrap_or(0);
             let end_min = grp
                 .iter()
-                .map(|e| e.end_min.max(e.start_min + 15))
+                .map(|(_, s, e)| (*e).max(s + 15))
                 .max()
                 .unwrap_or(start_min + 30);
-            let list = std::mem::take(grp);
+            let list: Vec<CalendarEvent> = grp.drain(..).map(|(ev, _, _)| ev).collect();
             let count = list.len();
             dst.push(AdaptiveGridBlock {
                 start_min,
@@ -620,17 +725,22 @@ fn push_grouped_events(
             });
         }
     };
-    for ev in bucket {
+    for (ev, s, e) in bucket {
+        let v_start = if s == ev.start_min {
+            s.saturating_sub(ev.effective_prep_mins())
+        } else {
+            s
+        };
         if group.is_empty() {
-            group_end = ev.end_min.max(ev.start_min + 15);
-            group.push(ev);
-        } else if ev.start_min <= group_end.saturating_add(max_gap_mins) {
-            group_end = group_end.max(ev.end_min.max(ev.start_min + 15));
-            group.push(ev);
+            group_end = e.max(s + 15);
+            group.push((ev, s, e));
+        } else if v_start <= group_end.saturating_add(max_gap_mins) {
+            group_end = group_end.max(e.max(s + 15));
+            group.push((ev, s, e));
         } else {
             flush(&mut group, out);
-            group_end = ev.end_min.max(ev.start_min + 15);
-            group.push(ev);
+            group_end = e.max(s + 15);
+            group.push((ev, s, e));
         }
     }
     flush(&mut group, out);
@@ -1513,13 +1623,12 @@ pub fn build_year_index(
                 crate::model::Recurrence::Monthly => {
                     let target_day = ev.start_date.day();
                     for m in 1..=12u32 {
-                        if let Some(d) = NaiveDate::from_ymd_opt(year, m, target_day) {
-                            if d >= start && d <= dec31 {
+                        if let Some(d) = NaiveDate::from_ymd_opt(year, m, target_day)
+                            && d >= start && d <= dec31 {
                                 let idx = (d - jan1).num_days() as usize;
                                 cells[idx].event_count += 1;
                                 push_dot(&mut cells[idx].dots, dot_color);
                             }
-                        }
                     }
                 }
                 crate::model::Recurrence::None => {}

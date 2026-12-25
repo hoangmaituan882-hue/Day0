@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use day0_core::backup::parse_and_verify_backup;
 use serde_json::json;
 
 use crate::store::{BackupStore, StoreError};
@@ -222,12 +223,27 @@ fn status_reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
+    }
+}
+
+fn store_error_response(err: StoreError) -> HttpResponse {
+    match err {
+        StoreError::InvalidPayload(msg) => HttpResponse::error(400, msg),
+        StoreError::HeadConflict { head_rev } => HttpResponse::json(
+            409,
+            json!({
+                "error": "head_rev conflict",
+                "head_rev": head_rev.unwrap_or(0),
+            }),
+        ),
+        StoreError::Internal(msg) => HttpResponse::error(500, msg),
     }
 }
 
@@ -259,11 +275,10 @@ fn resolve_client_ip(peer_ip: IpAddr, headers: &HashMap<String, String>) -> IpAd
     {
         return real_ip;
     }
-    if let Some(xff) = headers.get("x-forwarded-for") {
-        if let Some(first) = xff.split(',').next().and_then(|s| s.trim().parse::<IpAddr>().ok()) {
+    if let Some(xff) = headers.get("x-forwarded-for")
+        && let Some(first) = xff.split(',').next().and_then(|s| s.trim().parse::<IpAddr>().ok()) {
             return first;
         }
-    }
     peer_ip
 }
 
@@ -497,21 +512,41 @@ fn route_request(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Htt
                     Ok(s) => s,
                     Err(_) => return HttpResponse::error(400, "request body must be valid UTF-8"),
                 };
+                let expected_head_rev = match req
+                    .headers
+                    .get("x-expected-head-rev")
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+                {
+                    Some(v) => match v.parse::<u64>() {
+                        Ok(rev) => Some(rev),
+                        Err(_) => {
+                            return HttpResponse::error(400, "invalid X-Expected-Head-Rev header");
+                        }
+                    },
+                    None => None,
+                };
+                let env = match parse_and_verify_backup(raw) {
+                    Ok(env) => env,
+                    Err(msg) => return store_error_response(StoreError::InvalidPayload(msg)),
+                };
                 let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-                match store.save_backup(raw) {
-                    Ok(saved) => HttpResponse::json(
-                        201,
-                        json!({
+                match store.save_backup_verified(raw, env, expected_head_rev) {
+                    Ok(saved) => {
+                        let mut body = json!({
                             "ok": true,
                             "rev": saved.rev,
                             "checksum": saved.checksum,
                             "events_count": saved.events_count,
                             "todos_count": saved.todos_count,
                             "exported_at": saved.exported_at,
-                        }),
-                    ),
-                    Err(StoreError::InvalidPayload(msg)) => HttpResponse::error(400, msg),
-                    Err(StoreError::Internal(msg)) => HttpResponse::error(500, msg),
+                        });
+                        if let Some(st_cs) = saved.screen_time_checksum {
+                            body["screen_time_checksum"] = json!(st_cs);
+                        }
+                        HttpResponse::json(201, body)
+                    }
+                    Err(err) => store_error_response(err),
                 }
             }
             "GET" => {
@@ -540,8 +575,7 @@ fn route_request(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Htt
         return match store.get_latest_raw() {
             Ok(Some(raw)) => HttpResponse::raw_json(200, raw),
             Ok(None) => HttpResponse::error(404, "no backups stored"),
-            Err(StoreError::Internal(msg)) => HttpResponse::error(500, msg),
-            Err(StoreError::InvalidPayload(msg)) => HttpResponse::error(400, msg),
+            Err(err) => store_error_response(err),
         };
     }
 
@@ -566,8 +600,7 @@ fn route_request(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Htt
                     }),
                 ),
                 Ok(None) => HttpResponse::error(404, "revision not found"),
-                Err(StoreError::Internal(msg)) => HttpResponse::error(500, msg),
-                Err(StoreError::InvalidPayload(msg)) => HttpResponse::error(400, msg),
+                Err(err) => store_error_response(err),
             };
         }
 
@@ -585,8 +618,7 @@ fn route_request(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Htt
             return match store.get_revision_raw(rev) {
                 Ok(Some(raw)) => HttpResponse::raw_json(200, raw),
                 Ok(None) => HttpResponse::error(404, "revision not found"),
-                Err(StoreError::Internal(msg)) => HttpResponse::error(500, msg),
-                Err(StoreError::InvalidPayload(msg)) => HttpResponse::error(400, msg),
+                Err(err) => store_error_response(err),
             };
         }
     }
@@ -619,8 +651,7 @@ fn route_request(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Htt
                 )],
                 body: ics.into_bytes(),
             },
-            Err(StoreError::Internal(msg)) => HttpResponse::error(500, msg),
-            Err(StoreError::InvalidPayload(msg)) => HttpResponse::error(400, msg),
+            Err(err) => store_error_response(err),
         };
     }
 
@@ -1103,5 +1134,230 @@ mod tests {
             "",
         );
         assert_eq!(other_ok.status, 200);
+    }
+
+    fn make_backup_with_screen_time(title: &str, active_sec: u32, window_title: &str) -> String {
+        use day0_core::backup::build_backup_envelope_with_screen_time;
+        use day0_core::screen_time_sync::{
+            ScreenTimeSyncSnapshot, SyncAppEntry, SyncBlock, SyncBlockApp, SyncCategoryEntry,
+            SyncDayDetail, SyncDaySummary, SyncMoment, SyncThreadEntry,
+        };
+
+        let day = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let ev = CalendarEvent {
+            id: format!("ev-{title}"),
+            title: title.to_string(),
+            notes: "test note".to_string(),
+            start_date: day,
+            end_date: day,
+            all_day: false,
+            start_min: 10 * 60,
+            end_min: 11 * 60,
+            color: CalendarColor::Sky,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+        };
+        let st = ScreenTimeSyncSnapshot {
+            schema_version: 1,
+            exported_at: "2026-12-24T12:00:00+08:00".into(),
+            source_device: "DesktopPC".into(),
+            categories: vec![SyncCategoryEntry {
+                id: "development".into(),
+                name: "开发编程".into(),
+                color: 0x4C7DF0,
+            }],
+            apps: vec![SyncAppEntry {
+                exe: "code.exe".into(),
+                name: "VS Code".into(),
+                cat: 0,
+                browser: false,
+            }],
+            threads: vec![SyncThreadEntry {
+                key: "repo:secret-screen-time".into(),
+                name: "SecretScreenTimeThread".into(),
+                cat: 0,
+                color_idx: 0,
+                domain: Some("private.internal.local".into()),
+            }],
+            summaries: vec![SyncDaySummary {
+                d: day,
+                sec: active_sec,
+                cats: vec![(0, active_sec)],
+            }],
+            days: vec![SyncDayDetail {
+                d: day,
+                sec: active_sec,
+                first_m: Some(600),
+                last_m: Some(630),
+                cats: vec![(0, active_sec)],
+                gaps: vec![],
+                blocks: vec![SyncBlock {
+                    s: 600,
+                    e: 630,
+                    cat: 0,
+                    sec: active_sec,
+                    cats: vec![(0, active_sec)],
+                    apps: vec![SyncBlockApp {
+                        app: 0,
+                        sec: active_sec,
+                        doms: vec![],
+                        title: Some(window_title.to_string()),
+                    }],
+                    title: Some(window_title.to_string()),
+                }],
+                moments: vec![SyncMoment {
+                    th: 0,
+                    app: 0,
+                    s: 6000,
+                    e: 6300,
+                    sec: active_sec,
+                    n: 1,
+                    t: Some(window_title.to_string()),
+                }],
+            }],
+        };
+        let env = build_backup_envelope_with_screen_time(
+            &[ev],
+            &[],
+            &AppPrefs::default(),
+            "DesktopPC",
+            Some(st),
+        )
+        .unwrap();
+        serialize_backup_envelope(&env).unwrap()
+    }
+
+    #[test]
+    fn screen_time_dedup_expected_head_rev_and_ics_isolation() {
+        let dir = TempDir::new("st_lock_ics");
+        let store = BackupStore::open(dir.path.clone()).unwrap();
+        let state = Arc::new(ServerState::new(
+            store,
+            "tok-st".to_string(),
+            "ics-st".to_string(),
+            None,
+        ));
+        let addr = spawn_test_server(state);
+        let auth = [("Authorization", "Bearer tok-st")];
+
+        // 1. Initial upload with X-Expected-Head-Rev: 0 succeeds (empty store has head_rev 0)
+        let plain = make_backup("Shared Calendar Event");
+        let r1 = send_http(
+            addr,
+            "POST",
+            "/api/backups",
+            &[("Authorization", "Bearer tok-st"), ("X-Expected-Head-Rev", "0")],
+            &plain,
+        );
+        assert_eq!(r1.status, 201);
+        let j1: serde_json::Value = serde_json::from_str(&r1.body).unwrap();
+        assert_eq!(j1["rev"], 1);
+        assert!(j1.get("screen_time_checksum").is_none());
+
+        // 2. Invalid X-Expected-Head-Rev returns 400
+        let bad_hdr = send_http(
+            addr,
+            "POST",
+            "/api/backups",
+            &[("Authorization", "Bearer tok-st"), ("X-Expected-Head-Rev", "not-a-num")],
+            &plain,
+        );
+        assert_eq!(bad_hdr.status, 400);
+
+        // 3. Same calendar event + new screen_time payload MUST advance rev (NOT deduped!)
+        let st_v1 = make_backup_with_screen_time("Shared Calendar Event", 1800, "secret-window-v1");
+        let r2 = send_http(
+            addr,
+            "POST",
+            "/api/backups",
+            &[("Authorization", "Bearer tok-st"), ("X-Expected-Head-Rev", "1")],
+            &st_v1,
+        );
+        assert_eq!(r2.status, 201);
+        let j2: serde_json::Value = serde_json::from_str(&r2.body).unwrap();
+        assert_eq!(j2["rev"], 2);
+        let st_cs1 = j2["screen_time_checksum"].as_str().expect("screen_time_checksum present");
+        assert_eq!(st_cs1.len(), 64);
+
+        // 4. Identical calendar + identical screen_time IS deduped (stays rev 2)
+        let r2_dup = send_http(addr, "POST", "/api/backups", &auth, &st_v1);
+        assert_eq!(r2_dup.status, 201);
+        let j2_dup: serde_json::Value = serde_json::from_str(&r2_dup.body).unwrap();
+        assert_eq!(j2_dup["rev"], 2);
+        assert_eq!(j2_dup["screen_time_checksum"], st_cs1);
+
+        // 5. Same calendar + updated screen_time advances to rev 3
+        let st_v2 = make_backup_with_screen_time("Shared Calendar Event", 2400, "secret-window-v2");
+        let r3 = send_http(
+            addr,
+            "POST",
+            "/api/backups",
+            &[("Authorization", "Bearer tok-st"), ("X-Expected-Head-Rev", "2")],
+            &st_v2,
+        );
+        assert_eq!(r3.status, 201);
+        let j3: serde_json::Value = serde_json::from_str(&r3.body).unwrap();
+        assert_eq!(j3["rev"], 3);
+        let st_cs2 = j3["screen_time_checksum"].as_str().expect("screen_time_checksum present");
+        assert_ne!(st_cs1, st_cs2);
+
+        // 6. Stale X-Expected-Head-Rev returns 409 Conflict with actual head_rev and does NOT overwrite
+        let conflict_payload = make_backup("Should Not Overwrite");
+        let r_conflict = send_http(
+            addr,
+            "POST",
+            "/api/backups",
+            &[("Authorization", "Bearer tok-st"), ("X-Expected-Head-Rev", "1")],
+            &conflict_payload,
+        );
+        assert_eq!(r_conflict.status, 409);
+        let jc: serde_json::Value = serde_json::from_str(&r_conflict.body).unwrap();
+        assert_eq!(jc["error"], "head_rev conflict");
+        assert_eq!(jc["head_rev"], 3);
+
+        // Verify store head_rev is still 3 with st_v2 intact
+        let list = send_http(addr, "GET", "/api/backups", &auth, "");
+        let lj: serde_json::Value = serde_json::from_str(&list.body).unwrap();
+        assert_eq!(lj["head_rev"], 3);
+        assert_eq!(lj["revisions"][0]["rev"], 3);
+        assert_eq!(lj["revisions"][0]["screen_time_checksum"], st_cs2);
+
+        let latest = send_http(addr, "GET", "/api/backups/latest", &auth, "");
+        assert_eq!(latest.status, 200);
+        assert!(latest.body.contains("secret-window-v2"));
+        assert!(!latest.body.contains("Should Not Overwrite"));
+
+        // 7. Matching X-Expected-Head-Rev: 3 succeeds with 201 and advances to rev 4
+        let r4 = send_http(
+            addr,
+            "POST",
+            "/api/backups",
+            &[("Authorization", "Bearer tok-st"), ("X-Expected-Head-Rev", "3")],
+            &conflict_payload,
+        );
+        assert_eq!(r4.status, 201);
+        let j4: serde_json::Value = serde_json::from_str(&r4.body).unwrap();
+        assert_eq!(j4["rev"], 4);
+
+        // 8. Promote back to rev 3 (which carries screen_time) and verify ICS feed NEVER leaks screen time
+        let prom = send_http(addr, "POST", "/api/backups/3/promote", &auth, "");
+        assert_eq!(prom.status, 200);
+        let ics = send_http(addr, "GET", "/api/ics/ics-st/day0.ics", &[], "");
+        assert_eq!(ics.status, 200);
+        assert!(ics.body.contains("BEGIN:VCALENDAR"));
+        assert!(ics.body.contains("Shared Calendar Event"));
+        assert!(!ics.body.contains("secret-window-v2"));
+        assert!(!ics.body.contains("SecretScreenTimeThread"));
+        assert!(!ics.body.contains("private.internal.local"));
+        assert!(!ics.body.contains("VS Code"));
     }
 }

@@ -10,10 +10,18 @@ pluginManagement {
 
     includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
 
+    val isCi = System.getenv("CI")
+        ?.let { it.equals("true", ignoreCase = true) || it == "1" } == true
+    val cnDisabled = System.getenv("USE_CN_MIRROR")
+        ?.let { it.equals("false", ignoreCase = true) || it == "0" } == true
+    val useCnMirror = !isCi && !cnDisabled
+
     repositories {
-        maven { url = uri("https://maven.aliyun.com/repository/google") }
-        maven { url = uri("https://maven.aliyun.com/repository/public") }
-        maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+        if (useCnMirror) {
+            maven { url = uri("https://maven.aliyun.com/repository/google") }
+            maven { url = uri("https://maven.aliyun.com/repository/public") }
+            maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+        }
         google()
         mavenCentral()
         gradlePluginPortal()

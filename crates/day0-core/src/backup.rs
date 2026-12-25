@@ -4,6 +4,7 @@ use chrono::{DateTime, Datelike, Duration, Local, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{AppPrefs, CalendarEvent, TodoItem};
+use crate::screen_time_sync::{ScreenTimeSyncSnapshot, validate_sync_snapshot};
 
 pub const BACKUP_SCHEMA_VERSION: u32 = 1;
 
@@ -65,6 +66,12 @@ pub struct BackupConfig {
     pub last_remote_backup_ts: i64,
     #[serde(default)]
     pub last_remote_rev: u64,
+    #[serde(default)]
+    pub last_synced_fingerprint: String,
+    #[serde(default)]
+    pub last_screen_time_checksum: String,
+    #[serde(default)]
+    pub last_local_edit_ts: i64,
 }
 
 fn default_true() -> bool {
@@ -93,6 +100,9 @@ impl Default for BackupConfig {
             last_local_backup_ts: 0,
             last_remote_backup_ts: 0,
             last_remote_rev: 0,
+            last_synced_fingerprint: String::new(),
+            last_screen_time_checksum: String::new(),
+            last_local_edit_ts: 0,
         }
     }
 }
@@ -133,14 +143,26 @@ pub struct BackupEnvelope {
     pub checksum: String,
     pub stats: BackupStats,
     pub data: BackupPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_time: Option<ScreenTimeSyncSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_time_checksum: Option<String>,
 }
 
-/// 构建脱敏的 `.day0backup` 快照并计算 SHA-256 校验和。
-pub fn build_backup_envelope(
+/// 计算屏幕时间同步快照的规范 SHA-256 校验和。
+pub fn compute_screen_time_checksum(st: &ScreenTimeSyncSnapshot) -> Result<String, String> {
+    let canonical = serde_json::to_string(st)
+        .map_err(|e| format!("序列化屏幕时间快照失败：{e}"))?;
+    Ok(sha256_hex(canonical.as_bytes()))
+}
+
+/// 构建脱敏的 `.day0backup` 快照并计算 SHA-256 校验和（可选携带屏幕时间快照）。
+pub fn build_backup_envelope_with_screen_time(
     events: &[CalendarEvent],
     todos: &[TodoItem],
     prefs: &AppPrefs,
     device_name: &str,
+    screen_time: Option<ScreenTimeSyncSnapshot>,
 ) -> Result<BackupEnvelope, String> {
     let mut sanitized_prefs = prefs.clone();
     // 本机路径与运行时目录不跨机污染
@@ -160,6 +182,14 @@ pub fn build_backup_envelope(
         device_name.trim().to_string()
     };
 
+    let screen_time_checksum = match screen_time.as_ref() {
+        Some(st) => {
+            validate_sync_snapshot(st)?;
+            Some(compute_screen_time_checksum(st)?)
+        }
+        None => None,
+    };
+
     Ok(BackupEnvelope {
         schema_version: BACKUP_SCHEMA_VERSION,
         exported_at: Local::now().to_rfc3339(),
@@ -170,15 +200,31 @@ pub fn build_backup_envelope(
             todos_count: payload.todos.len(),
         },
         data: payload,
+        screen_time,
+        screen_time_checksum,
     })
 }
 
-/// 将快照编码为格式化的 `.day0backup` UTF-8 JSON 文本。
-pub fn serialize_backup_envelope(env: &BackupEnvelope) -> Result<String, String> {
-    serde_json::to_string_pretty(env).map_err(|e| format!("编码备份文件失败：{e}"))
+/// 构建脱敏的 `.day0backup` 快照并计算 SHA-256 校验和（不携带屏幕时间快照）。
+pub fn build_backup_envelope(
+    events: &[CalendarEvent],
+    todos: &[TodoItem],
+    prefs: &AppPrefs,
+    device_name: &str,
+) -> Result<BackupEnvelope, String> {
+    build_backup_envelope_with_screen_time(events, todos, prefs, device_name, None)
 }
 
-/// 解析并校验 `.day0backup` 文本（验证版本与 SHA-256，防止损坏或篡改文件污染数据库）。
+/// 将快照编码为 `.day0backup` UTF-8 JSON 文本（含屏幕时间时使用紧凑 JSON，否则美化输出）。
+pub fn serialize_backup_envelope(env: &BackupEnvelope) -> Result<String, String> {
+    if env.screen_time.is_some() {
+        serde_json::to_string(env).map_err(|e| format!("编码备份文件失败：{e}"))
+    } else {
+        serde_json::to_string_pretty(env).map_err(|e| format!("编码备份文件失败：{e}"))
+    }
+}
+
+/// 解析并校验 `.day0backup` 文本（验证版本、主数据与可选屏幕时间 SHA-256 及词典下标完整性）。
 pub fn parse_and_verify_backup(raw: &str) -> Result<BackupEnvelope, String> {
     let env: BackupEnvelope =
         serde_json::from_str(raw).map_err(|e| format!("备份文件格式无效：{e}"))?;
@@ -191,7 +237,67 @@ pub fn parse_and_verify_backup(raw: &str) -> Result<BackupEnvelope, String> {
     if !actual.eq_ignore_ascii_case(env.checksum.trim()) {
         return Err("备份文件校验失败（SHA-256 不匹配，文件可能已损坏）".to_string());
     }
+    match (&env.screen_time, &env.screen_time_checksum) {
+        (None, None) => {}
+        (Some(_), None) => {
+            return Err("备份文件包含屏幕时间数据但缺少校验和".to_string());
+        }
+        (None, Some(_)) => {
+            return Err("备份文件包含屏幕时间校验和但缺少数据".to_string());
+        }
+        (Some(st), Some(expected_cs)) => {
+            validate_sync_snapshot(st)?;
+            let actual_st = compute_screen_time_checksum(st)?;
+            if !actual_st.eq_ignore_ascii_case(expected_cs.trim()) {
+                return Err(
+                    "屏幕时间数据校验失败（SHA-256 不匹配，文件可能已损坏）".to_string(),
+                );
+            }
+        }
+    }
     Ok(env)
+}
+
+/// 统一三向同步状态机决策结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerSyncDecision {
+    Push,
+    UpToDate,
+    Pull,
+    Conflict,
+}
+
+/// 根据远端修订号、本地上次同步基线指纹与待推增量载荷决定下一步同步动作。
+pub fn decide_server_sync(
+    remote_head_rev: u64,
+    last_remote_rev: u64,
+    local_fp: &str,
+    last_synced_fp: &str,
+    local_empty: bool,
+    has_extra_push_payload: bool,
+) -> ServerSyncDecision {
+    if remote_head_rev == 0 {
+        return ServerSyncDecision::Push;
+    }
+    if remote_head_rev == last_remote_rev {
+        if last_synced_fp.trim().is_empty()
+            || local_fp != last_synced_fp
+            || has_extra_push_payload
+        {
+            ServerSyncDecision::Push
+        } else {
+            ServerSyncDecision::UpToDate
+        }
+    } else {
+        let rolled_back = last_remote_rev > 0 && remote_head_rev < last_remote_rev;
+        let local_unchanged =
+            !last_synced_fp.trim().is_empty() && local_fp == last_synced_fp;
+        if !rolled_back && (local_unchanged || local_empty) {
+            ServerSyncDecision::Pull
+        } else {
+            ServerSyncDecision::Conflict
+        }
+    }
 }
 
 /// 计算当前日程与待办内容的稳定 64 位指纹（用于变更驱动自动备份，无变更则零 IO / 零网络）。
@@ -223,7 +329,7 @@ pub struct SnapshotSlot {
 /// - 最近的 `pre-restore` 安全快照最多额外保留 3 份。
 pub fn select_gfs_prune_ids(slots: &[SnapshotSlot], now_utc: DateTime<Utc>) -> Vec<String> {
     let mut sorted: Vec<&SnapshotSlot> = slots.iter().collect();
-    sorted.sort_by(|a, b| b.created_at_utc.cmp(&a.created_at_utc));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.created_at_utc));
 
     let mut keep: BTreeSet<&str> = BTreeSet::new();
     let mut recent_24h = 0usize;
@@ -291,7 +397,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     msg.extend_from_slice(data);
     msg.push(0x80);
     while msg.len() % 64 != 56 {
@@ -299,7 +405,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -400,8 +506,10 @@ mod tests {
             external_source: None,
             external_id: None,
         };
-        let mut prefs = AppPrefs::default();
-        prefs.clipflow_data_dir = Some("C:\\secret\\local".to_string());
+        let prefs = AppPrefs {
+            clipflow_data_dir: Some("C:\\secret\\local".to_string()),
+            ..Default::default()
+        };
 
         let env = build_backup_envelope(&[ev], &[], &prefs, "WorkPC").unwrap();
         assert_eq!(env.stats.events_count, 1);
@@ -446,5 +554,132 @@ mod tests {
         assert!(!pruned.contains(&"safety-1".to_string()));
         assert!(!pruned.contains(&"h-0".to_string()));
         assert!(pruned.contains(&"h-11".to_string()));
+    }
+
+    #[test]
+    fn backup_envelope_screen_time_compat_tamper_missing_checksum_and_invalid_index() {
+        use crate::screen_time_sync::{
+            SyncCategoryEntry, SyncDaySummary,
+        };
+
+        // 1. 旧版 v1 备份（不含 screen_time / screen_time_checksum）可正常解析
+        let legacy_env = build_backup_envelope(&[], &[], &AppPrefs::default(), "LegacyPC").unwrap();
+        let legacy_json = serialize_backup_envelope(&legacy_env).unwrap();
+        let legacy_val: serde_json::Value = serde_json::from_str(&legacy_json).unwrap();
+        assert!(legacy_val.get("screen_time").is_none());
+        assert!(legacy_val.get("screen_time_checksum").is_none());
+        assert!(legacy_json.contains('\n'), "plain backup remains pretty-printed");
+        let parsed_legacy = parse_and_verify_backup(&legacy_json).unwrap();
+        assert!(parsed_legacy.screen_time.is_none());
+        assert!(parsed_legacy.screen_time_checksum.is_none());
+
+        // 2. 携带 screen_time 的新备份使用紧凑 JSON 并通过校验
+        let st = ScreenTimeSyncSnapshot {
+            schema_version: 1,
+            exported_at: "2026-12-25T12:00:00+08:00".into(),
+            source_device: "WorkPC".into(),
+            categories: vec![SyncCategoryEntry {
+                id: "development".into(),
+                name: "开发编程".into(),
+                color: 0x4C7DF0,
+            }],
+            apps: vec![],
+            threads: vec![],
+            summaries: vec![SyncDaySummary {
+                d: NaiveDate::from_ymd_opt(2026, 12, 25).unwrap(),
+                sec: 3600,
+                cats: vec![(0, 3600)],
+            }],
+            days: vec![],
+        };
+        let env = build_backup_envelope_with_screen_time(
+            &[],
+            &[],
+            &AppPrefs::default(),
+            "WorkPC",
+            Some(st.clone()),
+        )
+        .unwrap();
+        let json = serialize_backup_envelope(&env).unwrap();
+        assert!(!json.contains('\n'), "screen_time envelope uses compact JSON");
+        let parsed = parse_and_verify_backup(&json).unwrap();
+        assert_eq!(parsed.screen_time.as_ref(), Some(&st));
+
+        // 3. 篡改 screen_time 1 字节必须校验失败
+        let tampered = json.replace("3600", "3601");
+        assert!(parse_and_verify_backup(&tampered).is_err());
+
+        // 4. 缺少 screen_time_checksum 必须失败
+        let mut missing_cs = env.clone();
+        missing_cs.screen_time_checksum = None;
+        let missing_cs_json = serde_json::to_string(&missing_cs).unwrap();
+        assert!(parse_and_verify_backup(&missing_cs_json).is_err());
+
+        // 5. 孤立 screen_time_checksum（无 screen_time）必须失败
+        let mut orphan_cs = env.clone();
+        orphan_cs.screen_time = None;
+        let orphan_cs_json = serde_json::to_string(&orphan_cs).unwrap();
+        assert!(parse_and_verify_backup(&orphan_cs_json).is_err());
+
+        // 6. 即使重算了校验和，非法词典下标仍必须被 validate_sync_snapshot 拒绝
+        let mut bad_idx = st;
+        bad_idx.summaries[0].cats = vec![(99, 3600)];
+        let bad_cs = compute_screen_time_checksum(&bad_idx).unwrap();
+        let mut bad_env = legacy_env;
+        bad_env.screen_time = Some(bad_idx);
+        bad_env.screen_time_checksum = Some(bad_cs);
+        let bad_json = serde_json::to_string(&bad_env).unwrap();
+        assert!(parse_and_verify_backup(&bad_json).is_err());
+    }
+
+    #[test]
+    fn decide_server_sync_covers_all_seven_branches() {
+        // 1. 空服务器 -> Push
+        assert_eq!(
+            decide_server_sync(0, 0, "fp1", "", false, false),
+            ServerSyncDecision::Push
+        );
+        // 2. 同 rev，本地干净，无增量载荷 -> UpToDate
+        assert_eq!(
+            decide_server_sync(5, 5, "fp1", "fp1", false, false),
+            ServerSyncDecision::UpToDate
+        );
+        // 3. 同 rev，本地脏（指纹变化或基线为空）-> Push
+        assert_eq!(
+            decide_server_sync(5, 5, "fp2", "fp1", false, false),
+            ServerSyncDecision::Push
+        );
+        assert_eq!(
+            decide_server_sync(5, 5, "fp1", "", false, false),
+            ServerSyncDecision::Push
+        );
+        // 4. 同 rev，日历干净但屏幕时间有额外载荷 -> Push
+        assert_eq!(
+            decide_server_sync(5, 5, "fp1", "fp1", false, true),
+            ServerSyncDecision::Push
+        );
+        // 5. 远端领先，本地干净或本地为空 -> Pull
+        assert_eq!(
+            decide_server_sync(6, 5, "fp1", "fp1", false, false),
+            ServerSyncDecision::Pull
+        );
+        assert_eq!(
+            decide_server_sync(6, 0, "fp_empty", "", true, false),
+            ServerSyncDecision::Pull
+        );
+        // 6. 远端领先且本地也修改 -> Conflict
+        assert_eq!(
+            decide_server_sync(6, 5, "fp2", "fp1", false, false),
+            ServerSyncDecision::Conflict
+        );
+        // 7. 远端回滚（remote < last_remote）即使本地干净/为空也报 Conflict
+        assert_eq!(
+            decide_server_sync(3, 5, "fp1", "fp1", false, false),
+            ServerSyncDecision::Conflict
+        );
+        assert_eq!(
+            decide_server_sync(3, 5, "fp1", "fp1", true, false),
+            ServerSyncDecision::Conflict
+        );
     }
 }

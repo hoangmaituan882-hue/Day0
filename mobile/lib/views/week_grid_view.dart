@@ -6,7 +6,9 @@ import 'package:material_ui/material_ui.dart';
 import '../models/day0_models.dart';
 import '../state/day0_controller.dart';
 import '../theme/day0_i18n.dart';
+import '../theme/day0_icons.dart';
 import '../theme/day0_palette.dart';
+import 'widgets/event_card_visuals.dart';
 
 /// 复刻 Calico 手机端「周格（Week Grid）」2×4 交互式 Bento 卡片视图：
 /// 1. 7 张日卡 + 1 张迷你月历卡组成 2 列瀑布流 Bento 网格，左右滑整周翻页；
@@ -87,10 +89,13 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
     super.dispose();
   }
 
+  static DateTime _addDays(DateTime d, int days) =>
+      DateTime(d.year, d.month, d.day + days);
+
   static DateTime _sundayOf(DateTime d) {
     final clean = dateOnly(d);
     final offset = clean.weekday % 7; // 周日=0, 周一=1 .. 周六=6
-    return clean.subtract(Duration(days: offset));
+    return _addDays(clean, -offset);
   }
 
   static int _weeksBetween(DateTime fromSun, DateTime toSun) {
@@ -334,7 +339,7 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
     final activeSunday = _sundayOf(widget.controller.selectedDate);
     final activeDays = List.generate(
       7,
-      (i) => activeSunday.add(Duration(days: i)),
+      (i) => _addDays(activeSunday, i),
     );
 
     return Container(
@@ -350,14 +355,12 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
             onPageChanged: (page) {
               if (_programmaticPage) return;
               final deltaWeeks = page - _basePage;
-              final sun = _anchorSunday.add(Duration(days: deltaWeeks * 7));
+              final sun = _addDays(_anchorSunday, deltaWeeks * 7);
               HapticFeedback.selectionClick();
               widget.controller.selectDate(sun);
             },
             itemBuilder: (context, page) {
-              final sun = _anchorSunday.add(
-                Duration(days: (page - _basePage) * 7),
-              );
+              final sun = _addDays(_anchorSunday, (page - _basePage) * 7);
               return _buildWeekBentoPage(context, sun);
             },
           ),
@@ -371,7 +374,7 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
 
   Widget _buildWeekBentoPage(BuildContext context, DateTime weekSunday) {
     final c = widget.controller;
-    final days = List.generate(7, (i) => weekSunday.add(Duration(days: i)));
+    final days = List.generate(7, (i) => _addDays(weekSunday, i));
     final miniSlot = c.weekGridMiniCalSlot.clamp(0, 7);
 
     // 构造 8 项顺序列表：-1 表示迷你月历卡，0..6 表示周日..周六
@@ -417,7 +420,12 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
             ..addAll(orderedRects);
         }
 
-        final contentH = (leftY > rightY ? leftY : rightY) + 126.0;
+        final contentH =
+            (leftY > rightY ? leftY : rightY) +
+            c.dockBottomClearance(
+              bottomSafe: MediaQuery.paddingOf(context).bottom,
+              extra: 28.0,
+            );
 
         return SingleChildScrollView(
           physics: _draggingMiniCal
@@ -524,7 +532,8 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
     final maxVisible = size.maxVisibleEvents;
     final shown = events.take(maxVisible).toList();
     final overflow = events.length - shown.length;
-    final solid = c.prefs.cardStyle == CardStyle.solid;
+    final dayIconKey = c.prefs.dayIconFor(day);
+    final dayIcon = dayIconKey != null ? lookupDayIcon(dayIconKey) : null;
 
     return Container(
       padding: const EdgeInsets.fromLTRB(9, 8, 9, 8),
@@ -553,7 +562,7 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // 卡片头部：星期左，日号右（今日珊瑚橙方角标）
+            // 卡片头部：星期左 + 可选日期图标，日号右（今日珊瑚橙方角标）
             Row(
               children: [
                 Text(
@@ -564,6 +573,14 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
                     color: isToday ? pal.todayBadgeBg : pal.textPrimary,
                   ),
                 ),
+                if (dayIcon != null) ...[
+                  const SizedBox(width: 4),
+                  Icon(
+                    dayIcon,
+                    size: 11.5,
+                    color: isToday ? pal.todayBadgeBg : pal.textMuted,
+                  ),
+                ],
                 const Spacer(),
                 if (isToday)
                   Container(
@@ -604,7 +621,11 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   for (final ev in shown) ...[
-                    _buildMiniEventRow(ev, isToday: isToday, solid: solid),
+                    _buildMiniEventRow(
+                      ev,
+                      isToday: isToday,
+                      solid: c.prefs.cardStyle.isSolidFor(ev.solidAccent),
+                    ),
                     const SizedBox(height: 3.5),
                   ],
                   if (overflow > 0)
@@ -616,6 +637,7 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
                           fontSize: 10,
                           fontWeight: FontWeight.w600,
                           color: pal.textMuted,
+                          fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),
                     ),
@@ -635,51 +657,78 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
   }) {
     final c = widget.controller;
     final pal = widget.pal;
-    final cc = pal.cardStyled(ev.color, c.prefs.cardStyle);
+    final prefs = c.prefs;
+    final cc = pal.cardStyled(
+      ev.color,
+      prefs.cardStyle,
+      solidAccent: ev.solidAccent,
+    );
+    final classicCc = pal.card(ev.color);
+    final isStriped = ev.striped;
     final ongoing =
         isToday &&
         !ev.allDay &&
         c.nowMins >= ev.startMin &&
-        c.nowMins < ev.endMin;
+        c.nowMins < ev.effectiveEndMin;
 
     if (ongoing) {
-      return Container(
-        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
-        decoration: BoxDecoration(
-          color: cc.bar,
-          borderRadius: BorderRadius.circular(6),
-        ),
-        child: Row(
+      final ongoingRadius = prefs.cardRadius(6.0);
+      final pill = pal.liquidPillColors(
+        ev.color,
+        prefs.cardStyle,
+        solidAccent: ev.solidAccent,
+      );
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(ongoingRadius),
+        child: Stack(
           children: [
-            Container(
-              width: 2,
-              height: 10,
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.8),
-                borderRadius: BorderRadius.circular(999),
-              ),
-            ),
-            const SizedBox(width: 4),
-            Expanded(
-              child: Text(
-                ev.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w700,
-                  color: Colors.white,
+            Positioned.fill(child: ColoredBox(color: pill.bg)),
+            if (isStriped)
+              Positioned.fill(
+                child: CustomPaint(
+                  painter: DiagonalStripesPainter(
+                    stripeColor: pill.fg.withValues(alpha: 0.16),
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(width: 4),
-            Text(
-              formatMinutesPadded(ev.startMin),
-              style: TextStyle(
-                fontSize: 9.5,
-                fontWeight: FontWeight.w600,
-                color: Colors.white.withValues(alpha: 0.9),
-                fontFeatures: const [FontFeature.tabularFigures()],
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+              child: Row(
+                children: [
+                  Container(
+                    width: 2,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: pill.fg.withValues(alpha: 0.8),
+                      borderRadius: BorderRadius.circular(
+                        prefs.cardRadius(999.0),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Text(
+                      ev.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: pill.fg,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    formatMinutesPadded(ev.startMin),
+                    style: TextStyle(
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w600,
+                      color: pill.fg.withValues(alpha: 0.9),
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
               ),
             ),
           ],
@@ -687,8 +736,19 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
       );
     }
 
-    final icon = solid ? inferEventIcon(ev.title) : null;
-    return Row(
+    final icon = solid
+        ? resolveEventIcon(ev)
+        : (ev.icon != null && ev.icon!.isNotEmpty
+            ? resolveEventIcon(ev)
+            : null);
+    final badgeBg = isStriped
+        ? stripedCardBg(cc: cc, isSolid: solid, dark: pal.dark)
+        : cc.bg;
+    final badgeFg = isStriped
+        ? stripedCardTitleColor(classicCc: classicCc, cc: cc, isSolid: solid)
+        : cc.title;
+
+    final row = Row(
       children: [
         if (!solid)
           Container(
@@ -696,7 +756,7 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
             height: 12,
             decoration: BoxDecoration(
               color: cc.bar,
-              borderRadius: BorderRadius.circular(999),
+              borderRadius: BorderRadius.circular(prefs.cardRadius(999.0)),
             ),
           )
         else
@@ -705,21 +765,31 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
             height: 13,
             alignment: Alignment.center,
             decoration: BoxDecoration(
-              color: cc.bg,
-              borderRadius: BorderRadius.circular(3.5),
+              color: badgeBg,
+              borderRadius: BorderRadius.circular(prefs.cardRadius(3.5)),
+              border: isStriped
+                  ? Border.all(
+                      color: cc.bg.withValues(alpha: 0.55),
+                      width: 0.7,
+                    )
+                  : null,
             ),
             child: icon != null
-                ? Icon(icon, size: 8.5, color: cc.title)
+                ? Icon(icon, size: 8.5, color: badgeFg)
                 : Container(
                     width: 4,
                     height: 4,
                     decoration: BoxDecoration(
-                      color: cc.title,
+                      color: badgeFg,
                       shape: BoxShape.circle,
                     ),
                   ),
           ),
         const SizedBox(width: 4.5),
+        if (!solid && icon != null) ...[
+          Icon(icon, size: 9.5, color: cc.bar),
+          const SizedBox(width: 3),
+        ],
         Expanded(
           child: Text(
             ev.title,
@@ -729,6 +799,7 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
               fontSize: 10.5,
               fontWeight: FontWeight.w500,
               color: pal.textPrimary,
+              decoration: ev.completed ? TextDecoration.lineThrough : null,
             ),
           ),
         ),
@@ -745,6 +816,36 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
         ],
       ],
     );
+
+    if (!isStriped) return row;
+
+    final pillRadius = prefs.cardRadius(4.5);
+    final baseBg = stripedCardBg(cc: cc, isSolid: solid, dark: pal.dark);
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(pillRadius),
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: ColoredBox(
+              color: baseBg.withValues(alpha: baseBg.a * 0.55),
+            ),
+          ),
+          Positioned.fill(
+            child: CustomPaint(
+              painter: DiagonalStripesPainter(
+                stripeColor: solid
+                    ? cc.bg.withValues(alpha: 0.24)
+                    : cc.bar.withValues(alpha: pal.dark ? 0.18 : 0.12),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
+            child: row,
+          ),
+        ],
+      ),
+    );
   }
 
   /// 交互式迷你月历 Bento 卡：
@@ -758,20 +859,20 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
     final c = widget.controller;
     final pal = widget.pal;
     // 取该周周三所在月份作为迷你月历显示月份
-    final repDay = weekSunday.add(const Duration(days: 3));
+    final repDay = _addDays(weekSunday, 3);
     final monthFirst = DateTime(repDay.year, repDay.month, 1);
     final lead = monthFirst.weekday % 7; // 周日=0
-    final gridStart = monthFirst.subtract(Duration(days: lead));
+    final gridStart = _addDays(monthFirst, -lead);
     final rows = List.generate(
       5,
-      (r) => List.generate(7, (col) => gridStart.add(Duration(days: r * 7 + col))),
+      (r) => List.generate(7, (col) => _addDays(gridStart, r * 7 + col)),
     );
     // 若该月跨到第 6 行，自动扩成 6 行
     final lastShown = rows.last.last;
-    final nextRowFirst = lastShown.add(const Duration(days: 1));
+    final nextRowFirst = _addDays(lastShown, 1);
     if (nextRowFirst.month == repDay.month) {
       rows.add(
-        List.generate(7, (col) => nextRowFirst.add(Duration(days: col))),
+        List.generate(7, (col) => _addDays(nextRowFirst, col)),
       );
     }
 
@@ -986,7 +1087,13 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
         onTap: _closeExpandedDay,
         child: Container(
           color: Colors.black.withValues(alpha: pal.dark ? 0.56 : 0.30),
-          padding: EdgeInsets.only(top: 6, bottom: bottomSafe + 112),
+          padding: EdgeInsets.only(
+            top: 6,
+            bottom: c.dockBottomClearance(
+              bottomSafe: bottomSafe,
+              extra: 14.0,
+            ),
+          ),
           child: PageView.builder(
             controller: _expandedPager,
             physics: const BouncingScrollPhysics(),
@@ -1000,7 +1107,10 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
               final day = days[idx];
               final isToday = day == c.today;
               final events = c.eventsForDay(day);
-              final solid = c.prefs.cardStyle == CardStyle.solid;
+              final dayIconKey = c.prefs.dayIconFor(day);
+              final dayIcon = dayIconKey != null
+                  ? lookupDayIcon(dayIconKey)
+                  : null;
 
               return Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -1073,7 +1183,7 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
                           ],
                         ),
                         const SizedBox(height: 16),
-                        // 星期大字 + 右侧大日期/今日橙色圆角方标
+                        // 星期大字 + 可选日期图标 + 右侧大日期/今日橙色圆角方标
                         Row(
                           children: [
                             Text(
@@ -1085,6 +1195,16 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
                                 color: pal.textPrimary,
                               ),
                             ),
+                            if (dayIcon != null) ...[
+                              const SizedBox(width: 8),
+                              Icon(
+                                dayIcon,
+                                size: 17,
+                                color: isToday
+                                    ? pal.todayBadgeBg
+                                    : pal.textMuted,
+                              ),
+                            ],
                             const Spacer(),
                             if (isToday)
                               Container(
@@ -1148,7 +1268,9 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
                                       ev,
                                       day: day,
                                       isToday: isToday,
-                                      solid: solid,
+                                      solid: c.prefs.cardStyle.isSolidFor(
+                                        ev.solidAccent,
+                                      ),
                                     );
                                   },
                                 ),
@@ -1165,6 +1287,9 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
                                 fontSize: 12,
                                 fontWeight: FontWeight.w500,
                                 color: pal.textMuted,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
                               ),
                             ),
                           ),
@@ -1190,15 +1315,33 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
     final c = widget.controller;
     final pal = widget.pal;
     final txt = widget.txt;
-    final cc = pal.cardStyled(ev.color, c.prefs.cardStyle);
+    final prefs = c.prefs;
+    final cc = pal.cardStyled(
+      ev.color,
+      prefs.cardStyle,
+      solidAccent: ev.solidAccent,
+    );
+    final classicCc = pal.card(ev.color);
+    final isStriped = ev.striped;
+    final icon = solid
+        ? resolveEventIcon(ev)
+        : (ev.icon != null && ev.icon!.isNotEmpty
+            ? resolveEventIcon(ev)
+            : null);
     final ongoing =
         isToday &&
         !ev.allDay &&
         c.nowMins >= ev.startMin &&
-        c.nowMins < ev.endMin;
+        c.nowMins < ev.effectiveEndMin;
 
     if (ongoing) {
       final elapsed = (c.nowMins - ev.startMin).clamp(0, ev.durationMins);
+      final ongoingRadius = prefs.cardRadius(13.0);
+      final pill = pal.liquidPillColors(
+        ev.color,
+        prefs.cardStyle,
+        solidAccent: ev.solidAccent,
+      );
       return GestureDetector(
         onTap: () {
           HapticFeedback.selectionClick();
@@ -1207,76 +1350,201 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
         },
         child: Container(
           margin: const EdgeInsets.symmetric(vertical: 6),
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
-          decoration: BoxDecoration(
-            color: cc.bar,
-            borderRadius: BorderRadius.circular(13),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Text(
-                    '${txt.nowPrefix} ${formatMinutes(c.nowMins)}',
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white.withValues(alpha: 0.88),
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                  const Spacer(),
-                  Text(
-                    txt.elapsedDuration(elapsed),
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white.withValues(alpha: 0.88),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 5),
-              Row(
-                children: [
-                  Icon(
-                    Icons.chevron_right_rounded,
-                    size: 18,
-                    color: Colors.white.withValues(alpha: 0.92),
-                  ),
-                  const SizedBox(width: 2),
-                  Expanded(
-                    child: Text(
-                      ev.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                        color: Colors.white,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(ongoingRadius),
+            child: Stack(
+              children: [
+                Positioned.fill(child: ColoredBox(color: pill.bg)),
+                if (isStriped)
+                  Positioned.fill(
+                    child: CustomPaint(
+                      painter: DiagonalStripesPainter(
+                        stripeColor: pill.fg.withValues(alpha: 0.16),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Text(
-                    '${formatMinutesPadded(ev.startMin)} – ${formatMinutesPadded(ev.endMin)}',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white.withValues(alpha: 0.92),
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Text(
+                            '${txt.nowPrefix} ${formatMinutes(c.nowMins)}',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              color: pill.fg.withValues(alpha: 0.88),
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                          const Spacer(),
+                          Text(
+                            txt.elapsedDuration(elapsed),
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              color: pill.fg.withValues(alpha: 0.88),
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 5),
+                      Row(
+                        children: [
+                          Icon(
+                            icon ?? Icons.chevron_right_rounded,
+                            size: icon != null ? 15 : 18,
+                            color: pill.fg.withValues(alpha: 0.92),
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              ev.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w700,
+                                color: pill.fg,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            '${formatMinutesPadded(ev.startMin)} – ${formatMinutesPadded(ev.effectiveEndMin)}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: pill.fg.withValues(alpha: 0.92),
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            ],
+                ),
+              ],
+            ),
           ),
         ),
       );
     }
 
-    final icon = solid ? inferEventIcon(ev.title) : null;
+    final badgeBg = isStriped
+        ? stripedCardBg(cc: cc, isSolid: solid, dark: pal.dark)
+        : cc.bg;
+    final badgeFg = isStriped
+        ? stripedCardTitleColor(classicCc: classicCc, cc: cc, isSolid: solid)
+        : cc.title;
+
+    final rowContent = Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: isStriped ? 8 : 0,
+        vertical: isStriped ? 9 : 12,
+      ),
+      child: Row(
+        children: [
+          if (!solid)
+            Container(
+              width: 3.5,
+              height: 22,
+              decoration: BoxDecoration(
+                color: cc.bar,
+                borderRadius: BorderRadius.circular(prefs.cardRadius(999.0)),
+              ),
+            )
+          else
+            Container(
+              width: 22,
+              height: 22,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: badgeBg,
+                borderRadius: BorderRadius.circular(prefs.cardRadius(6.0)),
+                border: isStriped
+                    ? Border.all(
+                        color: cc.bg.withValues(alpha: 0.55),
+                        width: 0.8,
+                      )
+                    : null,
+              ),
+              child: icon != null
+                  ? Icon(icon, size: 12.5, color: badgeFg)
+                  : Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: badgeFg,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+            ),
+          const SizedBox(width: 10),
+          if (!solid && icon != null) ...[
+            Icon(icon, size: 14, color: cc.bar),
+            const SizedBox(width: 5),
+          ],
+          Expanded(
+            child: Text(
+              ev.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: pal.textPrimary,
+                decoration: ev.completed ? TextDecoration.lineThrough : null,
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          if (ev.allDay)
+            Text(
+              txt.allDay,
+              style: TextStyle(fontSize: 12, color: pal.textMuted),
+            )
+          else
+            Text.rich(
+              TextSpan(
+                children: [
+                  TextSpan(
+                    text: formatMinutesPadded(ev.startMin),
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: pal.textSecondary,
+                    ),
+                  ),
+                  TextSpan(
+                    text: ' – ${formatMinutesPadded(ev.effectiveEndMin)}',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w400,
+                      color: pal.textMuted,
+                    ),
+                  ),
+                ],
+              ),
+              style: const TextStyle(
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+        ],
+      ),
+    );
+
+    final baseBg = stripedCardBg(cc: cc, isSolid: solid, dark: pal.dark);
+
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () {
@@ -1284,87 +1552,42 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
         _closeExpandedDay();
         c.openPeek(ev, day);
       },
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 12),
-        child: Row(
-          children: [
-            if (!solid)
-              Container(
-                width: 3.5,
-                height: 22,
-                decoration: BoxDecoration(
-                  color: cc.bar,
-                  borderRadius: BorderRadius.circular(999),
+      child: !isStriped
+          ? rowContent
+          : Container(
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(prefs.cardRadius(9.0)),
+                border: Border.all(
+                  color: (solid ? cc.bg : cc.border).withValues(alpha: 0.45),
+                  width: 0.8,
                 ),
-              )
-            else
-              Container(
-                width: 22,
-                height: 22,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: cc.bg,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: icon != null
-                    ? Icon(icon, size: 12.5, color: cc.title)
-                    : Container(
-                        width: 6,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          color: cc.title,
-                          shape: BoxShape.circle,
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(prefs.cardRadius(9.0)),
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: ColoredBox(
+                        color: baseBg.withValues(alpha: baseBg.a * 0.55),
+                      ),
+                    ),
+                    Positioned.fill(
+                      child: CustomPaint(
+                        painter: DiagonalStripesPainter(
+                          stripeColor: solid
+                              ? cc.bg.withValues(alpha: 0.24)
+                              : cc.bar.withValues(
+                                  alpha: pal.dark ? 0.18 : 0.11,
+                                ),
                         ),
                       ),
-              ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                ev.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: pal.textPrimary,
+                    ),
+                    rowContent,
+                  ],
                 ),
               ),
             ),
-            const SizedBox(width: 10),
-            if (ev.allDay)
-              Text(
-                txt.allDay,
-                style: TextStyle(fontSize: 12, color: pal.textMuted),
-              )
-            else
-              Text.rich(
-                TextSpan(
-                  children: [
-                    TextSpan(
-                      text: formatMinutesPadded(ev.startMin),
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: pal.textSecondary,
-                      ),
-                    ),
-                    TextSpan(
-                      text: ' – ${formatMinutesPadded(ev.endMin)}',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w400,
-                        color: pal.textMuted,
-                      ),
-                    ),
-                  ],
-                ),
-                style: const TextStyle(
-                  fontFeatures: [FontFeature.tabularFigures()],
-                ),
-              ),
-          ],
-        ),
-      ),
     );
   }
 }

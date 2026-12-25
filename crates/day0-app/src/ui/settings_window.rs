@@ -4,7 +4,10 @@ use gpui::{
     prelude::FluentBuilder, px, relative, rgb,
 };
 use crate::kit::spring;
-use crate::kit::{Icon, Sizable, StyledExt, h_flex, input::Input, scroll::ScrollableElement, v_flex};
+use crate::kit::{
+    Icon, Sizable, StyledExt, h_flex, input::Input, scroll::ScrollableElement, slider::Slider,
+    v_flex,
+};
 use gpui_kit_assets::IconName;
 
 use day0_core::backup::{BackupInterval, RestoreMode};
@@ -15,8 +18,9 @@ use day0_core::storage::{custom_data_dir, env_data_dir_override};
 
 use crate::assets::APP_ICON_ASSET;
 use crate::palette::Day0Palette;
-use crate::ui::app::Day0App;
+use crate::ui::app::{DEFAULT_HOUR_HEIGHT, Day0App};
 use crate::ui::backup_sync::{format_relative_time, resolve_backups_dir_for_db};
+use crate::ui::conflict_sheet::{CONFLICT_AMBER, conflict_amber_text};
 use crate::ui::glass::{
     glass_capsule_shadows, glass_panel_shadows, render_glass_ambient_layer, render_glass_top_rim,
 };
@@ -27,7 +31,6 @@ use crate::ui::updater::UpdateStatus;
 const WIN_W: f32 = 592.0;
 const LABEL_COL_W: f32 = 114.0;
 const DAY_OPTIONS: [usize; 6] = [1, 3, 5, 7, 8, 14];
-const DAY_END_OPTIONS: [u8; 5] = [24, 25, 26, 27, 28];
 const GITHUB_REPO_URL: &str = "https://github.com/hoangmaituan882-hue/Day0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -153,6 +156,13 @@ impl Day0App {
                 } else {
                     0.0
                 };
+                let extra_conflict = if self.backup_cfg.server_enabled
+                    && self.backup_runtime.pending_conflict.is_some()
+                {
+                    74.0
+                } else {
+                    0.0
+                };
                 let extra_snaps = if self.backup_runtime.snapshots_open {
                     let rows = self.backup_runtime.local_snapshots.len().clamp(1, 5) as f32;
                     rows * 30.0 + 16.0
@@ -169,7 +179,7 @@ impl Day0App {
                 } else {
                     0.0
                 };
-                436.0 + extra_restore + extra_snaps + extra_server + extra_st
+                436.0 + extra_restore + extra_conflict + extra_snaps + extra_server + extra_st
             }
             SettingsTab::About => 430.0,
         };
@@ -305,13 +315,6 @@ impl Day0App {
                     window,
                     cx,
                 );
-                let density_slide = spring(
-                    "day0-prefs-density-slide",
-                    self.current_density_index() as f32,
-                    SPRING_CONTROL,
-                    window,
-                    cx,
-                );
                 let corners_slide = spring(
                     "day0-prefs-corners-slide",
                     if self.prefs.sharp_card_corners {
@@ -337,7 +340,6 @@ impl Day0App {
                 self.render_tab_appearance(
                     theme_slide,
                     ui_theme_slide,
-                    density_slide,
                     corners_slide,
                     card_time_slide,
                     pill_bg,
@@ -595,6 +597,8 @@ impl Day0App {
                                                 && self.updater.has_unskipped_update(
                                                     &self.prefs.skipped_update_version,
                                                 );
+                                            let has_conflict_dot = tab == SettingsTab::Data
+                                                && self.backup_runtime.pending_conflict.is_some();
                                             let fg = if selected {
                                                 accent
                                             } else {
@@ -636,6 +640,18 @@ impl Day0App {
                                                                     .h(px(6.5))
                                                                     .rounded(px(999.0))
                                                                     .bg(accent),
+                                                            )
+                                                        })
+                                                        .when(has_conflict_dot, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .top(px(-2.0))
+                                                                    .right(px(-3.0))
+                                                                    .w(px(6.5))
+                                                                    .h(px(6.5))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(rgb(CONFLICT_AMBER)),
                                                             )
                                                         }),
                                                 )
@@ -957,33 +973,53 @@ impl Day0App {
                 elapsed,
                 reduce,
                 pal,
-                h_flex()
-                    .gap_1()
-                    .flex_wrap()
-                    .children(DAY_END_OPTIONS.into_iter().map(|end_h| {
-                        let active = self.prefs.clamped_day_end_hour() == end_h;
-                        div()
-                            .id(("prefs-day-end", end_h as usize))
-                            .h(px(26.0))
-                            .px_2p5()
-                            .rounded(px(7.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .bg(if active { accent } else { pill_bg })
-                            .text_xs()
-                            .font_medium()
-                            .text_color(if active {
-                                gpui::white().into()
-                            } else {
-                                pal.text_primary
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_day_end_hour(end_h, cx);
-                            }))
-                            .child(UiText::day_end_option_label(lang, end_h))
-                    })),
+                {
+                    let cur_end_h = self.prefs.clamped_day_end_hour();
+                    let end_readout = if cur_end_h <= 24 {
+                        "24:00".to_string()
+                    } else {
+                        format!("+{}", cur_end_h - 24)
+                    };
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .gap_2p5()
+                        .child(
+                            Slider::new(&self.day_end_slider)
+                                .flex_1()
+                                .min_w_0()
+                                .max_w(px(236.0))
+                                .ticks(5)
+                                .accent(accent)
+                                .allow_unclipped_overlay(self.prefs_window_open)
+                                .format_value(|v| {
+                                    let h = v.round() as u8;
+                                    if h <= 24 {
+                                        "24:00".to_string()
+                                    } else {
+                                        format!("+{}", h - 24)
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .mt(px(1.5))
+                                .min_w(px(46.0))
+                                .h(px(22.0))
+                                .px_2()
+                                .rounded(px(6.5))
+                                .bg(pill_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(pal.text_secondary)
+                                .child(end_readout),
+                        )
+                },
             ))
             .child(self.pref_row(
                 txt.vm_grid_scroll_step,
@@ -1473,7 +1509,6 @@ impl Day0App {
         &self,
         theme_slide: f32,
         ui_theme_slide: f32,
-        density_slide: f32,
         corners_slide: f32,
         card_time_slide: f32,
         pill_bg: Hsla,
@@ -1489,7 +1524,7 @@ impl Day0App {
         let is_glass = self.is_glass();
         let g = pal.glass(dark);
         let ui_theme = self.prefs.ui_theme;
-        let density_idx = self.current_density_index();
+        let zoom_pct = (self.prefs.hour_height / DEFAULT_HOUR_HEIGHT * 100.0).round() as i32;
         let card_style = self.prefs.card_style;
         let preview_time_bottom = self.prefs.card_time_at_bottom;
         let preview_r = self.prefs.card_radius(5.0);
@@ -1624,53 +1659,47 @@ impl Day0App {
                 elapsed,
                 reduce,
                 pal,
-                div()
-                    .relative()
-                    .w(px(234.0))
-                    .h(px(28.0))
-                    .p(px(2.5))
-                    .rounded(px(9.0))
-                    .bg(pill_bg)
-                    .flex()
-                    .items_center()
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .gap_2p5()
+                    .child(
+                        Slider::new(&self.density_slider)
+                            .flex_1()
+                            .min_w_0()
+                            .max_w(px(236.0))
+                            .ticks(5)
+                            .accent(accent)
+                            .allow_unclipped_overlay(self.prefs_window_open)
+                            .leading_icon(IconName::Minus)
+                            .trailing_icon(IconName::Plus)
+                            .format_value(|v| {
+                                let pct = (v / DEFAULT_HOUR_HEIGHT * 100.0).round() as i32;
+                                format!("{pct}%")
+                            }),
+                    )
                     .child(
                         div()
-                            .absolute()
-                            .top(px(2.5))
-                            .bottom(px(2.5))
-                            .left(px(2.5 + density_slide.clamp(0.0, 2.0) * 76.33))
-                            .w(px(76.33))
-                            .rounded(px(7.0))
-                            .bg(thumb_bg)
-                            .shadow_xs(),
-                    )
-                    .children(
-                        [txt.pref_compact, txt.pref_standard, txt.pref_spacious]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(idx, label)| {
-                                let active = density_idx == idx;
-                                div()
-                                    .id(("prefs-dens", idx))
-                                    .relative()
-                                    .flex_1()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(if active {
-                                        pal.text_primary
-                                    } else {
-                                        pal.text_secondary
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.set_density_preset(idx, window, cx);
-                                    }))
-                                    .child(label)
-                            }),
+                            .id("prefs-density-readout")
+                            .mt(px(1.5))
+                            .min_w(px(46.0))
+                            .h(px(22.0))
+                            .px_2()
+                            .rounded(px(6.5))
+                            .bg(pill_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(pal.text_secondary)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_density_preset(1, window, cx);
+                            }))
+                            .child(format!("{zoom_pct}%")),
                     ),
             ))
             // 卡片样式：三微型可视化预览卡（柔和 / 色块 / 混合）
@@ -3575,6 +3604,175 @@ impl Day0App {
                             .text_size(px(11.0))
                             .text_color(if is_err { pal.now_red } else { pal.text_muted })
                             .child(msg),
+                    )
+                })
+                .when_some(self.backup_runtime.pending_conflict.as_ref(), |c, conflict| {
+                    let amber: Hsla = rgb(CONFLICT_AMBER).into();
+                    let amber_text = conflict_amber_text(dark);
+                    let emerald: Hsla = if dark {
+                        rgb(0x34D399).into()
+                    } else {
+                        rgb(0x16A34A).into()
+                    };
+                    let raw_dev = conflict.diff.remote_device.trim();
+                    let dev_name = if raw_dev.is_empty() {
+                        let env_dev = conflict.envelope.device_name.trim();
+                        if env_dev.is_empty() {
+                            txt.conflict_remote_fallback.to_string()
+                        } else {
+                            env_dev.to_string()
+                        }
+                    } else {
+                        raw_dev.to_string()
+                    };
+                    let conflicts_count = conflict.diff.summary.conflicts_count;
+                    let is_rollback_badge =
+                        conflicts_count == 0 && conflict.diff.remote_rolled_back;
+                    let added_total =
+                        conflict.diff.summary.local_added + conflict.diff.summary.remote_added;
+
+                    c.child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .p_2p5()
+                            .rounded(px(10.0))
+                            .bg(pill_bg)
+                            .border_1()
+                            .border_color(amber.alpha(if dark { 0.34 } else { 0.28 }))
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded(px(999.0))
+                                                    .flex_shrink_0()
+                                                    .bg(amber),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(pal.text_primary)
+                                                    .child(txt.conflict_title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(11.0))
+                                                    .text_color(pal.text_secondary)
+                                                    .child(dev_name),
+                                            ),
+                                    )
+                                    .when(
+                                        conflicts_count > 0
+                                            || is_rollback_badge
+                                            || added_total > 0,
+                                        |col| {
+                                            col.child(
+                                                h_flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when(conflicts_count > 0, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py(px(1.5))
+                                                                .rounded(px(999.0))
+                                                                .bg(amber.alpha(if dark {
+                                                                    0.22
+                                                                } else {
+                                                                    0.14
+                                                                }))
+                                                                .text_size(px(10.5))
+                                                                .font_medium()
+                                                                .text_color(amber_text)
+                                                                .child(
+                                                                    UiText::conflict_count_badge(
+                                                                        lang,
+                                                                        conflicts_count,
+                                                                    ),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .when(is_rollback_badge, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py(px(1.5))
+                                                                .rounded(px(999.0))
+                                                                .bg(amber.alpha(if dark {
+                                                                    0.22
+                                                                } else {
+                                                                    0.14
+                                                                }))
+                                                                .text_size(px(10.5))
+                                                                .font_medium()
+                                                                .text_color(amber_text)
+                                                                .child(txt.conflict_badge_rollback),
+                                                        )
+                                                    })
+                                                    .when(added_total > 0, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py(px(1.5))
+                                                                .rounded(px(999.0))
+                                                                .bg(emerald.alpha(if dark {
+                                                                    0.18
+                                                                } else {
+                                                                    0.12
+                                                                }))
+                                                                .text_size(px(10.5))
+                                                                .font_medium()
+                                                                .text_color(emerald)
+                                                                .child(
+                                                                    UiText::conflict_added_badge(
+                                                                        lang,
+                                                                        added_total,
+                                                                    ),
+                                                                ),
+                                                        )
+                                                    }),
+                                            )
+                                        },
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("prefs-backup-open-conflict-sheet")
+                                    .flex_shrink_0()
+                                    .h(px(26.0))
+                                    .px_3()
+                                    .rounded(px(7.0))
+                                    .bg(accent)
+                                    .hover(|s| s.opacity(0.9))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(gpui::white())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_conflict_sheet(window, cx);
+                                    }))
+                                    .child(txt.conflict_resolve_btn),
+                            ),
                     )
                 })
             });

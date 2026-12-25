@@ -432,9 +432,11 @@ impl Day0App {
                     .border_color(divider_col)
                     .items_center()
                     .justify_between()
-                    .child(
+                    .child({
+                        let has_conflict_dot = self.backup_runtime.pending_conflict.is_some();
                         div()
                             .id("sidebar-bottom-settings")
+                            .relative()
                             .w(px(26.0))
                             .h(px(26.0))
                             .rounded(px(7.0))
@@ -450,8 +452,20 @@ impl Day0App {
                                 Icon::new(IconName::Settings)
                                     .size(px(14.5))
                                     .text_color(pal.text_secondary),
-                            ),
-                    )
+                            )
+                            .when(has_conflict_dot, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(2.0))
+                                        .right(px(2.0))
+                                        .w(px(6.5))
+                                        .h(px(6.5))
+                                        .rounded(px(999.0))
+                                        .bg(gpui::rgb(crate::ui::conflict_sheet::CONFLICT_AMBER)),
+                                )
+                            })
+                    })
                     .child(
                         div()
                             .id("sidebar-view-menu-btn")

@@ -33,3 +33,11 @@ opt-level = 3
 lto = "thin"
 codegen-units = 8
 strip = true
+
+# 移动端动态库极致瘦身 Profile（保留 unwind 保障 FFI catch_unwind 安全，显著压缩 .text 体积）
+[profile.release-mobile]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true

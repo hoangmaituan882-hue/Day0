@@ -1,16 +1,23 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use chrono::{Duration, Local, NaiveDate};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::backup::{BackupConfig, BackupEnvelope, RestoreMode};
+use crate::backup::{BackupConfig, BackupEnvelope, RestoreMode, compute_screen_time_checksum};
 use crate::google_cal::GoogleCalendarConfig;
 use crate::icloud_cal::ICloudCalendarConfig;
 use crate::model::{AppPrefs, CalendarColor, CalendarEvent, PrepKind, Recurrence, TodoItem};
+use crate::screen_time_sync::{
+    ScreenTimeSyncSnapshot, StoredScreenTimeDay, StoredScreenTimeMeta, SyncBlock, SyncDayDetail,
+    SyncDaySummary, SyncMoment, merge_screen_time_snapshots, validate_sync_snapshot,
+};
+use crate::sync_diff::SyncBaseSnapshot;
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 const MAX_WRITE_BATCH: usize = 64;
 
 const UPSERT_EVENT_SQL: &str = "INSERT OR REPLACE INTO events
@@ -34,6 +41,9 @@ enum DbWrite {
         key: &'static str,
         json: String,
     },
+    DeleteKv {
+        key: &'static str,
+    },
 }
 
 enum DbCmd {
@@ -54,6 +64,25 @@ enum DbCmd {
         target_db: PathBuf,
         reply: mpsc::SyncSender<Result<(), String>>,
     },
+    LoadScreenTimeMeta(mpsc::SyncSender<Option<StoredScreenTimeMeta>>),
+    LoadScreenTimeDays {
+        start: NaiveDate,
+        end: NaiveDate,
+        reply: mpsc::SyncSender<Vec<StoredScreenTimeDay>>,
+    },
+    LoadScreenTimeSummaries {
+        start: NaiveDate,
+        end: NaiveDate,
+        reply: mpsc::SyncSender<Vec<SyncDaySummary>>,
+    },
+    LoadScreenTimeSnapshot(mpsc::SyncSender<Option<(ScreenTimeSyncSnapshot, String)>>),
+    SaveScreenTimeSnapshot {
+        snapshot: Box<ScreenTimeSyncSnapshot>,
+        checksum: String,
+        mode: RestoreMode,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    ClearScreenTime(mpsc::SyncSender<Result<(), String>>),
     Flush(mpsc::SyncSender<()>),
 }
 
@@ -165,11 +194,34 @@ impl Day0Store {
             add_column_if_missing(&conn, "ALTER TABLE events ADD COLUMN external_id TEXT")?;
 
             conn.execute_batch(
-                "CREATE INDEX IF NOT EXISTS idx_events_dates ON events(start_date, end_date);
+                "CREATE TABLE IF NOT EXISTS screen_time_meta (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     schema_version INTEGER NOT NULL,
+                     exported_at TEXT NOT NULL,
+                     source_device TEXT NOT NULL,
+                     checksum TEXT NOT NULL,
+                     categories_json TEXT NOT NULL,
+                     apps_json TEXT NOT NULL,
+                     threads_json TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS screen_time_days (
+                     date TEXT PRIMARY KEY,
+                     total_sec INTEGER NOT NULL,
+                     first_min INTEGER,
+                     last_min INTEGER,
+                     categories_json TEXT NOT NULL,
+                     blocks_json TEXT NOT NULL DEFAULT '[]',
+                     moments_json TEXT NOT NULL DEFAULT '[]',
+                     away_gaps_json TEXT NOT NULL DEFAULT '[]',
+                     has_detail INTEGER NOT NULL DEFAULT 0,
+                     source_exported_at TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_events_dates ON events(start_date, end_date);
                  CREATE INDEX IF NOT EXISTS idx_events_external ON events(external_source, external_id);
                  CREATE INDEX IF NOT EXISTS idx_events_todo ON events(todo_id);
                  CREATE INDEX IF NOT EXISTS idx_todos_order ON todos(completed, priority DESC, created_at_ms DESC);
-                 PRAGMA user_version = 8;",
+                 CREATE INDEX IF NOT EXISTS idx_st_days_detail ON screen_time_days(has_detail, date);
+                 PRAGMA user_version = 9;",
             )
             .map_err(|e| format!("初始化索引与版本失败：{e}"))?;
         }
@@ -261,6 +313,18 @@ impl Day0Store {
     }
 
     fn load_kv_json<T: serde::de::DeserializeOwned + Default>(&self, key: &'static str) -> T {
+        self.load_kv_raw(key)
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_kv_json<T: serde::Serialize>(&self, key: &'static str, value: &T) {
+        if let Ok(json) = serde_json::to_string(value) {
+            self.save_kv_raw(key, json);
+        }
+    }
+
+    pub fn load_kv_raw(&self, key: &'static str) -> Option<String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self
             .send_cmd(DbCmd::LoadKv {
@@ -269,17 +333,17 @@ impl Day0Store {
             })
             .is_err()
         {
-            return T::default();
+            return None;
         }
-        let raw = reply_rx.recv().ok().flatten();
-        raw.and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        reply_rx.recv().ok().flatten()
     }
 
-    fn save_kv_json<T: serde::Serialize>(&self, key: &'static str, value: &T) {
-        if let Ok(json) = serde_json::to_string(value) {
-            let _ = self.send_write(DbWrite::SaveKv { key, json });
-        }
+    pub fn save_kv_raw(&self, key: &'static str, json: String) {
+        let _ = self.send_write(DbWrite::SaveKv { key, json });
+    }
+
+    pub fn delete_kv_raw(&self, key: &'static str) {
+        let _ = self.send_write(DbWrite::DeleteKv { key });
     }
 
     pub fn load_prefs(&self) -> AppPrefs {
@@ -314,6 +378,19 @@ impl Day0Store {
         self.save_kv_json("backup_cfg", cfg);
     }
 
+    pub fn load_sync_base(&self) -> Option<SyncBaseSnapshot> {
+        self.load_kv_raw("backup_sync_base")
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn save_sync_base(&self, base: &SyncBaseSnapshot) {
+        self.save_kv_json("backup_sync_base", base);
+    }
+
+    pub fn clear_sync_base(&self) {
+        self.delete_kv_raw("backup_sync_base");
+    }
+
     /// 以单事务原子恢复 `.day0backup` 快照（支持 `Merge` 合并与 `Replace` 整库回滚），
     /// 绝不触碰本机的 Google/iCloud/Backup 服务器凭据配置。
     pub fn apply_backup_restore(
@@ -343,21 +420,115 @@ impl Day0Store {
             .recv()
             .map_err(|_| "数据库写入线程响应中断".to_string())?
     }
+
+    pub fn load_screen_time_meta(&self) -> Option<StoredScreenTimeMeta> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .send_cmd(DbCmd::LoadScreenTimeMeta(reply_tx))
+            .is_err()
+        {
+            return None;
+        }
+        reply_rx.recv().ok().flatten()
+    }
+
+    pub fn load_screen_time_days(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Vec<StoredScreenTimeDay> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .send_cmd(DbCmd::LoadScreenTimeDays {
+                start,
+                end,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        reply_rx.recv().unwrap_or_default()
+    }
+
+    pub fn load_screen_time_summaries(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Vec<SyncDaySummary> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .send_cmd(DbCmd::LoadScreenTimeSummaries {
+                start,
+                end,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        reply_rx.recv().unwrap_or_default()
+    }
+
+    pub fn load_screen_time_snapshot(&self) -> Option<(ScreenTimeSyncSnapshot, String)> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .send_cmd(DbCmd::LoadScreenTimeSnapshot(reply_tx))
+            .is_err()
+        {
+            return None;
+        }
+        reply_rx.recv().ok().flatten()
+    }
+
+    pub fn save_screen_time_snapshot(
+        &self,
+        snapshot: &ScreenTimeSyncSnapshot,
+        checksum: &str,
+        mode: RestoreMode,
+    ) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCmd::SaveScreenTimeSnapshot {
+            snapshot: Box::new(snapshot.clone()),
+            checksum: checksum.to_string(),
+            mode,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| "数据库写入线程响应中断".to_string())?
+    }
+
+    pub fn clear_screen_time(&self) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCmd::ClearScreenTime(reply_tx))?;
+        reply_rx
+            .recv()
+            .map_err(|_| "数据库写入线程响应中断".to_string())?
+    }
 }
 
 fn push_coalesced_write(batch: &mut Vec<DbWrite>, write: DbWrite) {
-    if let DbWrite::SaveKv { key, json } = write {
-        if let Some(DbWrite::SaveKv { json: existing, .. }) = batch
-            .iter_mut()
-            .rev()
-            .find(|w| matches!(w, DbWrite::SaveKv { key: k, .. } if *k == key))
-        {
-            *existing = json;
-            return;
+    match write {
+        DbWrite::SaveKv { key, json } => {
+            batch.retain(|w| {
+                !matches!(
+                    w,
+                    DbWrite::SaveKv { key: k, .. } | DbWrite::DeleteKv { key: k } if *k == key
+                )
+            });
+            batch.push(DbWrite::SaveKv { key, json });
         }
-        batch.push(DbWrite::SaveKv { key, json });
-    } else {
-        batch.push(write);
+        DbWrite::DeleteKv { key } => {
+            batch.retain(|w| {
+                !matches!(
+                    w,
+                    DbWrite::SaveKv { key: k, .. } | DbWrite::DeleteKv { key: k } if *k == key
+                )
+            });
+            batch.push(DbWrite::DeleteKv { key });
+        }
+        other => batch.push(other),
     }
 }
 
@@ -408,6 +579,7 @@ fn exec_write_batch(conn: &mut Connection, batch: &mut Vec<DbWrite>) {
             DbWrite::UpsertTodo(todo) => exec_upsert_todo(&tx, &todo),
             DbWrite::DeleteTodo(id) => exec_delete_todo(&tx, &id),
             DbWrite::SaveKv { key, json } => exec_save_kv(&tx, key, &json),
+            DbWrite::DeleteKv { key } => exec_delete_kv(&tx, key),
         };
         if res.is_err() {
             return;
@@ -436,6 +608,34 @@ fn exec_non_write_cmd(conn: &mut Connection, cmd: DbCmd) {
         }
         DbCmd::ExportSnapshot { target_db, reply } => {
             let _ = reply.send(exec_export_sqlite_snapshot(conn, &target_db));
+        }
+        DbCmd::LoadScreenTimeMeta(reply) => {
+            let _ = reply.send(exec_load_screen_time_meta(conn));
+        }
+        DbCmd::LoadScreenTimeDays { start, end, reply } => {
+            let _ = reply.send(exec_load_screen_time_days(conn, start, end));
+        }
+        DbCmd::LoadScreenTimeSummaries { start, end, reply } => {
+            let _ = reply.send(exec_load_screen_time_summaries(conn, start, end));
+        }
+        DbCmd::LoadScreenTimeSnapshot(reply) => {
+            let _ = reply.send(exec_load_screen_time_snapshot(conn));
+        }
+        DbCmd::SaveScreenTimeSnapshot {
+            snapshot,
+            checksum,
+            mode,
+            reply,
+        } => {
+            let _ = reply.send(exec_save_screen_time_snapshot(
+                conn,
+                &snapshot,
+                &checksum,
+                mode,
+            ));
+        }
+        DbCmd::ClearScreenTime(reply) => {
+            let _ = reply.send(exec_clear_screen_time(conn));
         }
         DbCmd::Flush(reply) => {
             let _ = reply.send(());
@@ -836,6 +1036,15 @@ fn exec_save_kv(conn: &Connection, key: &str, json: &str) -> Result<(), String> 
     Ok(())
 }
 
+fn exec_delete_kv(conn: &Connection, key: &str) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare_cached("DELETE FROM kv WHERE k = ?1")
+        .map_err(|e| format!("删除配置失败：{e}"))?;
+    stmt.execute(params![key])
+        .map_err(|e| format!("删除配置失败：{e}"))?;
+    Ok(())
+}
+
 fn exec_apply_backup_restore(
     conn: &mut Connection,
     env: &BackupEnvelope,
@@ -908,37 +1117,486 @@ fn exec_apply_backup_restore(
     }
 
     if mode == RestoreMode::Replace {
-        // 保留本机专属的 ClipFlow 数据目录，不被跨机脱敏快照清空
-        let existing_clipflow_dir = tx
+        // 保留本机专属的 ClipFlow 数据目录及未知扩展键，不被跨机脱敏快照清空
+        let existing_raw = tx
             .query_row("SELECT v FROM kv WHERE k = 'prefs'", [], |r| {
                 r.get::<_, String>(0)
             })
-            .ok()
-            .and_then(|raw| serde_json::from_str::<AppPrefs>(&raw).ok())
+            .ok();
+        let existing_clipflow_dir = existing_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<AppPrefs>(raw).ok())
             .and_then(|p| p.clipflow_data_dir);
+        let existing_obj = existing_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| v.as_object().cloned());
         let mut restored_prefs = env.data.prefs.clone();
         if restored_prefs.clipflow_data_dir.is_none() {
             restored_prefs.clipflow_data_dir = existing_clipflow_dir;
         }
-        if let Ok(json) = serde_json::to_string(&restored_prefs) {
-            tx.execute(
-                "INSERT OR REPLACE INTO kv (k, v) VALUES ('prefs', ?1)",
-                params![json],
-            )
-            .map_err(|e| format!("恢复偏好失败：{e}"))?;
+        if let Ok(mut restored_val) = serde_json::to_value(&restored_prefs) {
+            if let (Some(dst_map), Some(src_map)) = (restored_val.as_object_mut(), existing_obj) {
+                for (k, v) in src_map {
+                    if !dst_map.contains_key(&k) {
+                        dst_map.insert(k, v);
+                    }
+                }
+            }
+            if let Ok(json) = serde_json::to_string(&restored_val) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO kv (k, v) VALUES ('prefs', ?1)",
+                    params![json],
+                )
+                .map_err(|e| format!("恢复偏好失败：{e}"))?;
+            }
         }
+    }
+
+    if let Some(ref incoming_st) = env.screen_time {
+        let checksum_hint = env.screen_time_checksum.as_deref().unwrap_or("");
+        exec_save_screen_time_in_tx(&tx, incoming_st, checksum_hint, mode)?;
     }
 
     tx.commit().map_err(|e| format!("提交恢复事务失败：{e}"))?;
     Ok((ev_count, td_count))
 }
 
-fn exec_export_sqlite_snapshot(conn: &Connection, target_db: &Path) -> Result<(), String> {
-    if let Some(parent) = target_db.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+fn exec_load_screen_time_meta(conn: &Connection) -> Option<StoredScreenTimeMeta> {
+    let row = conn
+        .query_row(
+            "SELECT schema_version, exported_at, source_device, checksum, categories_json, apps_json, threads_json
+             FROM screen_time_meta WHERE id = 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .optional()
+        .ok()??;
+
+    let (schema_version, exported_at, source_device, checksum, cats_json, apps_json, ths_json) =
+        row;
+    let categories = serde_json::from_str(&cats_json).unwrap_or_default();
+    let apps = serde_json::from_str(&apps_json).unwrap_or_default();
+    let threads = serde_json::from_str(&ths_json).unwrap_or_default();
+
+    let (total_days, detail_days, earliest_s, latest_s, latest_detail_s): (
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT COUNT(1),
+                    COALESCE(SUM(CASE WHEN has_detail != 0 THEN 1 ELSE 0 END), 0),
+                    MIN(date),
+                    MAX(date),
+                    MAX(CASE WHEN has_detail != 0 THEN date ELSE NULL END)
+             FROM screen_time_days",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap_or((0, 0, None, None, None));
+
+    let parse_d = |opt: Option<String>| {
+        opt.as_deref()
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+    };
+
+    Some(StoredScreenTimeMeta {
+        schema_version,
+        exported_at,
+        source_device,
+        checksum,
+        categories,
+        apps,
+        threads,
+        total_days: total_days.max(0) as usize,
+        detail_days: detail_days.max(0) as usize,
+        earliest_date: parse_d(earliest_s),
+        latest_date: parse_d(latest_s),
+        latest_detail_date: parse_d(latest_detail_s),
+    })
+}
+
+fn exec_load_screen_time_days(
+    conn: &Connection,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Vec<StoredScreenTimeDay> {
+    let start_s = start.format("%Y-%m-%d").to_string();
+    let end_s = end.format("%Y-%m-%d").to_string();
+    let mut stmt = match conn.prepare_cached(
+        "SELECT date, total_sec, first_min, last_min, categories_json, blocks_json, moments_json, away_gaps_json, has_detail, source_exported_at
+         FROM screen_time_days
+         WHERE date >= ?1 AND date <= ?2
+         ORDER BY date ASC",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let rows = match stmt.query_map(params![start_s, end_s], |r| {
+        let d_s: String = r.get(0)?;
+        let total_sec: i64 = r.get(1)?;
+        let first_min: Option<i64> = r.get(2)?;
+        let last_min: Option<i64> = r.get(3)?;
+        let cats_s: String = r.get(4)?;
+        let blocks_s: String = r.get(5)?;
+        let moments_s: String = r.get(6)?;
+        let gaps_s: String = r.get(7)?;
+        let has_detail: i64 = r.get(8)?;
+        let source_exported_at: String = r.get(9)?;
+        Ok((
+            d_s,
+            total_sec,
+            first_min,
+            last_min,
+            cats_s,
+            blocks_s,
+            moments_s,
+            gaps_s,
+            has_detail,
+            source_exported_at,
+        ))
+    }) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    for item in rows.flatten() {
+        let Ok(date) = NaiveDate::parse_from_str(&item.0, "%Y-%m-%d") else {
+            continue;
+        };
+        let categories: Vec<(u16, u32)> = serde_json::from_str(&item.4).unwrap_or_default();
+        let blocks: Vec<SyncBlock> = serde_json::from_str(&item.5).unwrap_or_default();
+        let moments: Vec<SyncMoment> = serde_json::from_str(&item.6).unwrap_or_default();
+        let away_gaps: Vec<(u16, u16, u32)> = serde_json::from_str(&item.7).unwrap_or_default();
+        out.push(StoredScreenTimeDay {
+            date,
+            total_sec: item.1.clamp(0, u32::MAX as i64) as u32,
+            first_min: item.2.map(|v| v.clamp(0, 1440) as u16),
+            last_min: item.3.map(|v| v.clamp(0, 1440) as u16),
+            categories,
+            blocks,
+            moments,
+            away_gaps,
+            has_detail: item.8 != 0,
+            source_exported_at: item.9,
+        });
+    }
+    out
+}
+
+fn exec_load_screen_time_summaries(
+    conn: &Connection,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Vec<SyncDaySummary> {
+    let start_s = start.format("%Y-%m-%d").to_string();
+    let end_s = end.format("%Y-%m-%d").to_string();
+    let mut stmt = match conn.prepare_cached(
+        "SELECT date, total_sec, categories_json
+         FROM screen_time_days
+         WHERE date >= ?1 AND date <= ?2
+         ORDER BY date ASC",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let rows = match stmt.query_map(params![start_s, end_s], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    }) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for (d_s, total_sec, cats_s) in rows.flatten() {
+        let Ok(d) = NaiveDate::parse_from_str(&d_s, "%Y-%m-%d") else {
+            continue;
+        };
+        let cats: Vec<(u16, u32)> = serde_json::from_str(&cats_s).unwrap_or_default();
+        out.push(SyncDaySummary {
+            d,
+            sec: total_sec.clamp(0, u32::MAX as i64) as u32,
+            cats,
+        });
+    }
+    out
+}
+
+fn exec_load_screen_time_snapshot(conn: &Connection) -> Option<(ScreenTimeSyncSnapshot, String)> {
+    let meta = exec_load_screen_time_meta(conn)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT date, total_sec, first_min, last_min, categories_json, blocks_json, moments_json, away_gaps_json, has_detail
+             FROM screen_time_days
+             ORDER BY date ASC",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
+            ))
+        })
+        .ok()?;
+
+    let mut summaries = Vec::new();
+    let mut days = Vec::new();
+    for item in rows.flatten() {
+        let Ok(d) = NaiveDate::parse_from_str(&item.0, "%Y-%m-%d") else {
+            continue;
+        };
+        let sec = item.1.clamp(0, u32::MAX as i64) as u32;
+        let cats: Vec<(u16, u32)> = serde_json::from_str(&item.4).unwrap_or_default();
+        summaries.push(SyncDaySummary {
+            d,
+            sec,
+            cats: cats.clone(),
+        });
+        if item.8 != 0 {
+            let blocks: Vec<SyncBlock> = serde_json::from_str(&item.5).unwrap_or_default();
+            let moments: Vec<SyncMoment> = serde_json::from_str(&item.6).unwrap_or_default();
+            let gaps: Vec<(u16, u16, u32)> = serde_json::from_str(&item.7).unwrap_or_default();
+            days.push(SyncDayDetail {
+                d,
+                sec,
+                first_m: item.2.map(|v| v.clamp(0, 1440) as u16),
+                last_m: item.3.map(|v| v.clamp(0, 1440) as u16),
+                cats,
+                gaps,
+                blocks,
+                moments,
+            });
         }
     }
+
+    let checksum = meta.checksum;
+    let snapshot = ScreenTimeSyncSnapshot {
+        schema_version: meta.schema_version,
+        exported_at: meta.exported_at,
+        source_device: meta.source_device,
+        categories: meta.categories,
+        apps: meta.apps,
+        threads: meta.threads,
+        summaries,
+        days,
+    };
+    Some((snapshot, checksum))
+}
+
+fn exec_save_screen_time_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    incoming: &ScreenTimeSyncSnapshot,
+    checksum_hint: &str,
+    mode: RestoreMode,
+) -> Result<(), String> {
+    validate_sync_snapshot(incoming)?;
+
+    let (final_snap, final_checksum): (Cow<'_, ScreenTimeSyncSnapshot>, String) = match mode {
+        RestoreMode::Merge => {
+            if let Some((existing, _)) = exec_load_screen_time_snapshot(tx) {
+                let merged = merge_screen_time_snapshots(&existing, incoming);
+                validate_sync_snapshot(&merged)?;
+                let cs = compute_screen_time_checksum(&merged)?;
+                (Cow::Owned(merged), cs)
+            } else {
+                let cs = if checksum_hint.trim().is_empty() {
+                    compute_screen_time_checksum(incoming)?
+                } else {
+                    checksum_hint.trim().to_string()
+                };
+                (Cow::Borrowed(incoming), cs)
+            }
+        }
+        RestoreMode::Replace => {
+            let cs = if checksum_hint.trim().is_empty() {
+                compute_screen_time_checksum(incoming)?
+            } else {
+                checksum_hint.trim().to_string()
+            };
+            (Cow::Borrowed(incoming), cs)
+        }
+    };
+
+    let cats_json = serde_json::to_string(&final_snap.categories)
+        .map_err(|e| format!("序列化屏幕时间分类词典失败：{e}"))?;
+    let apps_json = serde_json::to_string(&final_snap.apps)
+        .map_err(|e| format!("序列化屏幕时间应用词典失败：{e}"))?;
+    let threads_json = serde_json::to_string(&final_snap.threads)
+        .map_err(|e| format!("序列化屏幕时间主题词典失败：{e}"))?;
+
+    tx.execute("DELETE FROM screen_time_meta", [])
+        .map_err(|e| format!("清空屏幕时间元数据失败：{e}"))?;
+    tx.execute("DELETE FROM screen_time_days", [])
+        .map_err(|e| format!("清空屏幕时间日数据失败：{e}"))?;
+
+    tx.execute(
+        "INSERT INTO screen_time_meta
+         (id, schema_version, exported_at, source_device, checksum, categories_json, apps_json, threads_json)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            final_snap.schema_version,
+            final_snap.exported_at,
+            final_snap.source_device,
+            final_checksum,
+            cats_json,
+            apps_json,
+            threads_json,
+        ],
+    )
+    .map_err(|e| format!("写入屏幕时间元数据失败：{e}"))?;
+
+    struct DayRow<'a> {
+        total_sec: u32,
+        first_min: Option<u16>,
+        last_min: Option<u16>,
+        cats: &'a [(u16, u32)],
+        blocks: &'a [SyncBlock],
+        moments: &'a [SyncMoment],
+        gaps: &'a [(u16, u16, u32)],
+        has_detail: bool,
+    }
+
+    let mut rows: BTreeMap<NaiveDate, DayRow<'_>> = BTreeMap::new();
+    for s in &final_snap.summaries {
+        rows.insert(
+            s.d,
+            DayRow {
+                total_sec: s.sec,
+                first_min: None,
+                last_min: None,
+                cats: &s.cats,
+                blocks: &[],
+                moments: &[],
+                gaps: &[],
+                has_detail: false,
+            },
+        );
+    }
+    for d in &final_snap.days {
+        if let Some(existing) = rows.get_mut(&d.d) {
+            if existing.total_sec == 0 {
+                existing.total_sec = d.sec;
+            }
+            if existing.cats.is_empty() && !d.cats.is_empty() {
+                existing.cats = &d.cats;
+            }
+            existing.first_min = d.first_m;
+            existing.last_min = d.last_m;
+            existing.blocks = &d.blocks;
+            existing.moments = &d.moments;
+            existing.gaps = &d.gaps;
+            existing.has_detail = true;
+        } else {
+            rows.insert(
+                d.d,
+                DayRow {
+                    total_sec: d.sec,
+                    first_min: d.first_m,
+                    last_min: d.last_m,
+                    cats: &d.cats,
+                    blocks: &d.blocks,
+                    moments: &d.moments,
+                    gaps: &d.gaps,
+                    has_detail: true,
+                },
+            );
+        }
+    }
+
+    let mut stmt = tx
+        .prepare_cached(
+            "INSERT INTO screen_time_days
+             (date, total_sec, first_min, last_min, categories_json, blocks_json, moments_json, away_gaps_json, has_detail, source_exported_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .map_err(|e| format!("预编译写入屏幕时间日数据失败：{e}"))?;
+
+    for (date, row) in rows {
+        let d_cats_json = serde_json::to_string(row.cats)
+            .map_err(|e| format!("序列化单日分类失败：{e}"))?;
+        let d_blocks_json = serde_json::to_string(row.blocks)
+            .map_err(|e| format!("序列化单日分桶失败：{e}"))?;
+        let d_moments_json = serde_json::to_string(row.moments)
+            .map_err(|e| format!("序列化单日时刻失败：{e}"))?;
+        let d_gaps_json = serde_json::to_string(row.gaps)
+            .map_err(|e| format!("序列化单日离开段失败：{e}"))?;
+        stmt.execute(params![
+            date.format("%Y-%m-%d").to_string(),
+            i64::from(row.total_sec),
+            row.first_min.map(i64::from),
+            row.last_min.map(i64::from),
+            d_cats_json,
+            d_blocks_json,
+            d_moments_json,
+            d_gaps_json,
+            i64::from(row.has_detail),
+            final_snap.exported_at,
+        ])
+        .map_err(|e| format!("写入屏幕时间日数据失败：{e}"))?;
+    }
+
+    Ok(())
+}
+
+fn exec_save_screen_time_snapshot(
+    conn: &mut Connection,
+    snapshot: &ScreenTimeSyncSnapshot,
+    checksum: &str,
+    mode: RestoreMode,
+) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("开启屏幕时间写入事务失败：{e}"))?;
+    exec_save_screen_time_in_tx(&tx, snapshot, checksum, mode)?;
+    tx.commit()
+        .map_err(|e| format!("提交屏幕时间写入事务失败：{e}"))?;
+    Ok(())
+}
+
+fn exec_clear_screen_time(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("开启清空屏幕时间事务失败：{e}"))?;
+    tx.execute("DELETE FROM screen_time_meta", [])
+        .map_err(|e| format!("清空屏幕时间元数据失败：{e}"))?;
+    tx.execute("DELETE FROM screen_time_days", [])
+        .map_err(|e| format!("清空屏幕时间日数据失败：{e}"))?;
+    tx.commit()
+        .map_err(|e| format!("提交清空屏幕时间事务失败：{e}"))?;
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+    Ok(())
+}
+
+fn exec_export_sqlite_snapshot(conn: &Connection, target_db: &Path) -> Result<(), String> {
+    if let Some(parent) = target_db.parent()
+        && !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+        }
     let fname = target_db
         .file_name()
         .and_then(|n| n.to_str())
@@ -967,13 +1625,11 @@ struct StoragePathPointer {
 
 /// 返回引导指针文件 `storage_path.json` 的固定路径（用于记住用户自定义的本地数据目录）。
 fn bootstrap_pointer_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.join("portable").is_file() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+            && dir.join("portable").is_file() {
                 return dir.join("storage_path.json");
             }
-        }
-    }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return PathBuf::from(appdata).join("Day0").join("storage_path.json");
     }
@@ -982,13 +1638,11 @@ fn bootstrap_pointer_path() -> PathBuf {
 
 /// 返回默认数据目录（不含环境变量与自定义目录覆写）。
 pub fn default_data_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.join("portable").is_file() || dir.join("day0.db").is_file() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+            && (dir.join("portable").is_file() || dir.join("day0.db").is_file()) {
                 return dir.to_path_buf();
             }
-        }
-    }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return PathBuf::from(appdata).join("Day0");
     }
@@ -1046,12 +1700,11 @@ pub fn set_custom_data_dir(dir: Option<&Path>) -> Result<(), String> {
                 return Err("无效的数据目录路径".to_string());
             }
             std::fs::create_dir_all(d).map_err(|e| format!("无法访问目标目录：{e}"))?;
-            if let Some(parent) = ptr_path.parent() {
-                if !parent.as_os_str().is_empty() {
+            if let Some(parent) = ptr_path.parent()
+                && !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| format!("创建配置目录失败：{e}"))?;
                 }
-            }
             let json = serde_json::to_string_pretty(&StoragePathPointer { data_dir: trimmed })
                 .map_err(|e| format!("编码目录配置失败：{e}"))?;
             let tmp = ptr_path.with_extension("json.tmp");
@@ -1398,6 +2051,498 @@ mod tests {
             .load_events()
             .iter()
             .any(|e| e.id == "fifo-3" && e.title == "persisted-on-drop"));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v8_to_v9_migration_and_screen_time_restore_queries_clear() {
+        use crate::backup::{build_backup_envelope, build_backup_envelope_with_screen_time};
+        use crate::screen_time_sync::{
+            SyncAppEntry, SyncBlock, SyncBlockApp, SyncCategoryEntry, SyncThreadEntry,
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|t| t.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "day0_test_v9_st_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("day0.db");
+
+        // 1. 先手工构建 Schema v8 数据库（无 screen_time_meta / screen_time_days）
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE events (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     notes TEXT NOT NULL DEFAULT '',
+                     start_date TEXT NOT NULL,
+                     end_date TEXT NOT NULL,
+                     all_day INTEGER NOT NULL DEFAULT 0,
+                     start_min INTEGER NOT NULL DEFAULT 540,
+                     end_min INTEGER NOT NULL DEFAULT 600,
+                     color TEXT NOT NULL DEFAULT 'mint',
+                     recurrence TEXT NOT NULL DEFAULT 'none',
+                     todo_id TEXT,
+                     completed INTEGER NOT NULL DEFAULT 0,
+                     secondary INTEGER NOT NULL DEFAULT 0,
+                     icon TEXT,
+                     solid_accent INTEGER NOT NULL DEFAULT 0,
+                     prep_mins INTEGER NOT NULL DEFAULT 0,
+                     prep_kind TEXT NOT NULL DEFAULT 'none',
+                     striped INTEGER NOT NULL DEFAULT 0,
+                     external_source TEXT,
+                     external_id TEXT
+                 );
+                 CREATE TABLE todos (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     notes TEXT NOT NULL DEFAULT '',
+                     due_date TEXT,
+                     priority INTEGER NOT NULL DEFAULT 0,
+                     color TEXT NOT NULL DEFAULT 'amber',
+                     completed INTEGER NOT NULL DEFAULT 0,
+                     scheduled_event_id TEXT,
+                     created_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                 INSERT INTO kv (k, v) VALUES ('seeded_v1', '1');
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        }
+
+        // 2. 用 Day0Store 打开：自动从 v8 升级至 v9，建好两张新表且不重新种入示例日程
+        let mut store = Day0Store::open_at(&db).expect("migrate v8->v9");
+        assert!(store.load_events().is_empty());
+        assert!(store.load_screen_time_meta().is_none());
+        {
+            let inspect = Connection::open(&db).unwrap();
+            let ver: i32 = inspect
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 9);
+            for tbl in ["screen_time_meta", "screen_time_days"] {
+                let exists: i64 = inspect
+                    .query_row(
+                        "SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name=?1",
+                        params![tbl],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(exists, 1, "missing table {tbl}");
+            }
+        }
+
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+
+        let snap_a = ScreenTimeSyncSnapshot {
+            schema_version: 1,
+            exported_at: "2026-12-24T12:00:00+08:00".into(),
+            source_device: "PC-A".into(),
+            categories: vec![SyncCategoryEntry {
+                id: "development".into(),
+                name: "开发编程".into(),
+                color: 0x4C7DF0,
+            }],
+            apps: vec![SyncAppEntry {
+                exe: "code.exe".into(),
+                name: "VS Code".into(),
+                cat: 0,
+                browser: false,
+            }],
+            threads: vec![SyncThreadEntry {
+                key: "repo:day0".into(),
+                name: "day0".into(),
+                cat: 0,
+                color_idx: 0,
+                domain: None,
+            }],
+            summaries: vec![
+                SyncDaySummary {
+                    d: d1,
+                    sec: 1200,
+                    cats: vec![(0, 1200)],
+                },
+                SyncDaySummary {
+                    d: d2,
+                    sec: 2400,
+                    cats: vec![(0, 2400)],
+                },
+            ],
+            days: vec![SyncDayDetail {
+                d: d2,
+                sec: 2400,
+                first_m: Some(600),
+                last_m: Some(640),
+                cats: vec![(0, 2400)],
+                gaps: vec![],
+                blocks: vec![SyncBlock {
+                    s: 600,
+                    e: 640,
+                    cat: 0,
+                    sec: 2400,
+                    cats: vec![(0, 2400)],
+                    apps: vec![SyncBlockApp {
+                        app: 0,
+                        sec: 2400,
+                        doms: vec![],
+                        title: Some("lib.rs".into()),
+                    }],
+                    title: Some("lib.rs".into()),
+                }],
+                moments: vec![SyncMoment {
+                    th: 0,
+                    app: 0,
+                    s: 6000,
+                    e: 6400,
+                    sec: 2400,
+                    n: 1,
+                    t: Some("lib.rs".into()),
+                }],
+            }],
+        };
+
+        // 3. apply_backup_restore (Replace) 原子写入 screen_time
+        let env_a = build_backup_envelope_with_screen_time(
+            &[],
+            &[],
+            &AppPrefs::default(),
+            "PC-A",
+            Some(snap_a.clone()),
+        )
+        .unwrap();
+        store
+            .apply_backup_restore(&env_a, RestoreMode::Replace)
+            .expect("replace with screen_time");
+
+        let meta_a = store.load_screen_time_meta().expect("meta loaded");
+        assert_eq!(meta_a.source_device, "PC-A");
+        assert_eq!(meta_a.total_days, 2);
+        assert_eq!(meta_a.detail_days, 1);
+        assert_eq!(meta_a.earliest_date, Some(d1));
+        assert_eq!(meta_a.latest_date, Some(d2));
+        assert_eq!(meta_a.latest_detail_date, Some(d2));
+
+        // 4. apply_backup_restore (Replace) 且 screen_time == None 时绝不清空已有 screen_time
+        let pure_env = build_backup_envelope(&[], &[], &AppPrefs::default(), "Phone").unwrap();
+        store
+            .apply_backup_restore(&pure_env, RestoreMode::Replace)
+            .expect("replace without screen_time preserves existing");
+        assert_eq!(
+            store.load_screen_time_meta().map(|m| m.total_days),
+            Some(2)
+        );
+
+        // 5. apply_backup_restore (Merge) 携带不同词典顺序的新快照：合并后保留 d1/d2 并合入 d3
+        let snap_b = ScreenTimeSyncSnapshot {
+            schema_version: 1,
+            exported_at: "2026-12-25T18:00:00+08:00".into(),
+            source_device: "PC-B".into(),
+            categories: vec![
+                SyncCategoryEntry {
+                    id: "video".into(),
+                    name: "影音视频".into(),
+                    color: 0xEA8C38,
+                },
+                SyncCategoryEntry {
+                    id: "development".into(),
+                    name: "开发编程".into(),
+                    color: 0x4C7DF0,
+                },
+            ],
+            apps: vec![SyncAppEntry {
+                exe: "chrome.exe".into(),
+                name: "Chrome".into(),
+                cat: 0,
+                browser: true,
+            }],
+            threads: vec![SyncThreadEntry {
+                key: "site:bilibili.com".into(),
+                name: "哔哩哔哩".into(),
+                cat: 0,
+                color_idx: 1,
+                domain: Some("bilibili.com".into()),
+            }],
+            summaries: vec![SyncDaySummary {
+                d: d3,
+                sec: 1800,
+                cats: vec![(0, 1800)],
+            }],
+            days: vec![SyncDayDetail {
+                d: d3,
+                sec: 1800,
+                first_m: Some(720),
+                last_m: Some(750),
+                cats: vec![(0, 1800)],
+                gaps: vec![],
+                blocks: vec![],
+                moments: vec![SyncMoment {
+                    th: 0,
+                    app: 0,
+                    s: 7200,
+                    e: 7500,
+                    sec: 1800,
+                    n: 1,
+                    t: None,
+                }],
+            }],
+        };
+        let env_b = build_backup_envelope_with_screen_time(
+            &[],
+            &[],
+            &AppPrefs::default(),
+            "PC-B",
+            Some(snap_b),
+        )
+        .unwrap();
+        store
+            .apply_backup_restore(&env_b, RestoreMode::Merge)
+            .expect("merge with screen_time");
+
+        let meta_m = store.load_screen_time_meta().expect("merged meta");
+        assert_eq!(meta_m.source_device, "PC-B");
+        assert_eq!(meta_m.total_days, 3);
+        assert_eq!(meta_m.detail_days, 2);
+        assert_eq!(meta_m.earliest_date, Some(d1));
+        assert_eq!(meta_m.latest_date, Some(d3));
+        assert_eq!(meta_m.latest_detail_date, Some(d3));
+
+        // 6. 范围查询 load_screen_time_summaries 与 load_screen_time_days
+        let sums = store.load_screen_time_summaries(d1, d2);
+        assert_eq!(sums.len(), 2);
+        assert_eq!(sums[0].d, d1);
+        assert_eq!(sums[1].d, d2);
+
+        let days_q = store.load_screen_time_days(d2, d3);
+        assert_eq!(days_q.len(), 2);
+        assert!(days_q[0].has_detail && days_q[1].has_detail);
+        assert_eq!(days_q[0].blocks.len(), 1);
+        assert_eq!(days_q[1].moments.len(), 1);
+
+        let (loaded_snap, loaded_cs) = store.load_screen_time_snapshot().expect("snapshot");
+        validate_sync_snapshot(&loaded_snap).expect("loaded snapshot valid");
+        assert_eq!(loaded_cs, compute_screen_time_checksum(&loaded_snap).unwrap());
+
+        // 7. save_screen_time_snapshot (Replace) & clear_screen_time
+        let cs_a = compute_screen_time_checksum(&snap_a).unwrap();
+        store
+            .save_screen_time_snapshot(&snap_a, &cs_a, RestoreMode::Replace)
+            .expect("save replace");
+        assert_eq!(
+            store.load_screen_time_meta().map(|m| m.total_days),
+            Some(2)
+        );
+
+        store.clear_screen_time().expect("clear");
+        assert!(store.load_screen_time_meta().is_none());
+        assert!(store.load_screen_time_summaries(d1, d3).is_empty());
+        assert!(store.load_screen_time_days(d1, d3).is_empty());
+        assert!(store.load_screen_time_snapshot().is_none());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_round_trip_preserves_exact_checksum_when_summary_and_detail_come_from_different_sides() {
+        use crate::screen_time_sync::{
+            SyncAppEntry, SyncBlock, SyncBlockApp, SyncCategoryEntry, SyncThreadEntry,
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|t| t.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "day0_test_merge_roundtrip_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let db = dir.join("day0.db");
+        let store = Day0Store::open_at(&db).expect("open store");
+
+        let d_old = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let d_new = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+
+        // existing（较旧）：d_old 同时有 detail 与 summary（sec = 3600）
+        let existing = ScreenTimeSyncSnapshot {
+            schema_version: 1,
+            exported_at: "2026-12-20T10:00:00Z".into(),
+            source_device: "OldPC".into(),
+            categories: vec![SyncCategoryEntry {
+                id: "development".into(),
+                name: "开发编程".into(),
+                color: 0x4C7DF0,
+            }],
+            apps: vec![SyncAppEntry {
+                exe: "code.exe".into(),
+                name: "VS Code".into(),
+                cat: 0,
+                browser: false,
+            }],
+            threads: vec![SyncThreadEntry {
+                key: "repo:day0".into(),
+                name: "day0".into(),
+                cat: 0,
+                color_idx: 0,
+                domain: None,
+            }],
+            summaries: vec![SyncDaySummary {
+                d: d_old,
+                sec: 3600,
+                cats: vec![(0, 3600)],
+            }],
+            days: vec![SyncDayDetail {
+                d: d_old,
+                sec: 3600,
+                first_m: Some(600),
+                last_m: Some(660),
+                cats: vec![(0, 3600)],
+                gaps: vec![],
+                blocks: vec![SyncBlock {
+                    s: 600,
+                    e: 660,
+                    cat: 0,
+                    sec: 3600,
+                    cats: vec![(0, 3600)],
+                    apps: vec![SyncBlockApp {
+                        app: 0,
+                        sec: 3600,
+                        doms: vec![],
+                        title: Some("sync.rs".into()),
+                    }],
+                    title: Some("sync.rs".into()),
+                }],
+                moments: vec![SyncMoment {
+                    th: 0,
+                    app: 0,
+                    s: 6000,
+                    e: 6600,
+                    sec: 3600,
+                    n: 1,
+                    t: Some("sync.rs".into()),
+                }],
+            }],
+        };
+        let cs_existing = compute_screen_time_checksum(&existing).unwrap();
+        store
+            .save_screen_time_snapshot(&existing, &cs_existing, RestoreMode::Replace)
+            .expect("save existing");
+
+        // incoming（较新）：d_old 已滑出 30 天窗口，仅提供更新后的 summary（sec = 3720，两类占比变化），无 d_old detail
+        let incoming = ScreenTimeSyncSnapshot {
+            schema_version: 1,
+            exported_at: "2026-12-24T12:00:00Z".into(),
+            source_device: "NewPC".into(),
+            categories: vec![
+                SyncCategoryEntry {
+                    id: "video".into(),
+                    name: "影音视频".into(),
+                    color: 0xEA8C38,
+                },
+                SyncCategoryEntry {
+                    id: "development".into(),
+                    name: "开发编程".into(),
+                    color: 0x4C7DF0,
+                },
+            ],
+            apps: vec![],
+            threads: vec![],
+            summaries: vec![
+                SyncDaySummary {
+                    d: d_old,
+                    sec: 3720,
+                    cats: vec![(1, 3000), (0, 720)],
+                },
+                SyncDaySummary {
+                    d: d_new,
+                    sec: 900,
+                    cats: vec![(1, 900)],
+                },
+            ],
+            days: vec![SyncDayDetail {
+                d: d_new,
+                sec: 900,
+                first_m: Some(720),
+                last_m: Some(735),
+                cats: vec![(1, 900)],
+                gaps: vec![],
+                blocks: vec![],
+                moments: vec![],
+            }],
+        };
+        let cs_incoming = compute_screen_time_checksum(&incoming).unwrap();
+        store
+            .save_screen_time_snapshot(&incoming, &cs_incoming, RestoreMode::Merge)
+            .expect("merge incoming");
+
+        let (reloaded, stored_cs) = store.load_screen_time_snapshot().expect("reloaded");
+        validate_sync_snapshot(&reloaded).expect("reloaded valid");
+        let recomputed_cs = compute_screen_time_checksum(&reloaded).unwrap();
+        assert_eq!(stored_cs, recomputed_cs);
+
+        // d_old 保留了 existing 的 blocks/moments，同时 sec 与 cats 与胜出的 summary 完全一致
+        let old_sum = reloaded.summaries.iter().find(|s| s.d == d_old).unwrap();
+        let old_day = reloaded.days.iter().find(|d| d.d == d_old).unwrap();
+        assert_eq!(old_sum.sec, 3720);
+        assert_eq!(old_day.sec, 3720);
+        assert_eq!(old_day.cats, old_sum.cats);
+        assert_eq!(old_day.blocks.len(), 1);
+        assert_eq!(old_day.moments.len(), 1);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_base_kv_roundtrip_and_clear_is_local_only() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|t| t.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "day0_test_sync_base_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let db = dir.join("day0.db");
+        let mut store = Day0Store::open_at(&db).expect("open store");
+        assert!(store.load_sync_base().is_none());
+
+        let base = SyncBaseSnapshot {
+            rev: 12,
+            events: store.load_events(),
+            todos: store.load_todos(),
+        };
+        store.save_sync_base(&base);
+        let loaded = store.load_sync_base().expect("sync base loaded");
+        assert_eq!(loaded, base);
+
+        // Replace restore must NOT wipe local sync_base kv entry
+        let empty_env =
+            crate::backup::build_backup_envelope(&[], &[], &AppPrefs::default(), "Other").unwrap();
+        store
+            .apply_backup_restore(&empty_env, RestoreMode::Replace)
+            .expect("replace");
+        assert_eq!(store.load_sync_base().map(|b| b.rev), Some(12));
+
+        // clear_sync_base deletes it durably
+        store.clear_sync_base();
+        assert!(store.load_sync_base().is_none());
+        store.flush();
+        drop(store);
+
+        let reopened = Day0Store::open_at(&db).expect("reopen");
+        assert!(reopened.load_sync_base().is_none());
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }

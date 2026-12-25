@@ -264,12 +264,14 @@ pub fn parse_gcal_events_list(
             .unwrap_or("API 错误");
         return Err(format!("Google Calendar API 错误：{msg}"));
     }
-    let mut batch = ParsedGcalSyncBatch::default();
-    batch.next_page_token = v
-        .get("nextPageToken")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let mut batch = ParsedGcalSyncBatch {
+        next_page_token: v
+            .get("nextPageToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        ..Default::default()
+    };
     let Some(items) = v.get("items").and_then(Value::as_array) else {
         return Ok(batch);
     };
@@ -309,7 +311,8 @@ pub fn parse_single_gcal_item(
                 .unwrap_or(sd + Duration::days(1));
             let ed = (ed_excl - Duration::days(1)).max(sd);
             (sd, ed, true, 0u16, 0u16)
-        } else if let Some(sdt_str) = start_obj.get("dateTime").and_then(Value::as_str) {
+        } else {
+            let sdt_str = start_obj.get("dateTime").and_then(Value::as_str)?;
             let (sd, sm) = parse_gcal_rfc3339_to_local(sdt_str)?;
             let (ed_raw, em_raw) = end_obj
                 .and_then(|e| e.get("dateTime"))
@@ -318,8 +321,6 @@ pub fn parse_single_gcal_item(
                 .unwrap_or((sd, (sm + 60).min(24 * 60)));
             let (ed, em) = normalize_timed_end(sd, sm, ed_raw, em_raw);
             (sd, ed, false, sm, em)
-        } else {
-            return None;
         };
 
     let title = item
@@ -1101,9 +1102,11 @@ END:VCALENDAR\r\n";
 
     #[test]
     fn oauth_connected_requires_enabled_and_secret() {
-        let mut cfg = GoogleCalendarConfig::default();
-        cfg.client_id = "cid".into();
-        cfg.refresh_token = "rt".into();
+        let mut cfg = GoogleCalendarConfig {
+            client_id: "cid".into(),
+            refresh_token: "rt".into(),
+            ..Default::default()
+        };
         assert!(!cfg.is_oauth_connected());
         cfg.client_secret = "sec".into();
         assert!(!cfg.is_oauth_connected());
