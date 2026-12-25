@@ -1,13 +1,13 @@
 {
   "id": "day0",
   "name": "Day0",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "exeName": "day0.exe",
   "assetName": "day0-windows-x86_64.zip",
   "techStack": "Rust · Native GPUI 0.3 · Direct3D 11",
   "memoryFootprint": "~1–2 MB idle / ~85 MB peak",
-  "description": "纯 Rust 原生 GPU 极简日历与待办工作台，内置 0ms 离线自然语言排程、月/年视图、天气与云日历同步、本地/自托管备份与 GitHub 自动更新，并可只读直连 ClipFlow 屏幕时间。",
-  "downloadUrl": "https://github.com/hoangmaituan882-hue/Day0/releases/download/v1.0.0/day0-windows-x86_64.zip",
-  "sizeBytes": 9667511,
-  "sha256": "5f33b3c1a85e5afc6cf660279deae6d56c353c721a80d340e7a512a41bb888f9"
+  "description": "纯 Rust 原生 GPU 极简日历与待办工作台，内置 0ms 离线自然语言排程、月/年视图、天气与云日历同步、本地/自托管三向自动同步与冲突可视化解决、GitHub 自动更新，并可只读直连 ClipFlow 屏幕时间。",
+  "downloadUrl": "https://github.com/hoangmaituan882-hue/Day0/releases/download/v1.1.0/day0-windows-x86_64.zip",
+  "sizeBytes": 10180299,
+  "sha256": "9e6bf39144a0d039dbb5907b97950a160b699d094273295622cefff323536361"
 }

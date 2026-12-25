@@ -17,7 +17,7 @@ class Day0UpdaterService extends ChangeNotifier {
   static const int _maxBodyBytes = 1024 * 1024;
   static const int _maxRedirects = 5;
 
-  String _currentVersion = '1.0.0';
+  String _currentVersion = '1.1.0';
   bool _versionLoaded = false;
   UpdateCheckStatus _status = UpdateCheckStatus.idle;
   ReleaseInfo? _latestRelease;
@@ -84,7 +84,7 @@ class Day0UpdaterService extends ChangeNotifier {
       fallback: _currentVersion,
     );
     final normalized = _normalizeVersion(raw);
-    final nextVersion = normalized.isEmpty ? '1.0.0' : normalized;
+    final nextVersion = normalized.isEmpty ? '1.1.0' : normalized;
     final changed = nextVersion != _currentVersion;
     _currentVersion = nextVersion;
     _versionLoaded = true;

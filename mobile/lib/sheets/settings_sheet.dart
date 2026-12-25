@@ -460,7 +460,7 @@ class _Day0SettingsSheetState extends State<Day0SettingsSheet> {
     }
     final enabledFeeds =
         gcalCfg?.icsFeeds.where((f) => f.enabled).length ?? 0;
-    final versionText = 'v${widget.updaterService?.currentVersion ?? '1.0.0'}';
+    final versionText = 'v${widget.updaterService?.currentVersion ?? '1.1.0'}';
 
     return Column(
       mainAxisSize: MainAxisSize.min,

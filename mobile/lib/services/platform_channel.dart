@@ -22,7 +22,7 @@ class Day0PlatformChannel {
     'dev.day0.mobile/platform',
   );
 
-  static Future<String> getAppVersion({String fallback = '1.0.0'}) async {
+  static Future<String> getAppVersion({String fallback = '1.1.0'}) async {
     try {
       final raw = await _channel.invokeMethod<String>('getAppVersion');
       final trimmed = raw?.trim() ?? '';

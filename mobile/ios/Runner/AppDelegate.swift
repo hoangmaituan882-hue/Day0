@@ -55,7 +55,7 @@ import UniformTypeIdentifiers
   private func handleGetAppVersion(_ result: @escaping FlutterResult) {
     let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    result((version?.isEmpty == false) ? version! : "1.0.0")
+    result((version?.isEmpty == false) ? version! : "1.1.0")
   }
 
   private func handleOpenUrl(_ arguments: Any?, result: @escaping FlutterResult) {

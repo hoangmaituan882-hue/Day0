@@ -120,7 +120,7 @@ class MainActivity : FlutterActivity() {
                 packageManager.getPackageInfo(packageName, 0)
             }
             val versionName = pkgInfo.versionName?.trim()
-            result.success(if (versionName.isNullOrEmpty()) "1.0.0" else versionName)
+            result.success(if (versionName.isNullOrEmpty()) "1.1.0" else versionName)
         } catch (e: Exception) {
             result.error("VERSION_ERROR", e.message ?: "Unable to read app version", null)
         }
