@@ -1,7 +1,7 @@
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{GridBlockKind, layout_day_timed};
+use crate::layout::layout_day_timed;
 use crate::model::{
     AppLang, CalendarColor, CalendarEvent, PrepKind, Recurrence, format_duration_short,
     format_minutes, weekday_short,
@@ -550,12 +550,16 @@ pub fn solve_candidates(
             continue;
         }
         let busy = day_busy_intervals(events, day);
+        let earliest_floor = match spec.time {
+            Some(TimeConstraint::Window { start_min, .. }) => start_min.min(8 * 60),
+            Some(TimeConstraint::Exact(exact)) => exact.min(8 * 60),
+            None => 8 * 60,
+        };
         let min_start = if day == today {
-            now_mins.div_ceil(30) * 30
+            (now_mins.div_ceil(30) * 30).max(earliest_floor)
         } else {
-            8 * 60
-        }
-        .max(8 * 60);
+            earliest_floor
+        };
 
         let (scan_start, scan_end) = match spec.time {
             Some(TimeConstraint::Window {
@@ -730,10 +734,7 @@ fn followup_check_label(lang: AppLang, mins: u16) -> String {
 fn day_busy_intervals(events: &[CalendarEvent], day: NaiveDate) -> Vec<(u16, u16)> {
     let mut intervals: Vec<(u16, u16)> = layout_day_timed(events, day, false)
         .into_iter()
-        .filter_map(|b| match b.kind {
-            GridBlockKind::Event { event } => Some((event.start_min, event.end_min)),
-            GridBlockKind::Cluster { .. } => None,
-        })
+        .map(|b| (b.start_min, b.end_min))
         .collect();
     intervals.sort_by_key(|&(s, e)| (s, e));
     intervals
@@ -745,11 +746,11 @@ fn has_conflict(busy: &[(u16, u16)], start: u16, end: u16) -> bool {
 
 /// 优先紧贴主日程之前放置准备块；如紧挨处被已有日程占用，则自动向前跳过寻找最近空档（复刻视频 `f_44`）。
 fn find_prep_slot(busy: &[(u16, u16)], main_start: u16, prep_mins: u16) -> Option<(u16, u16)> {
-    if main_start < prep_mins + 7 * 60 {
+    if prep_mins == 0 || main_start < prep_mins {
         return None;
     }
     let mut candidate_end = main_start;
-    let earliest = main_start.saturating_sub(180).max(7 * 60);
+    let earliest = main_start.saturating_sub(180);
     while candidate_end >= earliest + prep_mins {
         let candidate_start = candidate_end - prep_mins;
         if !has_conflict(busy, candidate_start, candidate_end) {
@@ -760,11 +761,15 @@ fn find_prep_slot(busy: &[(u16, u16)], main_start: u16, prep_mins: u16) -> Optio
             .iter()
             .filter(|&&(bs, be)| candidate_start < be && candidate_end > bs)
             .min_by_key(|&&(bs, _)| bs)
-            && bs < candidate_end {
-                candidate_end = bs;
-                continue;
-            }
-        candidate_end = candidate_end.saturating_sub(15);
+            && bs < candidate_end
+        {
+            candidate_end = bs;
+            continue;
+        }
+        if candidate_end < 15 {
+            break;
+        }
+        candidate_end -= 15;
     }
     None
 }
@@ -1303,16 +1308,18 @@ fn next_month_day(today: NaiveDate, day: u32) -> Option<NaiveDate> {
     if !(1..=31).contains(&day) {
         return None;
     }
-    if let Some(cand) = NaiveDate::from_ymd_opt(today.year(), today.month(), day)
-        && cand >= today {
+    let base_month_idx = today.year() * 12 + (today.month() as i32 - 1);
+    for offset in 0..=12 {
+        let total = base_month_idx + offset;
+        let y = total.div_euclid(12);
+        let m = (total.rem_euclid(12) + 1) as u32;
+        if let Some(cand) = NaiveDate::from_ymd_opt(y, m, day)
+            && cand >= today
+        {
             return Some(cand);
         }
-    let (ny, nm) = if today.month() == 12 {
-        (today.year() + 1, 1)
-    } else {
-        (today.year(), today.month() + 1)
-    };
-    NaiveDate::from_ymd_opt(ny, nm, day)
+    }
+    None
 }
 
 fn extract_recurrence(
@@ -2144,11 +2151,11 @@ fn extract_date(
         ("あした", 1, false),
         ("今日", 0, false),
         ("本日", 0, false),
+        ("the day after tomorrow", 2, true),
         ("tomorrow", 1, true),
         ("today", 0, true),
         ("tonight", 0, true),
         ("tmr", 1, true),
-        ("the day after tomorrow", 2, true),
     ];
     let ascii = has_ascii_alpha(work);
     for (kw, off, word_bound) in rels {
@@ -2181,6 +2188,25 @@ fn extract_date(
                     text: if kw == "今晚" { "今天" } else { "今日" }.to_string(),
                 });
                 return (Some(today), false);
+            }
+        } else if kw == "tonight" {
+            let mut search_from = 0usize;
+            while let Some(pos) = find_ascii_ci_from(work, kw, search_from) {
+                let end = pos + kw.len();
+                if work.is_char_boundary(pos)
+                    && work.is_char_boundary(end)
+                    && is_ascii_word_boundary(work, pos, end)
+                {
+                    let (s, e, deadline) = consume_deadline_around(work, pos, kw.len());
+                    let matched = work[s..e].trim().to_string();
+                    work.replace_range(s..e, &format!("{TOKEN_SEP}evening "));
+                    tokens.push(NlToken {
+                        kind: NlTokenKind::Day,
+                        text: matched,
+                    });
+                    return (Some(today), deadline);
+                }
+                search_from = end;
             }
         } else if let Some(pos) = find_ascii_ci_from(work, kw, 0) {
             let end = pos + kw.len();
@@ -2329,22 +2355,30 @@ fn extract_date(
 
     // 5. 显式年月日 / 月日：`2027年1月5日` / `12月25日` / `12月25号` / `12/25` / `Dec 25`
     if let Some((y_opt, m, d, matched)) = find_month_day(work) {
-        let mut year = y_opt.unwrap_or_else(|| today.year());
-        if let Some(mut cand) = NaiveDate::from_ymd_opt(year, m, d) {
-            if y_opt.is_none() && cand < today - Duration::days(30) {
-                year += 1;
-                if let Some(next_y) = NaiveDate::from_ymd_opt(year, m, d) {
-                    cand = next_y;
+        let cand_opt = if let Some(year) = y_opt {
+            NaiveDate::from_ymd_opt(year, m, d)
+        } else {
+            let threshold = today - Duration::days(30);
+            let mut found = None;
+            for offset in 0..=8 {
+                if let Some(cand) = NaiveDate::from_ymd_opt(today.year() + offset, m, d)
+                    && cand >= threshold
+                {
+                    found = Some(cand);
+                    break;
                 }
             }
-            if let Some(pos) = work.find(&matched) {
-                let (tok_txt, deadline) = replace_date_span(work, pos, matched.len());
-                tokens.push(NlToken {
-                    kind: NlTokenKind::Day,
-                    text: tok_txt,
-                });
-                return (Some(cand), deadline);
-            }
+            found
+        };
+        if let Some(cand) = cand_opt
+            && let Some(pos) = work.find(&matched)
+        {
+            let (tok_txt, deadline) = replace_date_span(work, pos, matched.len());
+            tokens.push(NlToken {
+                kind: NlTokenKind::Day,
+                text: tok_txt,
+            });
+            return (Some(cand), deadline);
         }
     }
 
@@ -2352,8 +2386,11 @@ fn extract_date(
 }
 
 fn find_month_day(s: &str) -> Option<(Option<i32>, u32, u32, String)> {
-    // 匹配 `(YYYY年)?M月D(日|号)?`
-    if let Some(m_idx) = s.find('月') {
+    // 匹配 `(YYYY年)?M月D(日|号)?`（扫描全部 `'月'` 出现位置，跳过前导词如「月报」与溢出数字）
+    for (m_idx, ch) in s.char_indices() {
+        if ch != '月' {
+            continue;
+        }
         let before = &s[..m_idx];
         let m_digits: String = before
             .chars()
@@ -2366,8 +2403,9 @@ fn find_month_day(s: &str) -> Option<(Option<i32>, u32, u32, String)> {
         let after = &s[m_idx + '月'.len_utf8()..];
         let d_digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !m_digits.is_empty() && !d_digits.is_empty() {
-            let month: u32 = m_digits.parse().ok()?;
-            let day: u32 = d_digits.parse().ok()?;
+            let (Ok(month), Ok(day)) = (m_digits.parse::<u32>(), d_digits.parse::<u32>()) else {
+                continue;
+            };
             if (1..=12).contains(&month) && (1..=31).contains(&day) {
                 let tail = &after[d_digits.len()..];
                 let suffix = if tail.starts_with('日') {
@@ -2389,14 +2427,15 @@ fn find_month_day(s: &str) -> Option<(Option<i32>, u32, u32, String)> {
                         .rev()
                         .collect();
                     if y_digits.len() == 4
-                        && let Ok(year) = y_digits.parse::<i32>() {
-                            return Some((
-                                Some(year),
-                                month,
-                                day,
-                                format!("{y_digits}年{m_digits}月{d_digits}{suffix}"),
-                            ));
-                        }
+                        && let Ok(year) = y_digits.parse::<i32>()
+                    {
+                        return Some((
+                            Some(year),
+                            month,
+                            day,
+                            format!("{y_digits}年{m_digits}月{d_digits}{suffix}"),
+                        ));
+                    }
                 }
                 return Some((None, month, day, format!("{m_digits}月{d_digits}{suffix}")));
             }
@@ -2417,8 +2456,10 @@ fn find_month_day(s: &str) -> Option<(Option<i32>, u32, u32, String)> {
             let after = &s[idx + 1..];
             let d_digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
             if !m_digits.is_empty() && !d_digits.is_empty() {
-                let month: u32 = m_digits.parse().ok()?;
-                let day: u32 = d_digits.parse().ok()?;
+                let (Ok(month), Ok(day)) = (m_digits.parse::<u32>(), d_digits.parse::<u32>())
+                else {
+                    continue;
+                };
                 if (1..=12).contains(&month) && (1..=31).contains(&day) {
                     return Some((None, month, day, format!("{m_digits}/{d_digits}")));
                 }
@@ -2453,7 +2494,8 @@ fn find_month_day(s: &str) -> Option<(Option<i32>, u32, u32, String)> {
             ("dec", 12),
         ];
         for (m_name, month) in en_months {
-            if let Some(pos) = find_ascii_ci_from(s, m_name, 0) {
+            let mut search_from = 0usize;
+            while let Some(pos) = find_ascii_ci_from(s, m_name, search_from) {
                 let end = pos + m_name.len();
                 if s.is_char_boundary(pos)
                     && s.is_char_boundary(end)
@@ -2465,11 +2507,13 @@ fn find_month_day(s: &str) -> Option<(Option<i32>, u32, u32, String)> {
                     let d_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
                     if d_len > 0
                         && let Ok(day) = trimmed[..d_len].parse::<u32>()
-                            && (1..=31).contains(&day) {
-                                let matched = &s[pos..end + ws_len + d_len];
-                                return Some((None, month, day, matched.to_string()));
-                            }
+                        && (1..=31).contains(&day)
+                    {
+                        let matched = &s[pos..end + ws_len + d_len];
+                        return Some((None, month, day, matched.to_string()));
+                    }
                 }
+                search_from = end;
             }
         }
     }
@@ -3082,8 +3126,9 @@ fn find_single_colon_time(s: &str, is_pm: bool, is_noon: bool) -> Option<(u16, S
                 && m_str.len() == 2
                 && m_str.chars().all(|c| c.is_ascii_digit())
             {
-                let h: u16 = h_str.parse().ok()?;
-                let m: u16 = m_str.parse().ok()?;
+                let (Ok(h), Ok(m)) = (h_str.parse::<u16>(), m_str.parse::<u16>()) else {
+                    continue;
+                };
                 if h <= 23 && m <= 59 {
                     // 检查紧随冒号时刻之后的 `pm` / `am`（如 `12:30pm` / `3:30 pm`）
                     let rest = &after[2..];
@@ -3154,7 +3199,7 @@ fn find_spoken_time(s: &str, is_pm: bool, is_noon: bool) -> Option<(u16, String)
             search_from = pos + unit.len_utf8();
         }
     }
-    // 英文 `3pm` / `3:30pm` / `9am`
+    // 英文 `3pm` / `3:30pm` / `9am` 与 `at <hour>`（如 `Dinner tonight at 7`）
     if has_ascii_alpha(s) {
         for (suffix, pm) in [("pm", true), ("am", false)] {
             let mut search_from = 0usize;
@@ -3173,6 +3218,54 @@ fn find_spoken_time(s: &str, is_pm: bool, is_noon: bool) -> Option<(u16, String)
                 }
                 search_from = end;
             }
+        }
+        let mut search_from = 0usize;
+        while let Some(pos) = find_ascii_ci_from(s, "at ", search_from) {
+            let before_ok = pos == 0
+                || s[..pos]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+            let after_at = &s[pos + 3..];
+            let trimmed = after_at.trim_start_matches(' ');
+            let ws_len = after_at.len() - trimmed.len();
+            let d_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+            if before_ok && d_len > 0 && d_len <= 2 {
+                let rest = &trimmed[d_len..];
+                let sep_ok = {
+                    let mut chars = rest.chars();
+                    match chars.next() {
+                        None => true,
+                        Some('\u{001F}') => true,
+                        Some(c) if c.is_whitespace() => true,
+                        Some(';' | '!' | '?') => true,
+                        Some(',' | '.') => chars
+                            .next()
+                            .is_none_or(|n| n == '\u{001F}' || n.is_whitespace()),
+                        Some(_) => false,
+                    }
+                };
+                let next_word = rest
+                    .trim_start()
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap_or("");
+                let is_duration_or_ordinal = [
+                    "hours", "hour", "hrs", "hr", "minutes", "minute", "mins", "min", "days",
+                    "day", "st", "nd", "rd", "th",
+                ]
+                .iter()
+                .any(|w| next_word.eq_ignore_ascii_case(w));
+                if sep_ok
+                    && !is_duration_or_ordinal
+                    && let Ok(h) = trimmed[..d_len].parse::<u16>()
+                    && (1..=23).contains(&h)
+                {
+                    let end = pos + 3 + ws_len + d_len;
+                    return Some((adjust_12h(h, is_pm, is_noon) * 60, s[pos..end].to_string()));
+                }
+            }
+            search_from = pos + 3;
         }
     }
     None
@@ -3517,8 +3610,9 @@ fn extract_location(work: &mut String, tokens: &mut Vec<NlToken>) -> Option<Stri
                 }
                 if !words.is_empty() {
                     let loc = words.join(" ");
+                    let pure_numeric = loc.bytes().all(|b| b.is_ascii_digit());
                     let remove_end = (pos + 3 + ws_len + taken_bytes).min(work.len());
-                    if work.is_char_boundary(remove_end) {
+                    if !pure_numeric && work.is_char_boundary(remove_end) {
                         work.replace_range(pos..remove_end, TOKEN_SEP);
                         tokens.push(NlToken {
                             kind: NlTokenKind::Location,
@@ -4172,5 +4266,99 @@ mod tests {
         let p12 = parse_nl_schedule("明日 2時間半 ワークショップ", today, AppLang::Ja);
         assert_eq!(p12.title, "ワークショップ");
         assert_eq!(p12.duration_mins, 150);
+    }
+
+    #[test]
+    fn nlp_edge_cases_relative_dates_tonight_leap_day_early_morning_and_overflow_scan() {
+        let thu = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let now = 9 * 60;
+
+        // 1. "the day after tomorrow" must match +2 days instead of "tomorrow"
+        let dat = parse_nl_schedule_at(
+            "Launch review the day after tomorrow at 2pm",
+            thu,
+            now,
+            AppLang::Zh,
+        );
+        assert_eq!(dat.date, Some(NaiveDate::from_ymd_opt(2026, 12, 26).unwrap()));
+        assert_eq!(dat.time, Some(TimeConstraint::Exact(14 * 60)));
+        assert_eq!(dat.title, "Launch review");
+
+        // 2. "tonight" injects evening period: "Dinner tonight at 7" -> 19:00, "Dinner tonight" -> Evening window
+        let tn_exact = parse_nl_schedule_at("Dinner tonight at 7", thu, now, AppLang::Zh);
+        assert_eq!(tn_exact.date, Some(thu));
+        assert_eq!(tn_exact.time, Some(TimeConstraint::Exact(19 * 60)));
+        assert!(!tn_exact.all_day);
+        assert_eq!(tn_exact.title, "Dinner");
+
+        let tn_win = parse_nl_schedule_at("Dinner tonight", thu, now, AppLang::Zh);
+        assert_eq!(tn_win.date, Some(thu));
+        assert!(matches!(
+            tn_win.time,
+            Some(TimeConstraint::Window {
+                kind: PeriodKind::Evening,
+                ..
+            })
+        ));
+        assert!(!tn_win.all_day);
+        assert_eq!(tn_win.title, "Dinner");
+
+        // 3. next_month_day on Jan 31 resolves "每月30日" forward to Mar 30
+        let jan31 = NaiveDate::from_ymd_opt(2026, 1, 31).unwrap();
+        let monthly30 = parse_nl_schedule_at("每月30日 交房租", jan31, now, AppLang::Zh);
+        assert_eq!(monthly30.recurrence, Recurrence::Monthly);
+        assert_eq!(
+            monthly30.date,
+            Some(NaiveDate::from_ymd_opt(2026, 3, 30).unwrap())
+        );
+
+        // 4. Leap day "2月29日" rolls forward to next leap year (2028-02-29)
+        let leap = parse_nl_schedule_at("2月29日 闰年聚会", thu, now, AppLang::Zh);
+        assert_eq!(leap.date, Some(NaiveDate::from_ymd_opt(2028, 2, 29).unwrap()));
+        assert_eq!(leap.title, "闰年聚会");
+
+        // 5. find_month_day scans past earlier '月' and numeric overflow tokens
+        let later_month = parse_nl_schedule_at("月报总结 12月25日 14:00", thu, now, AppLang::Zh);
+        assert_eq!(
+            later_month.date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 25).unwrap())
+        );
+        assert_eq!(later_month.time, Some(TimeConstraint::Exact(14 * 60)));
+
+        let overflow_scan = parse_nl_schedule_at(
+            "工单 999999999999999999/1 99999999:00 会议 12/25 14:30",
+            thu,
+            now,
+            AppLang::Zh,
+        );
+        assert_eq!(
+            overflow_scan.date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 25).unwrap())
+        );
+        assert_eq!(overflow_scan.time, Some(TimeConstraint::Exact(14 * 60 + 30)));
+
+        // 6. EarlyMorning proposes 07:00 and find_prep_slot allows prep before 07:00 (down to 00:00)
+        let fri = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let early = parse_nl_schedule_at("明天早上 晨跑 1小时 提前30分钟准备", thu, now, AppLang::Zh);
+        let early_cands = solve_candidates(&early, &[thu, fri], &[], thu, now, AppLang::Zh);
+        assert!(!early_cands.is_empty());
+        assert_eq!(early_cands[0].date, fri);
+        assert_eq!(early_cands[0].start_min, 7 * 60);
+        assert_eq!(early_cands[0].prep_slot, Some((6 * 60 + 30, 7 * 60)));
+
+        // 7. "at <hour>" does not false-match decimals, thousands separators, or dot-times
+        let rate = parse_nl_schedule_at("Rate at 7.5% tomorrow", thu, now, AppLang::Zh);
+        assert_eq!(rate.time, None);
+        assert_eq!(rate.location, None);
+        assert!(rate.title.contains("7.5%"));
+        let budget = parse_nl_schedule_at("Budget at 10,000 tomorrow", thu, now, AppLang::Zh);
+        assert_eq!(budget.time, None);
+        assert_eq!(budget.location, None);
+        assert!(budget.title.contains("at 10") && budget.title.contains("000"));
+
+        // 7. day_busy_intervals uses clipped block bounds for overnight tail on next day
+        let overnight_prev = mk_ev("late-prev", thu, 23 * 60, 26 * 60);
+        let busy_fri = day_busy_intervals(&[overnight_prev], fri);
+        assert_eq!(busy_fri, vec![(0, 2 * 60)]);
     }
 }

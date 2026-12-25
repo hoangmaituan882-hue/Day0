@@ -60,6 +60,7 @@ class _Day0MobileAppState extends State<Day0MobileApp>
   Timer? _startupTimer;
   Timer? _editSyncDebounceTimer;
   bool _pendingPostEditSync = false;
+  bool _hasUnsyncedLocalEdit = false;
   bool _appInForeground = true;
   bool _whatsNewShownThisSession = false;
   bool? _lastWeatherEnabled;
@@ -69,6 +70,7 @@ class _Day0MobileAppState extends State<Day0MobileApp>
   String? _inFlightWeatherKey;
   int? _lastEventsRev;
   int? _lastTodosRev;
+  int? _lastPrefsRev;
   int? _lastSyncRestoreEpoch;
 
   bool get _bgServicesActive =>
@@ -135,6 +137,7 @@ class _Day0MobileAppState extends State<Day0MobileApp>
   void _syncEditTracking() {
     _lastEventsRev = _controller.eventsRev;
     _lastTodosRev = _controller.todosRev;
+    _lastPrefsRev = _controller.prefsRev;
     _lastSyncRestoreEpoch = _controller.syncRestoreEpoch;
   }
 
@@ -151,6 +154,7 @@ class _Day0MobileAppState extends State<Day0MobileApp>
       if (!_syncService.loadConfig(_controller).hasValidServer ||
           _syncService.pendingConflict != null) {
         _pendingPostEditSync = false;
+        _hasUnsyncedLocalEdit = false;
         return;
       }
       if (_syncService.busy) {
@@ -158,6 +162,7 @@ class _Day0MobileAppState extends State<Day0MobileApp>
         return;
       }
       _pendingPostEditSync = false;
+      _hasUnsyncedLocalEdit = false;
       unawaited(
         _syncService
             .checkServerFreshnessIfNeeded(_controller, force: true)
@@ -182,11 +187,15 @@ class _Day0MobileAppState extends State<Day0MobileApp>
           !_controller.initialized ||
           !_bgServicesActive ||
           !_appInForeground ||
-          _syncService.busy ||
           _syncService.pendingConflict != null ||
           !_syncService.loadConfig(_controller).hasValidServer) {
         return;
       }
+      if (_syncService.busy) {
+        _pendingPostEditSync = true;
+        return;
+      }
+      _hasUnsyncedLocalEdit = false;
       unawaited(
         _syncService
             .checkServerFreshnessIfNeeded(_controller, force: true)
@@ -219,10 +228,13 @@ class _Day0MobileAppState extends State<Day0MobileApp>
   void _onControllerChanged() {
     if (!_controller.initialized) return;
 
-    if (_lastEventsRev == null || _lastTodosRev == null) {
+    if (_lastEventsRev == null ||
+        _lastTodosRev == null ||
+        _lastPrefsRev == null) {
       _syncEditTracking();
     } else if (_controller.eventsRev != _lastEventsRev ||
-        _controller.todosRev != _lastTodosRev) {
+        _controller.todosRev != _lastTodosRev ||
+        _controller.prefsRev != _lastPrefsRev) {
       final isSyncRestore =
           _controller.syncRestoreEpoch != _lastSyncRestoreEpoch;
       _syncEditTracking();
@@ -312,11 +324,19 @@ class _Day0MobileAppState extends State<Day0MobileApp>
         if (_controller.prefs.weatherEnabled) {
           _scheduleWeatherRefresh(force: false);
         }
-        unawaited(
-          _syncService
-              .checkServerFreshnessIfNeeded(_controller)
-              .catchError((_) => false),
-        );
+        final forceSync = _hasUnsyncedLocalEdit;
+        if (forceSync && _syncService.busy) {
+          _pendingPostEditSync = true;
+        } else {
+          if (forceSync) {
+            _hasUnsyncedLocalEdit = false;
+          }
+          unawaited(
+            _syncService
+                .checkServerFreshnessIfNeeded(_controller, force: forceSync)
+                .catchError((_) => false),
+          );
+        }
       }
       return;
     }
@@ -324,6 +344,9 @@ class _Day0MobileAppState extends State<Day0MobileApp>
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       _appInForeground = false;
+      if (_editSyncDebounceTimer != null || _pendingPostEditSync) {
+        _hasUnsyncedLocalEdit = true;
+      }
       _editSyncDebounceTimer?.cancel();
       _editSyncDebounceTimer = null;
       _pendingPostEditSync = false;

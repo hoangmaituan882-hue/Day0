@@ -421,6 +421,7 @@ impl InputState {
                 self.content.replace_range(start..end, "");
                 self.selected_range = start..start;
                 self.selection_reversed = false;
+                self.last_layout = None;
                 self.restart_blink(window, cx);
                 window.notify_text_input_changed(&self.focus_handle);
                 cx.notify();
@@ -683,6 +684,7 @@ impl EntityInputHandler for InputState {
         self.selected_range = new_cursor..new_cursor;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.last_layout = None;
         self.restart_blink(window, cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(InputEvent::Change);
@@ -707,6 +709,7 @@ impl EntityInputHandler for InputState {
         let end = clamp_char_boundary(&self.content, range.end).max(start);
 
         self.content.replace_range(start..end, &clean);
+        self.last_layout = None;
         if !clean.is_empty() {
             self.marked_range = Some(start..start + clean.len());
         } else {

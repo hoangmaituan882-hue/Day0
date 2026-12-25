@@ -1731,6 +1731,9 @@ fn dispatch(method: &str, payload: &str) -> Result<String, String> {
         "layout_month" => {
             let req: LayoutMonthReq =
                 serde_json::from_str(payload).map_err(|e| format!("bad layout_month: {e}"))?;
+            if !(1..=9999).contains(&req.year) {
+                return Err(format!("invalid year: {} (expected 1..=9999)", req.year));
+            }
             if !(1..=12).contains(&req.month) {
                 return Err(format!("invalid month: {} (expected 1..=12)", req.month));
             }
@@ -1757,6 +1760,9 @@ fn dispatch(method: &str, payload: &str) -> Result<String, String> {
         "year_index" => {
             let req: YearIndexReq =
                 serde_json::from_str(payload).map_err(|e| format!("bad year_index: {e}"))?;
+            if !(1..=9999).contains(&req.year) {
+                return Err(format!("invalid year: {} (expected 1..=9999)", req.year));
+            }
             with_engine(|engine| {
                 let hidden_bits = hidden_color_bits(&req.hidden_colors);
                 let cache_hit = engine.year_cache.as_ref().is_some_and(
@@ -4883,5 +4889,32 @@ END:VCALENDAR\r\n";
         assert_eq!(resolved["ok"], true);
         assert_eq!(resolved["data"]["remote_fingerprint"], expected_remote_fp);
         assert_ne!(resolved["data"]["fingerprint"], expected_remote_fp);
+    }
+
+    #[test]
+    fn out_of_range_year_rejected_without_poisoning_engine_mutex() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempTestDir::new("year_bounds");
+        assert_eq!(init_temp_db(&dir)["ok"], true);
+
+        for bad_year in [i32::MIN, -1, 0, 10000, i32::MAX] {
+            let m = call_json(
+                "layout_month",
+                serde_json::json!({ "year": bad_year, "month": 12 }),
+            );
+            assert_eq!(m["ok"], false);
+            let y = call_json("year_index", serde_json::json!({ "year": bad_year }));
+            assert_eq!(y["ok"], false);
+        }
+
+        // ENGINE mutex must remain healthy and serve valid requests immediately afterward
+        let ok_month = call_json(
+            "layout_month",
+            serde_json::json!({ "year": 2026, "month": 12 }),
+        );
+        assert_eq!(ok_month["ok"], true);
+        let ok_year = call_json("year_index", serde_json::json!({ "year": 2026 }));
+        assert_eq!(ok_year["ok"], true);
+        assert_eq!(ok_year["index"]["year"], 2026);
     }
 }

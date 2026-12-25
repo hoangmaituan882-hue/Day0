@@ -110,37 +110,44 @@ impl EventDraft {
         self.end_min.saturating_sub(self.start_min).max(15)
     }
 
+    #[inline]
+    pub fn effective_max_end(&self, max_end_min: u16) -> u16 {
+        max_end_min.max(self.end_min).clamp(24 * 60, MAX_DAY_END_MINS)
+    }
+
     pub fn set_duration(&mut self, mins: u16, max_end_min: u16) {
-        let hi = max_end_min.clamp(24 * 60, MAX_DAY_END_MINS);
+        let hi = self.effective_max_end(max_end_min);
         let max_dur = hi.saturating_sub(self.start_min).max(15);
         let next = mins.clamp(15, max_dur);
-        self.end_min = (self.start_min + next).min(hi);
+        self.end_min = self.start_min.saturating_add(next).min(hi);
     }
 
     pub fn shift_end_min(&mut self, delta: i32, max_end_min: u16) {
-        let hi = max_end_min.clamp(24 * 60, MAX_DAY_END_MINS);
+        let hi = self.effective_max_end(max_end_min);
+        let min_end = self.start_min.saturating_add(15).min(hi);
         let next_end = (self.end_min as i32 + delta)
-            .clamp((self.start_min + 15) as i32, hi as i32) as u16;
+            .clamp(min_end as i32, hi as i32) as u16;
         self.end_min = next_end;
     }
 
     pub fn shift_start_min(&mut self, delta: i32, max_end_min: u16) {
-        let hi = max_end_min.clamp(24 * 60, MAX_DAY_END_MINS);
+        let hi = self.effective_max_end(max_end_min);
         let duration = self.duration_mins();
         let next_start = (self.start_min as i32 + delta).clamp(0, (24 * 60 - 15) as i32) as u16;
         self.start_min = next_start;
-        self.end_min = (next_start + duration).min(hi);
+        self.end_min = next_start.saturating_add(duration).min(hi);
     }
 
     pub fn adjust_duration(&mut self, delta: i32, max_end_min: u16) {
-        let hi = max_end_min.clamp(24 * 60, MAX_DAY_END_MINS);
+        let hi = self.effective_max_end(max_end_min);
         let cur = self.end_min.saturating_sub(self.start_min).max(15) as i32;
-        let next_dur = (cur + delta).clamp(15, (hi - self.start_min) as i32) as u16;
-        self.end_min = (self.start_min + next_dur).min(hi);
+        let max_dur = hi.saturating_sub(self.start_min).max(15) as i32;
+        let next_dur = (cur + delta).clamp(15, max_dur) as u16;
+        self.end_min = self.start_min.saturating_add(next_dur).min(hi);
     }
 
     pub fn into_event(self, title: String, notes: String, max_end_min: u16) -> CalendarEvent {
-        let hi = max_end_min.clamp(24 * 60, MAX_DAY_END_MINS).max(self.end_min.min(MAX_DAY_END_MINS));
+        let hi = self.effective_max_end(max_end_min);
         let id = self
             .id
             .unwrap_or_else(|| format!("ev-{}", uuid::Uuid::new_v4().simple()));
@@ -157,7 +164,7 @@ impl EventDraft {
             end_date,
             all_day: self.all_day,
             start_min: self.start_min,
-            end_min: self.end_min.max(self.start_min + 15).min(hi),
+            end_min: self.end_min.max(self.start_min.saturating_add(15)).min(hi),
             color: self.color,
             recurrence: self.recurrence,
             todo_id: self.todo_id,
@@ -174,6 +181,68 @@ impl EventDraft {
             striped: self.striped,
             external_source: self.external_source,
             external_id: self.external_id,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft_with_times(start_min: u16, end_min: u16) -> EventDraft {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let ev = CalendarEvent {
+            id: "ev-late".to_string(),
+            title: "Late".to_string(),
+            notes: String::new(),
+            start_date: date,
+            end_date: date,
+            all_day: false,
+            start_min,
+            end_min,
+            color: CalendarColor::Amber,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+        };
+        let mut d = EventDraft::from_event(&ev, None);
+        d.end_min = end_min;
+        d
+    }
+
+    #[test]
+    fn late_night_start_after_2345_never_panics_on_clamp() {
+        for start_min in [1430_u16, 1439_u16] {
+            for init_end in [1440_u16, start_min + 15, 1500_u16] {
+                let mut d = draft_with_times(start_min, init_end);
+                d.shift_end_min(-15, 1440);
+                assert!(d.end_min <= MAX_DAY_END_MINS);
+                d.shift_end_min(15, 1440);
+                assert!(d.end_min <= MAX_DAY_END_MINS);
+
+                let mut d2 = draft_with_times(start_min, init_end);
+                d2.adjust_duration(-15, 1440);
+                assert!(d2.end_min <= MAX_DAY_END_MINS);
+                d2.adjust_duration(30, 1440);
+                assert!(d2.end_min <= MAX_DAY_END_MINS);
+
+                let mut d3 = draft_with_times(start_min, init_end);
+                d3.set_duration(15, 1440);
+                assert!(d3.end_min <= MAX_DAY_END_MINS);
+                d3.set_duration(60, 1440);
+                assert!(d3.end_min <= MAX_DAY_END_MINS);
+
+                let ev = d3.into_event("Late".to_string(), String::new(), 1440);
+                assert!(ev.end_min <= MAX_DAY_END_MINS);
+            }
         }
     }
 }

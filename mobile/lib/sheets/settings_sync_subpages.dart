@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -450,15 +451,27 @@ class _SettingsBackupSubpageState extends State<SettingsBackupSubpage> {
 
   @override
   void dispose() {
+    BackupConfig? pendingConfig;
     if (_configDirty) {
       _configDirty = false;
       try {
-        widget.syncService.saveConfig(widget.controller, _mergedTextConfig());
+        pendingConfig = _mergedTextConfig();
       } catch (_) {}
     }
     _serverUrlCtrl.dispose();
     _serverTokenCtrl.dispose();
     _deviceNameCtrl.dispose();
+    if (pendingConfig != null) {
+      final configToSave = pendingConfig;
+      final syncService = widget.syncService;
+      final controller = widget.controller;
+      Future.microtask(() {
+        if (syncService.isDisposed || controller.isDisposed) return;
+        try {
+          syncService.saveConfig(controller, configToSave);
+        } catch (_) {}
+      });
+    }
     super.dispose();
   }
 
@@ -1217,89 +1230,92 @@ class _SettingsBackupSubpageState extends State<SettingsBackupSubpage> {
                       ],
                     ),
                   ),
-                  _hairline(pal),
-                  // 同步目录行
-                  GestureDetector(
-                    key: const ValueKey('backup-pick-folder'),
-                    behavior: HitTestBehavior.opaque,
-                    onTap: isBusy ? null : _onPickBackupFolder,
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.folder_outlined,
-                            size: 18,
-                            color: isBusy ? pal.textMuted : pal.todayBadgeBg,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    txt.backupFolder,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w500,
-                                      color: isBusy
-                                          ? pal.textMuted
-                                          : pal.textPrimary,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                Flexible(
-                                  child: Text(
-                                    folderLabel.isNotEmpty
-                                        ? folderLabel
-                                        : txt.defaultFolder,
-                                    textAlign: TextAlign.end,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      color: pal.textSecondary,
-                                    ),
-                                  ),
-                                ),
-                              ],
+                  if (!Platform.isIOS) ...[
+                    _hairline(pal),
+                    // 同步目录行（Android SAF 外部备份目录）
+                    GestureDetector(
+                      key: const ValueKey('backup-pick-folder'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: isBusy ? null : _onPickBackupFolder,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.folder_outlined,
+                              size: 18,
+                              color: isBusy ? pal.textMuted : pal.todayBadgeBg,
                             ),
-                          ),
-                          if (displayCfg.localDir.isNotEmpty) ...[
-                            const SizedBox(width: 4),
-                            GestureDetector(
-                              key: const ValueKey('backup-reset-folder'),
-                              behavior: HitTestBehavior.opaque,
-                              onTap: isBusy ? null : _onResetBackupFolder,
-                              child: Tooltip(
-                                message: txt.resetDefault,
-                                child: SizedBox(
-                                  width: 28,
-                                  height: 28,
-                                  child: Icon(
-                                    Icons.close_rounded,
-                                    size: 16,
-                                    color: pal.textMuted,
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      txt.backupFolder,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w500,
+                                        color: isBusy
+                                            ? pal.textMuted
+                                            : pal.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Flexible(
+                                    child: Text(
+                                      folderLabel.isNotEmpty
+                                          ? folderLabel
+                                          : txt.defaultFolder,
+                                      textAlign: TextAlign.end,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        color: pal.textSecondary,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (displayCfg.localDir.isNotEmpty) ...[
+                              const SizedBox(width: 4),
+                              GestureDetector(
+                                key: const ValueKey('backup-reset-folder'),
+                                behavior: HitTestBehavior.opaque,
+                                onTap: isBusy ? null : _onResetBackupFolder,
+                                child: Tooltip(
+                                  message: txt.resetDefault,
+                                  child: SizedBox(
+                                    width: 28,
+                                    height: 28,
+                                    child: Icon(
+                                      Icons.close_rounded,
+                                      size: 16,
+                                      color: pal.textMuted,
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                          ] else ...[
-                            const SizedBox(width: 4),
-                            Icon(
-                              Icons.chevron_right_rounded,
-                              size: 18,
-                              color: pal.textMuted,
-                            ),
+                            ] else ...[
+                              const SizedBox(width: 4),
+                              Icon(
+                                Icons.chevron_right_rounded,
+                                size: 18,
+                                color: pal.textMuted,
+                              ),
+                            ],
                           ],
-                        ],
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                   _hairline(pal),
                   // 2×2 高扫视动作网格
                   Padding(

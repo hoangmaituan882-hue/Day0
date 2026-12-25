@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 
   private var platformChannel: FlutterMethodChannel?
   private var pendingPickResult: FlutterResult?
+  private var isPresentingModal = false
 
   override func application(
     _ application: UIApplication,
@@ -85,9 +86,14 @@ import UniformTypeIdentifiers
   }
 
   private func canPresent(on presenter: UIViewController) -> Bool {
-    return !presenter.isBeingPresented
+    return !isPresentingModal
+      && !presenter.isBeingPresented
       && !presenter.isBeingDismissed
       && presenter.presentedViewController == nil
+  }
+
+  private func isPresenterAttachedToWindow(_ presenter: UIViewController) -> Bool {
+    return presenter.viewIfLoaded?.window != nil
   }
 
   private func pruneStaleShareCache() {
@@ -174,9 +180,23 @@ import UniformTypeIdentifiers
       }
 
       DispatchQueue.main.async { [weak self] in
-        guard let self = self, let presenter = self.topViewController() else {
+        guard let self = self else {
           try? FileManager.default.removeItem(at: callDir)
           result(false)
+          return
+        }
+        guard
+          let presenter = self.rootViewController(),
+          self.isPresenterAttachedToWindow(presenter)
+        else {
+          try? FileManager.default.removeItem(at: callDir)
+          result(
+            FlutterError(
+              code: "PRESENTATION_UNAVAILABLE",
+              message: "Root view controller is not attached to an active window",
+              details: nil
+            )
+          )
           return
         }
         guard self.canPresent(on: presenter) else {
@@ -206,7 +226,9 @@ import UniformTypeIdentifiers
         }
 
         var settled = false
-        activityVC.completionWithItemsHandler = { _, completed, _, error in
+        self.isPresentingModal = true
+        activityVC.completionWithItemsHandler = { [weak self] _, completed, _, error in
+          self?.isPresentingModal = false
           try? FileManager.default.removeItem(at: callDir)
           guard !settled else { return }
           settled = true
@@ -217,6 +239,20 @@ import UniformTypeIdentifiers
           }
         }
         presenter.present(activityVC, animated: true, completion: nil)
+        if presenter.presentedViewController == nil && !activityVC.isBeingPresented {
+          self.isPresentingModal = false
+          try? FileManager.default.removeItem(at: callDir)
+          if !settled {
+            settled = true
+            result(
+              FlutterError(
+                code: "PRESENTATION_UNAVAILABLE",
+                message: "Unable to present activity view controller",
+                details: nil
+              )
+            )
+          }
+        }
       }
     }
   }
@@ -237,8 +273,17 @@ import UniformTypeIdentifiers
         )
         return
       }
-      guard let presenter = self.topViewController() else {
-        result(nil)
+      guard
+        let presenter = self.rootViewController(),
+        self.isPresenterAttachedToWindow(presenter)
+      else {
+        result(
+          FlutterError(
+            code: "PRESENTATION_UNAVAILABLE",
+            message: "Root view controller is not attached to an active window",
+            details: nil
+          )
+        )
         return
       }
       guard self.canPresent(on: presenter) else {
@@ -268,12 +313,25 @@ import UniformTypeIdentifiers
       picker.allowsMultipleSelection = false
       picker.delegate = self
       picker.presentationController?.delegate = self
+      self.isPresentingModal = true
       self.pendingPickResult = result
       presenter.present(picker, animated: true, completion: nil)
+      if presenter.presentedViewController == nil && !picker.isBeingPresented {
+        self.isPresentingModal = false
+        self.pendingPickResult = nil
+        result(
+          FlutterError(
+            code: "PRESENTATION_UNAVAILABLE",
+            message: "Unable to present document picker",
+            details: nil
+          )
+        )
+      }
     }
   }
 
   func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    isPresentingModal = false
     let res = pendingPickResult
     pendingPickResult = nil
     guard let callback = res else { return }
@@ -396,30 +454,28 @@ import UniformTypeIdentifiers
   }
 
   func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    isPresentingModal = false
     let res = pendingPickResult
     pendingPickResult = nil
     res?(nil)
   }
 
   func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+    isPresentingModal = false
     if let res = pendingPickResult {
       pendingPickResult = nil
       res(nil)
     }
   }
 
-  private func topViewController() -> UIViewController? {
+  private func rootViewController() -> UIViewController? {
     let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
     let activeScene = windowScenes.first { $0.activationState == .foregroundActive }
+      ?? windowScenes.first { $0.activationState == .foregroundInactive }
       ?? windowScenes.first
-    let rootVC = activeScene?.windows.first(where: { $0.isKeyWindow })?.rootViewController
+    return activeScene?.windows.first(where: { $0.isKeyWindow })?.rootViewController
       ?? activeScene?.windows.first?.rootViewController
       ?? self.window?.rootViewController
-    var current = rootVC
-    while let presented = current?.presentedViewController {
-      current = presented
-    }
-    return current
   }
 
   private func sanitizeFilename(_ raw: String?, fallback: String) -> String {

@@ -87,6 +87,8 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
   FixedExtentScrollController? _dayWheelCtrl;
   FixedExtentScrollController? _hourWheelCtrl;
   FixedExtentScrollController? _minWheelCtrl;
+  late DateTime _wheelBaseDay;
+  late int _wheelDayCount;
 
   // 机械刻度尺滑动拨盘状态（5m 精度 + 30m/1h 物理卡顿感）
   bool _rulerScrubbing = false;
@@ -111,9 +113,39 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
   bool _manualPrepPicked = false;
   late final bool _isPrefilled;
 
+  static const int _minDurationMins = 15;
+  static const int _maxStartMin = 23 * 60 + 45;
+
+  static int _rawEventEndMin(CalendarEvent e) {
+    final sd = dateOnly(e.startDate);
+    final ed = dateOnly(e.endDate);
+    if (!e.allDay && ed.isAfter(sd) && e.endMin < e.startMin) {
+      return 24 * 60 + e.endMin;
+    }
+    return e.endMin;
+  }
+
   bool get _isEdit => widget.editing != null;
-  int get _maxDayEndHour => widget.controller.prefs.clampedDayEndHour;
+  int get _maxDayEndHour {
+    final prefEnd = widget.controller.prefs.clampedDayEndHour;
+    final editing = widget.editing;
+    if (editing == null) return prefEnd;
+    final editEndHour = (_rawEventEndMin(editing) / 60).ceil();
+    return math.max(prefEnd, editEndHour).clamp(24, maxDayEndHour);
+  }
+
   int get _maxDayEndMins => _maxDayEndHour * 60;
+
+  ({DateTime baseDay, int dayCount}) _computeDateWheelBounds(DateTime anchor) {
+    final today = dateOnly(widget.controller.today);
+    final minDefault = _addDays(today, -30);
+    final maxDefault = _addDays(today, 150);
+    final minForDate = _addDays(anchor, -30);
+    final maxForDate = _addDays(anchor, 30);
+    final baseDay = minForDate.isBefore(minDefault) ? minForDate : minDefault;
+    final endDay = maxForDate.isAfter(maxDefault) ? maxForDate : maxDefault;
+    return (baseDay: baseDay, dayCount: _daysBetween(baseDay, endDay) + 1);
+  }
 
   static DateTime _addDays(DateTime d, int delta) =>
       DateTime(d.year, d.month, d.day + delta);
@@ -150,15 +182,14 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
     _notesFocus = FocusNode()..addListener(_onFocusChanged);
 
     _date = dateOnly(e?.startDate ?? widget.initialDate);
+    final initialWheelBounds = _computeDateWheelBounds(_date);
+    _wheelBaseDay = initialWheelBounds.baseDay;
+    _wheelDayCount = initialWheelBounds.dayCount;
     final rawStart = e?.startMin ?? widget.initialStartMin;
-    if (_isEdit) {
-      _startMin = rawStart.clamp(0, _maxDayEndMins - 5);
-      _endMin = e!.effectiveEndMin.clamp(_startMin + 5, _maxDayEndMins);
-    } else {
-      final maxStart = math.min(23 * 60 + 45, _maxDayEndMins - 15);
-      _startMin = rawStart.clamp(0, maxStart);
-      _endMin = widget.initialEndMin.clamp(_startMin + 15, _maxDayEndMins);
-    }
+    final maxStart = math.min(_maxStartMin, _maxDayEndMins - _minDurationMins);
+    _startMin = rawStart.clamp(0, maxStart);
+    final rawEnd = _isEdit ? _rawEventEndMin(e!) : widget.initialEndMin;
+    _endMin = rawEnd.clamp(_startMin + _minDurationMins, _maxDayEndMins);
     _allDay = e?.allDay ?? false;
     _color =
         e?.color ??
@@ -212,12 +243,19 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
 
   void _prepareWheelControllers(bool isStart) {
     final activeMin = isStart ? _startMin : _endMin;
-    final baseDay = _addDays(widget.controller.today, -30);
-    final dayIdx = _daysBetween(baseDay, _date).clamp(0, 180);
+    final bounds = _computeDateWheelBounds(_date);
+    _wheelBaseDay = bounds.baseDay;
+    _wheelDayCount = bounds.dayCount;
+    final dayIdx = _daysBetween(
+      _wheelBaseDay,
+      _date,
+    ).clamp(0, _wheelDayCount - 1);
     final maxH = isStart ? 23 : _maxDayEndHour;
     final h = (activeMin ~/ 60).clamp(0, maxH);
     final s = (!isStart && h >= _maxDayEndHour)
         ? 0
+        : (isStart && h >= 23)
+        ? ((activeMin % 60) ~/ 5).clamp(0, 9)
         : ((activeMin % 60) ~/ 5).clamp(0, 11);
 
     final oldDay = _dayWheelCtrl;
@@ -378,16 +416,16 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
             if (res.spec.time != null && res.spec.time!['type'] == 'exact') {
               _startMin = (res.spec.time!['value'] as num).toInt().clamp(
                 0,
-                23 * 60 + 55,
+                _maxStartMin,
               );
               _endMin = (_startMin + effDur).clamp(
-                _startMin + 5,
+                _startMin + _minDurationMins,
                 _maxDayEndMins,
               );
             } else if (_manualDurationOverride != null ||
                 res.spec.tokens.any((t) => t.kind == 'duration')) {
               _endMin = (_startMin + effDur).clamp(
-                _startMin + 5,
+                _startMin + _minDurationMins,
                 _maxDayEndMins,
               );
             }
@@ -415,15 +453,19 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
   bool get _hasNlTokens =>
       !_isEdit && !_isPrefilled && _nlSpec != null && _nlSpec!.tokens.isNotEmpty;
 
-  int get _durationMins => (_endMin - _startMin).clamp(5, 12 * 60);
+  int get _durationMins =>
+      (_endMin - _startMin).clamp(_minDurationMins, 12 * 60);
 
   void _setDuration(int mins) {
-    final d = mins.clamp(5, 8 * 60);
+    final d = mins.clamp(_minDurationMins, 8 * 60);
     setState(() {
       _allDay = false;
       _allDayOverride = null;
       _manualDurationOverride = d;
-      _endMin = (_startMin + d).clamp(_startMin + 5, _maxDayEndMins);
+      _endMin = (_startMin + d).clamp(
+        _startMin + _minDurationMins,
+        _maxDayEndMins,
+      );
     });
     if (_hasNlTokens) {
       _refreshNl();
@@ -1308,15 +1350,26 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
     final activeMin = isStart ? _startMin : _endMin;
     final activeHour = (activeMin ~/ 60).clamp(0, maxH);
     final atMaxEndHour = !isStart && activeHour >= _maxDayEndHour;
-    final activeStep = atMaxEndHour ? 0 : ((activeMin % 60) ~/ 5).clamp(0, 11);
-    final baseDay = _addDays(widget.controller.today, -30);
-    final dayIndex = _daysBetween(baseDay, _date).clamp(0, 180);
+    final atMaxStartHour = isStart && activeHour >= 23;
+    final activeStep = atMaxEndHour
+        ? 0
+        : atMaxStartHour
+        ? ((activeMin % 60) ~/ 5).clamp(0, 9)
+        : ((activeMin % 60) ~/ 5).clamp(0, 11);
+    final baseDay = _wheelBaseDay;
+    final dayCount = _wheelDayCount;
+    final dayIndex = _daysBetween(baseDay, _date).clamp(0, dayCount - 1);
 
     void applyTime(DateTime nextDate, int h, int m5) {
-      final effM5 = (!isStart && h >= _maxDayEndHour) ? 0 : m5;
+      final effM5 = (!isStart && h >= _maxDayEndHour)
+          ? 0
+          : (isStart && h >= 23 && m5 > 9)
+          ? 9
+          : m5;
       final mins = h * 60 + effM5 * 5;
+      final clampedStart = isStart ? mins.clamp(0, _maxStartMin) : _startMin;
       final clampedEnd = !isStart
-          ? mins.clamp(_startMin + 5, _maxDayEndMins)
+          ? mins.clamp(_startMin + _minDurationMins, _maxDayEndMins)
           : _endMin;
       HapticFeedback.selectionClick();
       setState(() {
@@ -1324,8 +1377,11 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
         _date = nextDate;
         if (isStart) {
           final dur = _durationMins;
-          _startMin = mins.clamp(0, 23 * 60 + 50);
-          _endMin = (_startMin + dur).clamp(_startMin + 5, _maxDayEndMins);
+          _startMin = clampedStart;
+          _endMin = (_startMin + dur).clamp(
+            _startMin + _minDurationMins,
+            _maxDayEndMins,
+          );
         } else {
           _endMin = clampedEnd;
         }
@@ -1335,7 +1391,20 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
             _durationMins != 30 &&
             _durationMins != 60;
       });
-      if (!isStart && h >= _maxDayEndHour) {
+      if (isStart && h >= 23 && m5 > 9) {
+        final ctrl = _minWheelCtrl;
+        if (ctrl != null && ctrl.hasClients && ctrl.selectedItem != 9) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted &&
+                identical(_minWheelCtrl, ctrl) &&
+                _drawer == _InlineDrawer.startWheel &&
+                ctrl.hasClients &&
+                ctrl.selectedItem != 9) {
+              ctrl.jumpToItem(9);
+            }
+          });
+        }
+      } else if (!isStart && h >= _maxDayEndHour) {
         final ctrl = _minWheelCtrl;
         if (ctrl != null && ctrl.hasClients && ctrl.selectedItem != 0) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1427,7 +1496,7 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                       activeStep,
                     ),
                     childDelegate: ListWheelChildBuilderDelegate(
-                      childCount: 181,
+                      childCount: dayCount,
                       builder: (_, idx) {
                         final d = _addDays(baseDay, idx);
                         final sel = idx == dayIndex;
@@ -1503,7 +1572,9 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                       childCount: 12,
                       builder: (_, s) {
                         final sel = s == activeStep;
-                        final disabled = atMaxEndHour && s > 0;
+                        final disabled =
+                            (atMaxEndHour && s > 0) ||
+                            (atMaxStartHour && s > 9);
                         return Center(
                           child: Text(
                             (s * 5).toString().padLeft(2, '0'),
@@ -1555,13 +1626,16 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
           _allDayOverride = null;
           _drawer = _InlineDrawer.none;
           _rulerOriginX = d.localPosition.dx;
-          _rulerOriginDur = _durationMins.clamp(5, 6 * 60);
+          _rulerOriginDur = _durationMins.clamp(_minDurationMins, 6 * 60);
         });
       },
       onHorizontalDragUpdate: (d) {
         final dx = d.localPosition.dx - _rulerOriginX;
         final deltaMins = (dx / 6.0).round() * 5;
-        final next = (_rulerOriginDur + deltaMins).clamp(5, 6 * 60);
+        final next = (_rulerOriginDur + deltaMins).clamp(
+          _minDurationMins,
+          6 * 60,
+        );
         if (next != _durationMins) {
           if (next % 30 == 0) {
             HapticFeedback.lightImpact();

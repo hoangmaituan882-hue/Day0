@@ -65,6 +65,7 @@ pub struct UpdateRuntime {
     pub modal_mode: UpdateModalMode,
     pub last_checked_at: Option<Instant>,
     pub check_gen: u64,
+    pub download_gen: u64,
     pub download_cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -290,19 +291,36 @@ fn download_once_winhttp(
     }
 
     let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    let rest = url
-        .trim()
+    let trimmed_url = url.trim();
+    if trimmed_url.contains('\\')
+        || trimmed_url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("下载地址格式无效".to_string());
+    }
+    let rest = trimmed_url
         .strip_prefix("https://")
         .ok_or_else(|| "仅支持 HTTPS 下载地址".to_string())?;
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
-            (h, p.parse::<u16>().unwrap_or(443))
+    let rest_no_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_owned) = match rest_no_frag.find(['/', '?']) {
+        Some(idx) => {
+            let tail = &rest_no_frag[idx..];
+            let p = if tail.starts_with('/') {
+                tail.to_string()
+            } else {
+                format!("/{tail}")
+            };
+            (&rest_no_frag[..idx], p)
         }
-        _ => (authority, 443),
+        None => (rest_no_frag, "/".to_string()),
+    };
+    let path = path_owned.as_str();
+    if authority.is_empty() || authority.contains('@') {
+        return Err("下载地址格式无效".to_string());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if p == "443" => (h, 443u16),
+        Some(_) => return Err("仅支持 HTTPS 默认端口下载".to_string()),
+        None => (authority, 443u16),
     };
 
     let agent = to_wide(&format!("Day0/{CURRENT_VERSION}"));
@@ -513,6 +531,7 @@ fn download_file_winhttp(
 /// 下载、校验 SHA-256 并解压新版本 `day0.exe`，返回 `(staging_dir, new_exe_path)`。
 fn download_and_stage_update(
     info: &ReleaseInfo,
+    req_gen: u64,
     downloaded: &Arc<AtomicU64>,
     total: &Arc<AtomicU64>,
     cancel: &Arc<AtomicBool>,
@@ -553,7 +572,7 @@ fn download_and_stage_update(
             }
         })
         .collect();
-    let staging_dir = std::env::temp_dir().join(format!("day0-update-{safe_tag}"));
+    let staging_dir = std::env::temp_dir().join(format!("day0-update-{safe_tag}-{req_gen}"));
     if staging_dir.exists() {
         let _ = fs::remove_dir_all(&staging_dir);
     }
@@ -664,59 +683,120 @@ fn find_extracted_exe(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// 生成并分离启动 Windows 原子替换脚本，在当前进程退出后覆盖 `day0.exe` 并自动重启。
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn ps_utf8_path_expr(s: &str) -> String {
+    let b64 = base64_encode(s.as_bytes());
+    format!("[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))")
+}
+
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64_encode(&bytes)
+}
+
+fn build_windows_swap_ps_script(
+    pid: u32,
+    staged_exe: &Path,
+    current_exe: &Path,
+    staging_dir: &Path,
+) -> String {
+    let src_expr = ps_utf8_path_expr(&staged_exe.to_string_lossy());
+    let dst_raw = current_exe.to_string_lossy();
+    let dst_expr = ps_utf8_path_expr(&dst_raw);
+    let bak_expr = ps_utf8_path_expr(&format!("{dst_raw}.old"));
+    let stg_expr = ps_utf8_path_expr(&staging_dir.to_string_lossy());
+
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+        $targetPid = {pid}\n\
+        $src = {src_expr}\n\
+        $dst = {dst_expr}\n\
+        $bak = {bak_expr}\n\
+        $stg = {stg_expr}\n\
+        for ($i = 0; $i -lt 120; $i++) {{\n\
+            if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}\n\
+            Start-Sleep -Milliseconds 500\n\
+        }}\n\
+        $moved = $false\n\
+        try {{\n\
+            if (Test-Path -LiteralPath $bak) {{\n\
+                Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\n\
+            }}\n\
+            for ($j = 0; $j -lt 10; $j++) {{\n\
+                try {{\n\
+                    Move-Item -LiteralPath $dst -Destination $bak -Force\n\
+                    $moved = $true\n\
+                    break\n\
+                }} catch {{\n\
+                    if ($j -eq 9) {{ throw }}\n\
+                    Start-Sleep -Milliseconds 250\n\
+                }}\n\
+            }}\n\
+            Copy-Item -LiteralPath $src -Destination $dst -Force\n\
+        }} catch {{\n\
+            if ($moved -and (Test-Path -LiteralPath $bak)) {{\n\
+                if (Test-Path -LiteralPath $dst) {{\n\
+                    Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue\n\
+                }}\n\
+                Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue\n\
+            }}\n\
+            exit 1\n\
+        }}\n\
+        Start-Process -FilePath $dst\n\
+        Start-Sleep -Seconds 2\n\
+        Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\n\
+        Remove-Item -LiteralPath $stg -Recurse -Force -ErrorAction SilentlyContinue\n"
+    )
+}
+
+/// 通过 UTF-16LE Base64 PowerShell 隐藏进程在当前进程退出后原子覆盖 `day0.exe` 并自动重启。
 #[cfg(windows)]
 fn launch_windows_swap_script(staging_dir: &Path, staged_exe: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     let current_exe =
         std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
     let pid = std::process::id();
-    let script_path = staging_dir.join("apply-update.cmd");
+    let script = build_windows_swap_ps_script(pid, staged_exe, &current_exe, staging_dir);
+    let encoded = encode_powershell_utf16le_base64(&script);
 
-    let src = staged_exe.to_string_lossy();
-    let dst = current_exe.to_string_lossy();
-    let stg = staging_dir.to_string_lossy();
-
-    let script = format!(
-        "@echo off\r\n\
-        chcp 65001 >nul\r\n\
-        set \"PID={pid}\"\r\n\
-        set \"SRC={src}\"\r\n\
-        set \"DST={dst}\"\r\n\
-        set \"BAK={dst}.old\"\r\n\
-        set /a RETRIES=0\r\n\
-        :waitloop\r\n\
-        tasklist /FI \"PID eq %PID%\" 2>nul | find /I \"%PID%\" >nul\r\n\
-        if not errorlevel 1 (\r\n\
-            set /a RETRIES+=1\r\n\
-            if %RETRIES% GEQ 60 goto swap\r\n\
-            ping -n 2 127.0.0.1 >nul\r\n\
-            goto waitloop\r\n\
-        )\r\n\
-        :swap\r\n\
-        if exist \"%BAK%\" del /f /q \"%BAK%\" >nul 2>&1\r\n\
-        move /y \"%DST%\" \"%BAK%\" >nul 2>&1\r\n\
-        copy /y \"%SRC%\" \"%DST%\" >nul 2>&1\r\n\
-        if errorlevel 1 (\r\n\
-            if exist \"%BAK%\" move /y \"%BAK%\" \"%DST%\" >nul 2>&1\r\n\
-            exit /b 1\r\n\
-        )\r\n\
-        start \"\" \"%DST%\"\r\n\
-        ping -n 3 127.0.0.1 >nul\r\n\
-        if exist \"%BAK%\" del /f /q \"%BAK%\" >nul 2>&1\r\n\
-        rmdir /s /q \"{stg}\" >nul 2>&1\r\n"
-    );
-
-    fs::write(&script_path, script.as_bytes())
-        .map_err(|e| format!("写入更新安装脚本失败：{e}"))?;
-
-    std::process::Command::new("cmd.exe")
-        .arg("/C")
-        .arg(&script_path)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("启动更新安装进程失败：{e}"))?;
 
@@ -758,7 +838,13 @@ impl Day0App {
                             let skipped = this.prefs.skipped_update_version.trim();
                             let is_skipped = !skipped.is_empty() && skipped == info.version;
                             this.updater.status = UpdateStatus::Available(info);
-                            if manual || (!is_skipped && !this.onboarding_open) {
+                            if manual
+                                || (!is_skipped
+                                    && !this.onboarding_open
+                                    && !this.is_conflict_sheet_open()
+                                    && this.draft.is_none()
+                                    && this.nl_mode != crate::ui::nl_composer::NlMode::Composing)
+                            {
                                 this.updater.modal_mode = UpdateModalMode::UpdateAvailable;
                                 this.updater.modal_open = true;
                             }
@@ -824,6 +910,7 @@ impl Day0App {
 
     /// 取消正在进行的更新下载。
     pub(crate) fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        self.updater.download_gen = self.updater.download_gen.wrapping_add(1);
         if let Some(flag) = self.updater.download_cancel.take() {
             flag.store(true, Ordering::Release);
         }
@@ -845,6 +932,8 @@ impl Day0App {
             return;
         }
 
+        self.updater.download_gen = self.updater.download_gen.wrapping_add(1);
+        let req_gen = self.updater.download_gen;
         let cancel = Arc::new(AtomicBool::new(false));
         let downloaded = Arc::new(AtomicU64::new(0));
         let total = Arc::new(AtomicU64::new(info.asset_size));
@@ -872,8 +961,11 @@ impl Day0App {
                 }
                 let d = dl_poll.load(Ordering::Acquire);
                 let t = tot_poll.load(Ordering::Acquire);
-                let alive = weak
+                let keep_polling = weak
                     .update(cx, |this, cx| {
+                        if this.updater.download_gen != req_gen {
+                            return false;
+                        }
                         if let UpdateStatus::Downloading {
                             downloaded, total, ..
                         } = &mut this.updater.status
@@ -883,10 +975,13 @@ impl Day0App {
                                 *total = t;
                                 cx.notify();
                             }
+                            true
+                        } else {
+                            false
                         }
                     })
-                    .is_ok();
-                if !alive {
+                    .unwrap_or(false);
+                if !keep_polling {
                     break;
                 }
             }
@@ -901,14 +996,23 @@ impl Day0App {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    download_and_stage_update(&info_bg, &dl_bg, &tot_bg, &cancel_bg)
+                    download_and_stage_update(&info_bg, req_gen, &dl_bg, &tot_bg, &cancel_bg)
                 })
                 .await;
             done_flag.store(true, Ordering::Release);
 
             let _ = weak.update(cx, |this, cx| {
+                if this.updater.download_gen != req_gen {
+                    if let Ok((staging_dir, _)) = result {
+                        let _ = fs::remove_dir_all(&staging_dir);
+                    }
+                    return;
+                }
                 this.updater.download_cancel = None;
                 if cancel.load(Ordering::Acquire) {
+                    if let Ok((staging_dir, _)) = result {
+                        let _ = fs::remove_dir_all(&staging_dir);
+                    }
                     this.updater.status = UpdateStatus::Available(info);
                     cx.notify();
                     return;
@@ -1504,3 +1608,70 @@ impl Day0App {
 }
 
 pub(crate) const UPDATE_MODAL_SPRING: crate::kit::Spring = SPRING_REEL;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base64_decode(input: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = 0u32;
+        let mut bits = 0u8;
+        for b in input.bytes() {
+            if b == b'=' {
+                break;
+            }
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => panic!("unexpected base64 byte: {b}"),
+            };
+            buf = (buf << 6) | (val as u32);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xFF) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn powershell_swap_script_utf16le_base64_and_special_path_quoting() {
+        let staged = Path::new(r"C:\Users\林泽 O'Brien\AppData\Local\Temp\day0-update-v1.0-3\day0.exe");
+        let current = Path::new("E:\\程序 100% & $test\\O'Day\\‘智能引号’\\中文目录\\day0.exe");
+        let staging = Path::new(r"C:\Users\林泽 O'Brien\AppData\Local\Temp\day0-update-v1.0-3");
+
+        let script = build_windows_swap_ps_script(4242, staged, current, staging);
+        assert!(script.contains("$targetPid = 4242"));
+        // Paths are Base64-UTF8 encoded so ASCII and Unicode single quotes can never break PS parsing
+        assert!(!script.contains('‘'));
+        assert!(!script.contains('’'));
+        assert!(script.contains(&ps_utf8_path_expr(&staged.to_string_lossy())));
+        assert!(script.contains(&ps_utf8_path_expr(&current.to_string_lossy())));
+        assert!(script.contains(&ps_utf8_path_expr(&format!("{}.old", current.to_string_lossy()))));
+        assert!(script.contains("Move-Item -LiteralPath $dst -Destination $bak -Force"));
+        assert!(script.contains("Copy-Item -LiteralPath $src -Destination $dst -Force"));
+        assert!(script.contains("Start-Process -FilePath $dst"));
+
+        // Verify Base64 UTF-8 payload roundtrips exact path with Unicode smart quotes
+        let dst_b64 = base64_encode(current.to_string_lossy().as_bytes());
+        assert_eq!(
+            String::from_utf8(base64_decode(&dst_b64)).unwrap(),
+            current.to_string_lossy()
+        );
+
+        let encoded = encode_powershell_utf16le_base64(&script);
+        let decoded_bytes = base64_decode(&encoded);
+        assert_eq!(decoded_bytes.len() % 2, 0);
+        let units: Vec<u16> = decoded_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let roundtrip = String::from_utf16(&units).unwrap();
+        assert_eq!(roundtrip, script);
+    }
+}

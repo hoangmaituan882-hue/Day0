@@ -59,9 +59,12 @@ class Day0Bridge {
   }
 
   Map<String, dynamic> invoke(String method, Map<String, dynamic> payload) {
-    final mPtr = method.toNativeUtf8();
-    final pPtr = jsonEncode(payload).toNativeUtf8();
+    final payloadJson = jsonEncode(payload);
+    ffi.Pointer<Utf8>? mPtr;
+    ffi.Pointer<Utf8>? pPtr;
     try {
+      mPtr = method.toNativeUtf8();
+      pPtr = payloadJson.toNativeUtf8();
       final resPtr = _call(mPtr, pPtr);
       try {
         final jsonStr = resPtr.toDartString();
@@ -74,8 +77,8 @@ class Day0Bridge {
         _free(resPtr);
       }
     } finally {
-      calloc.free(mPtr);
-      calloc.free(pPtr);
+      if (mPtr != null) calloc.free(mPtr);
+      if (pPtr != null) calloc.free(pPtr);
     }
   }
 

@@ -2228,8 +2228,8 @@ impl Day0App {
         let notes_changed = has_field(changed_fields, "notes");
         let prio_changed = has_field(changed_fields, "priority");
         let prio_label = match todo.priority {
-            2 => txt.nl_prio_important,
-            3.. => txt.nl_prio_urgent,
+            1 => txt.nl_prio_important,
+            2.. => txt.nl_prio_urgent,
             _ => txt.nl_prio_normal,
         };
         let title_str = if todo.title.trim().is_empty() {

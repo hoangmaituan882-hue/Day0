@@ -2,7 +2,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use chrono::{
-    DateTime, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike,
+    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -199,20 +199,116 @@ pub fn parse_oauth_token_response(raw: &str) -> Result<OAuthTokenReply, String> 
     })
 }
 
-fn parse_rrule_string(rrule: &str) -> Recurrence {
-    let up = rrule.to_uppercase();
-    if up.contains("FREQ=DAILY") {
-        Recurrence::Daily
-    } else if up.contains("FREQ=WEEKLY") {
-        if up.contains("BYDAY=MO,TU,WE,TH,FR") {
-            Recurrence::Weekdays
-        } else {
-            Recurrence::Weekly
+fn weekday_to_ics_code(wd: chrono::Weekday) -> &'static str {
+    match wd {
+        chrono::Weekday::Mon => "MO",
+        chrono::Weekday::Tue => "TU",
+        chrono::Weekday::Wed => "WE",
+        chrono::Weekday::Thu => "TH",
+        chrono::Weekday::Fri => "FR",
+        chrono::Weekday::Sat => "SA",
+        chrono::Weekday::Sun => "SU",
+    }
+}
+
+fn parse_rrule_string(rrule: &str, start_date: NaiveDate) -> Recurrence {
+    let trimmed = rrule.trim();
+    let body = trimmed
+        .strip_prefix("RRULE:")
+        .or_else(|| trimmed.strip_prefix("rrule:"))
+        .unwrap_or(trimmed);
+
+    let mut freq: Option<&str> = None;
+    let mut byday: Option<String> = None;
+    let mut bymonthday: Option<String> = None;
+
+    for part in body.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
         }
-    } else if up.contains("FREQ=MONTHLY") {
-        Recurrence::Monthly
-    } else {
-        Recurrence::None
+        let Some((raw_k, raw_v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = raw_k.trim().to_ascii_uppercase();
+        let val = raw_v.trim().to_ascii_uppercase();
+        match key.as_str() {
+            "FREQ" => {
+                freq = Some(match val.as_str() {
+                    "DAILY" => "DAILY",
+                    "WEEKLY" => "WEEKLY",
+                    "MONTHLY" => "MONTHLY",
+                    _ => return Recurrence::None,
+                });
+            }
+            "INTERVAL" => {
+                if val.parse::<u32>().ok() != Some(1) {
+                    return Recurrence::None;
+                }
+            }
+            "COUNT" | "UNTIL" | "BYMONTH" | "BYYEARDAY" | "BYWEEKNO" | "BYSETPOS" => {
+                return Recurrence::None;
+            }
+            "BYMONTHDAY" => {
+                bymonthday = Some(val);
+            }
+            "BYDAY" => {
+                byday = Some(val);
+            }
+            "WKST" => {}
+            _ => {}
+        }
+    }
+
+    match freq {
+        Some("DAILY") => {
+            if byday.is_some() || bymonthday.is_some() {
+                Recurrence::None
+            } else {
+                Recurrence::Daily
+            }
+        }
+        Some("WEEKLY") => {
+            if bymonthday.is_some() {
+                return Recurrence::None;
+            }
+            match byday.as_deref() {
+                None => Recurrence::Weekly,
+                Some(days) => {
+                    let mut set: Vec<&str> = days
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    set.sort_unstable();
+                    set.dedup();
+                    if set == ["FR", "MO", "TH", "TU", "WE"] {
+                        Recurrence::Weekdays
+                    } else if set.len() == 1 && set[0] == weekday_to_ics_code(start_date.weekday())
+                    {
+                        Recurrence::Weekly
+                    } else {
+                        Recurrence::None
+                    }
+                }
+            }
+        }
+        Some("MONTHLY") => {
+            if byday.is_some() {
+                return Recurrence::None;
+            }
+            match bymonthday.as_deref() {
+                None => Recurrence::Monthly,
+                Some(raw_md) => {
+                    if raw_md.parse::<u32>().ok() == Some(start_date.day()) {
+                        Recurrence::Monthly
+                    } else {
+                        Recurrence::None
+                    }
+                }
+            }
+        }
+        _ => Recurrence::None,
     }
 }
 
@@ -343,7 +439,7 @@ pub fn parse_single_gcal_item(
                 .filter_map(Value::as_str)
                 .find(|s| s.to_uppercase().starts_with("RRULE:"))
         })
-        .map(parse_rrule_string)
+        .map(|s| parse_rrule_string(s, start_date))
         .unwrap_or(Recurrence::None);
 
     let status = item.get("status").and_then(Value::as_str).unwrap_or("confirmed");
@@ -398,6 +494,26 @@ fn normalize_timed_end(
     }
 }
 
+fn timed_event_end_date_mins(ev: &CalendarEvent) -> (NaiveDate, u16) {
+    if ev.end_date > ev.start_date {
+        let extra_days = i64::from(ev.end_min / (24 * 60));
+        (
+            ev.end_date + Duration::days(extra_days),
+            ev.end_min % (24 * 60),
+        )
+    } else {
+        let eff_end = ev.effective_end_min();
+        if eff_end >= 24 * 60 {
+            (
+                ev.start_date + Duration::days(1),
+                (eff_end - 24 * 60).min(23 * 60 + 59),
+            )
+        } else {
+            (ev.start_date, eff_end)
+        }
+    }
+}
+
 /// 将 Day0 本地日程序列化为 Google Calendar API v3 创建/更新请求 JSON。
 pub fn event_to_gcal_payload(ev: &CalendarEvent) -> Value {
     let mut obj = serde_json::Map::new();
@@ -421,16 +537,9 @@ pub fn event_to_gcal_payload(ev: &CalendarEvent) -> Value {
             json!({ "date": end_excl.format("%Y-%m-%d").to_string() }),
         );
     } else {
-        let eff_end = ev.effective_end_min();
         let (start_dt, start_offset_secs) =
             naive_date_mins_to_local_rfc3339_and_offset(ev.start_date, ev.start_min);
-        let (ed, em) = if eff_end > 24 * 60 {
-            (ev.start_date + Duration::days(1), eff_end - 24 * 60)
-        } else if eff_end == 24 * 60 {
-            (ev.start_date + Duration::days(1), 0)
-        } else {
-            (ev.start_date, eff_end)
-        };
+        let (ed, em) = timed_event_end_date_mins(ev);
         let end_dt = naive_date_mins_to_local_rfc3339(ed, em);
         if ev.recurrence.is_recurring() {
             let tz = local_iana_or_offset_tz(start_offset_secs);
@@ -588,7 +697,7 @@ fn parse_ics_datetime(params: &str, val: &str) -> Option<(NaiveDate, Option<u16>
 
     // UTC 时间：`20261224T070000Z`
     if v.ends_with('Z') && v.len() >= 16 {
-        let ndt = NaiveDateTime::parse_from_str(&v[..15], "%Y%m%dT%H%M%S").ok()?;
+        let ndt = NaiveDateTime::parse_from_str(v.get(..15)?, "%Y%m%dT%H%M%S").ok()?;
         let utc = chrono::Utc.from_utc_datetime(&ndt);
         let local = utc.with_timezone(&Local);
         let mins = (local.hour() * 60 + local.minute()) as u16;
@@ -597,7 +706,7 @@ fn parse_ics_datetime(params: &str, val: &str) -> Option<(NaiveDate, Option<u16>
 
     // 本地或带 TZID 时间：`20261224T150000`
     if v.len() >= 15 {
-        let ndt = NaiveDateTime::parse_from_str(&v[..15], "%Y%m%dT%H%M%S").ok()?;
+        let ndt = NaiveDateTime::parse_from_str(v.get(..15)?, "%Y%m%dT%H%M%S").ok()?;
         let mins = (ndt.hour() * 60 + ndt.minute()) as u16;
         return Some((ndt.date(), Some(mins), false));
     }
@@ -704,7 +813,7 @@ pub fn parse_ics_events_with_source(
     let mut dtstart: Option<(NaiveDate, Option<u16>, bool)> = None;
     let mut dtend: Option<(NaiveDate, Option<u16>, bool)> = None;
     let mut duration: Option<Duration> = None;
-    let mut rrule = Recurrence::None;
+    let mut raw_rrule: Option<String> = None;
     let mut status = String::new();
     let mut seq_idx = 0usize;
 
@@ -719,7 +828,7 @@ pub fn parse_ics_events_with_source(
             dtstart = None;
             dtend = None;
             duration = None;
-            rrule = Recurrence::None;
+            raw_rrule = None;
             status.clear();
             continue;
         }
@@ -786,6 +895,10 @@ pub fn parse_ics_events_with_source(
                 };
                 let notes = compose_notes_with_location(&desc, &location);
                 let striped = status.eq_ignore_ascii_case("TENTATIVE");
+                let recurrence = raw_rrule
+                    .as_deref()
+                    .map(|r| parse_rrule_string(r, sd))
+                    .unwrap_or(Recurrence::None);
                 out.push(CalendarEvent {
                     id: stable_external_event_id(&source_tag, &ext_id),
                     title,
@@ -796,7 +909,7 @@ pub fn parse_ics_events_with_source(
                     start_min,
                     end_min,
                     color: default_color,
-                    recurrence: rrule,
+                    recurrence,
                     todo_id: None,
                     completed: false,
                     secondary: false,
@@ -826,7 +939,7 @@ pub fn parse_ics_events_with_source(
             "DTSTART" => dtstart = parse_ics_datetime(params, val),
             "DTEND" => dtend = parse_ics_datetime(params, val),
             "DURATION" => duration = parse_ics_duration(val),
-            "RRULE" => rrule = parse_rrule_string(val),
+            "RRULE" => raw_rrule = Some(val.trim().to_string()),
             "STATUS" => status = val.trim().to_string(),
             _ => {}
         }
@@ -902,15 +1015,7 @@ pub fn export_events_to_ics(events: &[CalendarEvent]) -> String {
             ));
         } else {
             let start_min = ev.start_min.min(23 * 60 + 59);
-            let eff_end = ev.effective_end_min();
-            let (ed, em) = if eff_end >= 24 * 60 {
-                (
-                    ev.start_date + Duration::days(1),
-                    (eff_end - 24 * 60).min(23 * 60 + 59),
-                )
-            } else {
-                (ev.start_date, eff_end.min(23 * 60 + 59))
-            };
+            let (ed, em) = timed_event_end_date_mins(ev);
             out.push_str(&format!(
                 "DTSTART:{}T{:02}{:02}00\r\n",
                 ev.start_date.format("%Y%m%d"),
@@ -964,12 +1069,7 @@ pub fn export_single_event_to_ics(ev: &CalendarEvent, uid: &str) -> String {
             end_excl.format("%Y%m%d")
         ));
     } else {
-        let eff_end = ev.effective_end_min();
-        let (ed, em) = if eff_end >= 24 * 60 {
-            (ev.start_date + Duration::days(1), eff_end - 24 * 60)
-        } else {
-            (ev.start_date, eff_end)
-        };
+        let (ed, em) = timed_event_end_date_mins(ev);
         let start_utc = local_date_mins_to_ics_utc(ev.start_date, ev.start_min);
         let end_utc = local_date_mins_to_ics_utc(ed, em);
         out.push_str(&format!("DTSTART:{start_utc}\r\n"));
@@ -1160,5 +1260,106 @@ END:VCALENDAR\r\n";
         assert!(exported.contains("UID:abc@google.com\r\n"));
         assert!(exported.contains("UID:APPLE-UID@day0.local\r\n"));
         assert!(!exported.contains("T240000"));
+    }
+
+    #[test]
+    fn non_ascii_ics_datetime_does_not_panic_and_multiday_and_complex_rrule_handled() {
+        // 1. Non-ASCII DTSTART/DTEND must not panic on byte slice boundaries
+        let bad_ics = "\
+BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\n\
+UID:non-ascii-dt\r\n\
+SUMMARY:Bad Date\r\n\
+DTSTART:2026年12月24日T150000Z\r\n\
+DTEND:2026年12月24日T160000\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        assert!(parse_ics_events(bad_ics, "f", CalendarColor::Sky).is_empty());
+
+        // 2. Multi-day / overnight timed events preserve exact end_date & end_min across all exporters
+        let overnight = CalendarEvent {
+            id: "ev-night".into(),
+            title: "Night Shift".into(),
+            notes: String::new(),
+            start_date: NaiveDate::from_ymd_opt(2026, 12, 26).unwrap(),
+            end_date: NaiveDate::from_ymd_opt(2026, 12, 27).unwrap(),
+            all_day: false,
+            start_min: 22 * 60,
+            end_min: 8 * 60,
+            color: CalendarColor::Sky,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+        };
+        let payload = event_to_gcal_payload(&overnight);
+        assert!(payload["end"]["dateTime"]
+            .as_str()
+            .unwrap()
+            .starts_with("2026-12-27T08:00:00"));
+        let ics_multi = export_events_to_ics(std::slice::from_ref(&overnight));
+        assert!(ics_multi.contains("DTSTART:20261226T220000\r\n"));
+        assert!(ics_multi.contains("DTEND:20261227T080000\r\n"));
+        let single_ics = export_single_event_to_ics(&overnight, "uid-night");
+        let reparsed = parse_ics_events(&single_ics, "rt", CalendarColor::Sky);
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].end_date, overnight.end_date);
+        assert_eq!(reparsed[0].end_min, overnight.end_min);
+
+        // 3. Complex RRULEs with INTERVAL>1 / COUNT / UNTIL / partial BYDAY must return Recurrence::None,
+        //    while standard Google/Apple single-day BYDAY/BYMONTHDAY matching start_date stays recurring.
+        let thu = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(); // Thursday, 24th
+        assert_eq!(parse_rrule_string("RRULE:FREQ=DAILY", thu), Recurrence::Daily);
+        assert_eq!(
+            parse_rrule_string("RRULE:FREQ=DAILY;INTERVAL=1", thu),
+            Recurrence::Daily
+        );
+        assert_eq!(
+            parse_rrule_string("RRULE:FREQ=DAILY;INTERVAL=2", thu),
+            Recurrence::None
+        );
+        assert_eq!(
+            parse_rrule_string("RRULE:FREQ=DAILY;COUNT=5", thu),
+            Recurrence::None
+        );
+        assert_eq!(
+            parse_rrule_string("RRULE:FREQ=WEEKLY;UNTIL=20261231T235959Z", thu),
+            Recurrence::None
+        );
+        assert_eq!(
+            parse_rrule_string("RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR", thu),
+            Recurrence::None
+        );
+        assert_eq!(
+            parse_rrule_string("RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", thu),
+            Recurrence::Weekdays
+        );
+        assert_eq!(
+            parse_rrule_string("RRULE:FREQ=WEEKLY;WKST=SU", thu),
+            Recurrence::Weekly
+        );
+        assert_eq!(
+            parse_rrule_string("RRULE:FREQ=WEEKLY;WKST=SU;BYDAY=TH", thu),
+            Recurrence::Weekly
+        );
+        assert_eq!(
+            parse_rrule_string("RRULE:FREQ=WEEKLY;BYDAY=MO", thu),
+            Recurrence::None
+        );
+        assert_eq!(
+            parse_rrule_string("RRULE:FREQ=MONTHLY;BYMONTHDAY=24", thu),
+            Recurrence::Monthly
+        );
+        assert_eq!(
+            parse_rrule_string("RRULE:FREQ=MONTHLY;BYMONTHDAY=15", thu),
+            Recurrence::None
+        );
     }
 }

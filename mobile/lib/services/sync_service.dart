@@ -127,6 +127,7 @@ class RemoteRevisionEntry {
 
 class Day0SyncService extends ChangeNotifier {
   static const String _syncedFingerprintKey = 'mobile_synced_fingerprint';
+  static const String _syncedPrefsSigKey = 'mobile_synced_prefs_sig';
   static const String _backupFolderLabelKey = 'mobile_backup_folder_label';
   static const String _backupExt = '.day0backup';
   static const Duration _connectTimeout = Duration(seconds: 5);
@@ -154,10 +155,13 @@ class Day0SyncService extends ChangeNotifier {
   int _savedSyncBaseRev = 0;
   List<RemoteRevisionEntry> _remoteRevisions = const <RemoteRevisionEntry>[];
   bool _loadingRevisions = false;
+  int _revisionsGen = 0;
   int _lastAutoSyncAttemptMs = 0;
   int _lastAutoSyncUpToDateMs = 0;
   int _lastFreshnessCheckMs = 0;
   String? _lastAutoBackupFingerprint;
+  String? _lastMirroredSafUri;
+  String? _lastMirroredSafChecksum;
   Day0Bridge? _cachedBridge;
   Day0Controller? _cachedController;
   BackupConfig? _cachedBackupConfig;
@@ -165,6 +169,8 @@ class Day0SyncService extends ChangeNotifier {
   GoogleCalendarConfig? _cachedGoogleConfig;
   int _cachedGoogleEpoch = -1;
   bool _disposed = false;
+
+  bool get isDisposed => _disposed;
 
   bool get busy => _busy;
   String? get statusMessage => _statusMessage;
@@ -262,9 +268,13 @@ class Day0SyncService extends ChangeNotifier {
   }
 
   void clearRemoteRevisions() {
-    if (_remoteHeadRev == 0 && _remoteRevisions.isEmpty) return;
+    _revisionsGen += 1;
+    if (_remoteHeadRev == 0 && _remoteRevisions.isEmpty && !_loadingRevisions) {
+      return;
+    }
     _remoteHeadRev = 0;
     _remoteRevisions = const <RemoteRevisionEntry>[];
+    _loadingRevisions = false;
     _safeNotify();
   }
 
@@ -349,6 +359,13 @@ class Day0SyncService extends ChangeNotifier {
         uiFp is String &&
         uiFp.isNotEmpty;
 
+    final rawPrefsSig = cfg.rawExtra[_syncedPrefsSigKey];
+    final uiPrefsSig = controller.mobileUiState.rawExtra[_syncedPrefsSigKey];
+    final needsPrefsSig =
+        !(rawPrefsSig is String && rawPrefsSig.isNotEmpty) &&
+        uiPrefsSig is String &&
+        uiPrefsSig.isNotEmpty;
+
     final hasLocalDir = cfg.localDir.trim().isNotEmpty;
     final rawLabel = cfg.rawExtra[_backupFolderLabelKey];
     final uiLabel = controller.mobileUiState.rawExtra[_backupFolderLabelKey];
@@ -358,12 +375,15 @@ class Day0SyncService extends ChangeNotifier {
         uiLabel is String &&
         uiLabel.trim().isNotEmpty;
 
-    if (!needsFp && !needsLabel) {
+    if (!needsFp && !needsPrefsSig && !needsLabel) {
       return cfg;
     }
     final mergedExtra = Map<String, dynamic>.from(cfg.rawExtra);
     if (needsFp) {
       mergedExtra[_syncedFingerprintKey] = uiFp;
+    }
+    if (needsPrefsSig) {
+      mergedExtra[_syncedPrefsSigKey] = uiPrefsSig;
     }
     if (needsLabel) {
       mergedExtra[_backupFolderLabelKey] = uiLabel.trim();
@@ -385,9 +405,14 @@ class Day0SyncService extends ChangeNotifier {
     final shouldClearFp = urlChanged || clearSyncedFingerprint;
 
     var effective = config;
+    if (prevCfg.localDir.trim() != config.localDir.trim()) {
+      _lastMirroredSafUri = null;
+      _lastMirroredSafChecksum = null;
+    }
     if (urlChanged) {
       final nextExtra = Map<String, dynamic>.from(config.rawExtra)
-        ..remove(_syncedFingerprintKey);
+        ..remove(_syncedFingerprintKey)
+        ..remove(_syncedPrefsSigKey);
       effective = config.copyWith(lastRemoteRev: 0, rawExtra: nextExtra);
       _lastAutoSyncAttemptMs = 0;
       _lastAutoSyncUpToDateMs = 0;
@@ -407,9 +432,11 @@ class Day0SyncService extends ChangeNotifier {
       }
       clearRemoteRevisions();
     } else if (clearSyncedFingerprint &&
-        config.rawExtra.containsKey(_syncedFingerprintKey)) {
+        (config.rawExtra.containsKey(_syncedFingerprintKey) ||
+            config.rawExtra.containsKey(_syncedPrefsSigKey))) {
       final nextExtra = Map<String, dynamic>.from(config.rawExtra)
-        ..remove(_syncedFingerprintKey);
+        ..remove(_syncedFingerprintKey)
+        ..remove(_syncedPrefsSigKey);
       effective = config.copyWith(rawExtra: nextExtra);
     }
 
@@ -460,14 +487,29 @@ class Day0SyncService extends ChangeNotifier {
       if (curUiExtra.containsKey(_syncedFingerprintKey)) {
         ensureNextUiExtra().remove(_syncedFingerprintKey);
       }
-    } else if (effective.rawExtra.containsKey(_syncedFingerprintKey)) {
-      final rawFp = effective.rawExtra[_syncedFingerprintKey];
-      if (rawFp is String && rawFp.isNotEmpty) {
-        if (curUiExtra[_syncedFingerprintKey] != rawFp) {
-          ensureNextUiExtra()[_syncedFingerprintKey] = rawFp;
+      if (curUiExtra.containsKey(_syncedPrefsSigKey)) {
+        ensureNextUiExtra().remove(_syncedPrefsSigKey);
+      }
+    } else {
+      if (effective.rawExtra.containsKey(_syncedFingerprintKey)) {
+        final rawFp = effective.rawExtra[_syncedFingerprintKey];
+        if (rawFp is String && rawFp.isNotEmpty) {
+          if (curUiExtra[_syncedFingerprintKey] != rawFp) {
+            ensureNextUiExtra()[_syncedFingerprintKey] = rawFp;
+          }
+        } else if (curUiExtra.containsKey(_syncedFingerprintKey)) {
+          ensureNextUiExtra().remove(_syncedFingerprintKey);
         }
-      } else if (curUiExtra.containsKey(_syncedFingerprintKey)) {
-        ensureNextUiExtra().remove(_syncedFingerprintKey);
+      }
+      if (effective.rawExtra.containsKey(_syncedPrefsSigKey)) {
+        final rawSig = effective.rawExtra[_syncedPrefsSigKey];
+        if (rawSig is String && rawSig.isNotEmpty) {
+          if (curUiExtra[_syncedPrefsSigKey] != rawSig) {
+            ensureNextUiExtra()[_syncedPrefsSigKey] = rawSig;
+          }
+        } else if (curUiExtra.containsKey(_syncedPrefsSigKey)) {
+          ensureNextUiExtra().remove(_syncedPrefsSigKey);
+        }
       }
     }
 
@@ -535,6 +577,34 @@ class Day0SyncService extends ChangeNotifier {
     return '';
   }
 
+  String _readSyncedPrefsSig(BackupConfig cfg, Day0Controller controller) {
+    final fromCfg = cfg.rawExtra[_syncedPrefsSigKey];
+    if (fromCfg is String && fromCfg.isNotEmpty) {
+      return fromCfg;
+    }
+    final fromUi = controller.mobileUiState.rawExtra[_syncedPrefsSigKey];
+    if (fromUi is String && fromUi.isNotEmpty) {
+      return fromUi;
+    }
+    return '';
+  }
+
+  String _prefsSignatureFromBackupRaw(String raw) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        final data = decoded['data'];
+        if (data is Map<String, dynamic>) {
+          final prefsMap = data['prefs'];
+          if (prefsMap is Map<String, dynamic>) {
+            return AppPrefs.fromJson(prefsMap).syncableSignature;
+          }
+        }
+      }
+    } catch (_) {}
+    return '';
+  }
+
   String _effectiveDeviceName(BackupConfig cfg) {
     final trimmed = cfg.deviceName.trim();
     return trimmed.isEmpty ? 'Day0-Mobile' : trimmed;
@@ -586,6 +656,7 @@ class Day0SyncService extends ChangeNotifier {
   Future<LocalSnapshotEntry?> _createLocalSnapshotLocked(
     Day0Controller controller, {
     bool isSafety = false,
+    bool deduplicateSafMirror = false,
   }) async {
     final bridge = controller.bridge;
     if (bridge == null) return null;
@@ -614,34 +685,45 @@ class Day0SyncService extends ChangeNotifier {
     if (!isSafety) {
       final customTreeUri = cfg.localDir.trim();
       if (customTreeUri.startsWith('content://')) {
-        final lang = controller.prefs.lang;
-        try {
-          final mirrored = await Day0PlatformChannel.writeBackupToFolder(
-            treeUri: customTreeUri,
-            filename: filename,
-            content: exported.json,
-          );
-          if (!mirrored &&
-              Platform.isAndroid &&
-              !Platform.environment.containsKey('FLUTTER_TEST')) {
+        final safChecksum =
+            '${exported.checksum}|${exported.screenTimeChecksum ?? ''}';
+        final alreadyMirrored =
+            deduplicateSafMirror &&
+            exported.checksum.isNotEmpty &&
+            _lastMirroredSafUri == customTreeUri &&
+            _lastMirroredSafChecksum == safChecksum;
+        if (!alreadyMirrored) {
+          final lang = controller.prefs.lang;
+          try {
+            final mirrored = await Day0PlatformChannel.writeBackupToFolder(
+              treeUri: customTreeUri,
+              filename: filename,
+              content: exported.json,
+            );
+            if (mirrored) {
+              _lastMirroredSafUri = customTreeUri;
+              _lastMirroredSafChecksum = safChecksum;
+            } else if (Platform.isAndroid &&
+                !Platform.environment.containsKey('FLUTTER_TEST')) {
+              _errorMessage = lang == AppLang.ja
+                  ? 'ローカルに保存しましたが、指定フォルダへの書き出しに失敗しました'
+                  : '已保存本地快照，但写入外部备份文件夹失败';
+            }
+          } on PlatformException catch (e) {
+            if (e.code == 'PERMISSION_LOST') {
+              _errorMessage = lang == AppLang.ja
+                  ? 'ローカルに保存しましたが、指定フォルダの権限が失効しました。再選択してください'
+                  : '已保存本地快照，但外部备份文件夹权限已失效，请重新选择';
+            } else {
+              _errorMessage = lang == AppLang.ja
+                  ? 'ローカルに保存しましたが、指定フォルダへの書き出しに失敗しました'
+                  : '已保存本地快照，但写入外部备份文件夹失败';
+            }
+          } catch (_) {
             _errorMessage = lang == AppLang.ja
                 ? 'ローカルに保存しましたが、指定フォルダへの書き出しに失敗しました'
                 : '已保存本地快照，但写入外部备份文件夹失败';
           }
-        } on PlatformException catch (e) {
-          if (e.code == 'PERMISSION_LOST') {
-            _errorMessage = lang == AppLang.ja
-                ? 'ローカルに保存しましたが、指定フォルダの権限が失効しました。再選択してください'
-                : '已保存本地快照，但外部备份文件夹权限已失效，请重新选择';
-          } else {
-            _errorMessage = lang == AppLang.ja
-                ? 'ローカルに保存しましたが、指定フォルダへの書き出しに失敗しました'
-                : '已保存本地快照，但写入外部备份文件夹失败';
-          }
-        } catch (_) {
-          _errorMessage = lang == AppLang.ja
-              ? 'ローカルに保存しましたが、指定フォルダへの書き出しに失敗しました'
-              : '已保存本地快照，但写入外部备份文件夹失败';
         }
       }
 
@@ -713,7 +795,8 @@ class Day0SyncService extends ChangeNotifier {
       return false;
     }
 
-    final fp = bridge.backupFingerprint();
+    final fp =
+        '${bridge.backupFingerprint()}|${controller.syncablePrefsSignature}';
     if (!force &&
         cfg.lastLocalBackupTs > 0 &&
         _lastAutoBackupFingerprint != null &&
@@ -727,6 +810,7 @@ class Day0SyncService extends ChangeNotifier {
       final created = await _createLocalSnapshotLocked(
         controller,
         isSafety: false,
+        deduplicateSafMirror: !force,
       );
       if (created != null) {
         _lastAutoBackupFingerprint = fp;
@@ -1219,11 +1303,13 @@ class Day0SyncService extends ChangeNotifier {
 
   Future<({int headRev, List<RemoteRevisionEntry> revisions})>
   listServerRevisions(Day0Controller controller) async {
+    final gen = ++_revisionsGen;
     final lang = controller.prefs.lang;
     final cfg = loadConfig(controller);
     if (!cfg.hasValidServer) {
       _remoteHeadRev = 0;
       _remoteRevisions = const <RemoteRevisionEntry>[];
+      _loadingRevisions = false;
       _safeNotify();
       return (headRev: 0, revisions: _remoteRevisions);
     }
@@ -1237,8 +1323,8 @@ class Day0SyncService extends ChangeNotifier {
         token: cfg.serverToken.trim(),
         lang: lang,
       );
-      if (!_isSameActiveServer(controller, baseUrl)) {
-        return (headRev: 0, revisions: const <RemoteRevisionEntry>[]);
+      if (gen != _revisionsGen || !_isSameActiveServer(controller, baseUrl)) {
+        return (headRev: _remoteHeadRev, revisions: _remoteRevisions);
       }
       final unmodifiable = List<RemoteRevisionEntry>.unmodifiable(
         res.revisions,
@@ -1248,15 +1334,17 @@ class Day0SyncService extends ChangeNotifier {
       _errorMessage = null;
       return (headRev: res.headRev, revisions: unmodifiable);
     } catch (e) {
-      if (!_isSameActiveServer(controller, baseUrl)) {
-        return (headRev: 0, revisions: const <RemoteRevisionEntry>[]);
+      if (gen != _revisionsGen || !_isSameActiveServer(controller, baseUrl)) {
+        return (headRev: _remoteHeadRev, revisions: _remoteRevisions);
       }
       final formatted = formatError(e, lang);
       _errorMessage = formatted;
       throw _SyncException(formatted);
     } finally {
-      _loadingRevisions = false;
-      _safeNotify();
+      if (gen == _revisionsGen) {
+        _loadingRevisions = false;
+        _safeNotify();
+      }
     }
   }
 
@@ -1504,6 +1592,7 @@ class Day0SyncService extends ChangeNotifier {
             safetyBackupDir: safetyDir,
             deviceName: deviceName,
           );
+          final resolvedPrefsSig = controller.syncablePrefsSignature;
           localApplied = true;
           _lastAutoBackupFingerprint = null;
 
@@ -1521,17 +1610,19 @@ class Day0SyncService extends ChangeNotifier {
             }
             final freshCfg = loadConfig(controller);
             final hasRemoteFp = resolved.remoteFingerprint.isNotEmpty;
+            final remotePrefsSig = _prefsSignatureFromBackupRaw(remoteRaw);
+            final nextExtra = Map<String, dynamic>.from(freshCfg.rawExtra);
+            if (hasRemoteFp) {
+              nextExtra[_syncedFingerprintKey] = resolved.remoteFingerprint;
+              if (remotePrefsSig.isNotEmpty) {
+                nextExtra[_syncedPrefsSigKey] = remotePrefsSig;
+              } else {
+                nextExtra.remove(_syncedPrefsSigKey);
+              }
+            }
             saveConfig(
               controller,
-              freshCfg.copyWith(
-                lastRemoteRev: latestRev,
-                rawExtra: hasRemoteFp
-                    ? {
-                        ...freshCfg.rawExtra,
-                        _syncedFingerprintKey: resolved.remoteFingerprint,
-                      }
-                    : freshCfg.rawExtra,
-              ),
+              freshCfg.copyWith(lastRemoteRev: latestRev, rawExtra: nextExtra),
               clearSyncedFingerprint: !hasRemoteFp,
             );
           } else {
@@ -1573,6 +1664,7 @@ class Day0SyncService extends ChangeNotifier {
                 rawExtra: {
                   ...freshCfg.rawExtra,
                   _syncedFingerprintKey: resolved.fingerprint,
+                  _syncedPrefsSigKey: resolvedPrefsSig,
                 },
               ),
             );
@@ -1817,9 +1909,20 @@ class Day0SyncService extends ChangeNotifier {
       _remoteHeadRev = remoteHeadRev;
       final localFp = bridge.backupFingerprint();
       final syncedFp = _readSyncedFingerprint(cfg, controller);
+      final curPrefsSig = controller.syncablePrefsSignature;
+      final syncedPrefsSig = _readSyncedPrefsSig(cfg, controller);
+      final legacyPrefsDirty =
+          syncedPrefsSig.isEmpty &&
+          (controller.prefsRev > 0 ||
+              (cfg.lastRemoteBackupTs > 0 &&
+                  cfg.lastLocalEditTs > cfg.lastRemoteBackupTs));
+      final prefsDirty =
+          legacyPrefsDirty ||
+          (syncedPrefsSig.isNotEmpty && curPrefsSig != syncedPrefsSig);
       final nowSec = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
 
       if (remoteHeadRev == 0) {
+        final exportedPrefsSig = controller.syncablePrefsSignature;
         final exported = bridge.backupExport(deviceName: deviceName);
         final newRev = await uploadBackupJson(
           serverUrl: baseUrl,
@@ -1842,7 +1945,11 @@ class Day0SyncService extends ChangeNotifier {
           freshCfg.copyWith(
             lastRemoteRev: newRev,
             lastRemoteBackupTs: nowSec,
-            rawExtra: {...freshCfg.rawExtra, _syncedFingerprintKey: localFp},
+            rawExtra: {
+              ...freshCfg.rawExtra,
+              _syncedFingerprintKey: localFp,
+              _syncedPrefsSigKey: exportedPrefsSig,
+            },
           ),
         );
         _lastAutoSyncUpToDateMs = 0;
@@ -1860,7 +1967,8 @@ class Day0SyncService extends ChangeNotifier {
       }
 
       if (remoteHeadRev == cfg.lastRemoteRev) {
-        if (syncedFp.isEmpty || localFp != syncedFp) {
+        if (syncedFp.isEmpty || localFp != syncedFp || prefsDirty) {
+          final exportedPrefsSig = controller.syncablePrefsSignature;
           final exported = bridge.backupExport(deviceName: deviceName);
           final newRev = await uploadBackupJson(
             serverUrl: baseUrl,
@@ -1886,6 +1994,7 @@ class Day0SyncService extends ChangeNotifier {
               rawExtra: {
                 ...freshCfg.rawExtra,
                 _syncedFingerprintKey: localFp,
+                _syncedPrefsSigKey: exportedPrefsSig,
               },
             ),
           );
@@ -1908,6 +2017,19 @@ class Day0SyncService extends ChangeNotifier {
             _savedSyncBaseRev != remoteHeadRev &&
             bridge.backupFingerprint() == localFp) {
           _saveSyncBase(controller, remoteHeadRev);
+        }
+        if (syncedPrefsSig.isEmpty &&
+            controller.syncablePrefsSignature == curPrefsSig) {
+          final freshCfg = loadConfig(controller);
+          saveConfig(
+            controller,
+            freshCfg.copyWith(
+              rawExtra: {
+                ...freshCfg.rawExtra,
+                _syncedPrefsSigKey: curPrefsSig,
+              },
+            ),
+          );
         }
         _pendingConflict = null;
         _conflictBannerDismissed = false;
@@ -1935,16 +2057,30 @@ class Day0SyncService extends ChangeNotifier {
       }
       final remoteInfo = bridge.backupInspect(remoteRaw);
       final latestLocalFp = bridge.backupFingerprint();
-      final localUnchanged = syncedFp.isNotEmpty && latestLocalFp == syncedFp;
+      final latestPrefsSig = controller.syncablePrefsSignature;
+      final latestLegacyPrefsDirty =
+          syncedPrefsSig.isEmpty &&
+          (controller.prefsRev > 0 ||
+              (cfg.lastRemoteBackupTs > 0 &&
+                  cfg.lastLocalEditTs > cfg.lastRemoteBackupTs));
+      final latestPrefsDirty =
+          latestLegacyPrefsDirty ||
+          (syncedPrefsSig.isNotEmpty && latestPrefsSig != syncedPrefsSig);
+      final localUnchanged =
+          syncedFp.isNotEmpty &&
+          latestLocalFp == syncedFp &&
+          !latestPrefsDirty;
       final localEmpty = controller.events.isEmpty && controller.todos.isEmpty;
+      final initialEmptyPull =
+          localEmpty && cfg.lastRemoteRev == 0 && syncedFp.isEmpty;
       final remoteRolledBack =
           remoteHeadRev > 0 &&
           cfg.lastRemoteRev > 0 &&
           remoteHeadRev < cfg.lastRemoteRev;
 
-      if (!remoteRolledBack && (localUnchanged || localEmpty)) {
+      if (!remoteRolledBack && (localUnchanged || initialEmptyPull)) {
         String? safetyDir;
-        if (!localEmpty) {
+        if (!initialEmptyPull) {
           safetyDir = await resolveBackupsDir(cfg);
         }
         if (!_isSameActiveServer(controller, baseUrl)) {
@@ -1955,7 +2091,9 @@ class Day0SyncService extends ChangeNotifier {
         }
         // P2-8: Guard against user edits arriving while awaiting resolveBackupsDir.
         final postAwaitFp = bridge.backupFingerprint();
-        if (postAwaitFp != latestLocalFp) {
+        final postAwaitPrefsSig = controller.syncablePrefsSignature;
+        if (postAwaitFp != latestLocalFp ||
+            postAwaitPrefsSig != latestPrefsSig) {
           return await _resolveDivergenceOrConflict(
             controller: controller,
             baseUrl: baseUrl,
@@ -1977,6 +2115,7 @@ class Day0SyncService extends ChangeNotifier {
         );
         _lastAutoBackupFingerprint = null;
         final newLocalFp = bridge.backupFingerprint();
+        final newPrefsSig = controller.syncablePrefsSignature;
         if (_isSameActiveServer(controller, baseUrl)) {
           _saveSyncBase(controller, remoteHeadRev, raw: remoteRaw);
           final freshCfg = loadConfig(controller);
@@ -1988,13 +2127,14 @@ class Day0SyncService extends ChangeNotifier {
               rawExtra: {
                 ...freshCfg.rawExtra,
                 _syncedFingerprintKey: newLocalFp,
+                _syncedPrefsSigKey: newPrefsSig,
               },
             ),
           );
         } else {
           _saveSyncBase(controller, 0);
         }
-        if (!localEmpty) {
+        if (!initialEmptyPull) {
           await refreshLocalSnapshots(controller);
         }
         _lastAutoSyncUpToDateMs = 0;
@@ -2170,6 +2310,7 @@ class Day0SyncService extends ChangeNotifier {
         safetyBackupDir: safetyDir,
         deviceName: deviceName,
       );
+      final resolvedPrefsSig = controller.syncablePrefsSignature;
       localRestored = true;
       _lastAutoBackupFingerprint = null;
 
@@ -2190,6 +2331,7 @@ class Day0SyncService extends ChangeNotifier {
               rawExtra: {
                 ...freshCfg.rawExtra,
                 _syncedFingerprintKey: resolved.fingerprint,
+                _syncedPrefsSigKey: resolvedPrefsSig,
               },
             ),
           );
@@ -2234,16 +2376,21 @@ class Day0SyncService extends ChangeNotifier {
         }
         final freshCfg = loadConfig(controller);
         final hasRemoteFp = resolved.remoteFingerprint.isNotEmpty;
+        final remotePrefsSig = _prefsSignatureFromBackupRaw(conflict.remoteRaw);
+        final nextExtra = Map<String, dynamic>.from(freshCfg.rawExtra);
+        if (hasRemoteFp) {
+          nextExtra[_syncedFingerprintKey] = resolved.remoteFingerprint;
+          if (remotePrefsSig.isNotEmpty) {
+            nextExtra[_syncedPrefsSigKey] = remotePrefsSig;
+          } else {
+            nextExtra.remove(_syncedPrefsSigKey);
+          }
+        }
         saveConfig(
           controller,
           freshCfg.copyWith(
             lastRemoteRev: conflict.remoteRev,
-            rawExtra: hasRemoteFp
-                ? {
-                    ...freshCfg.rawExtra,
-                    _syncedFingerprintKey: resolved.remoteFingerprint,
-                  }
-                : freshCfg.rawExtra,
+            rawExtra: nextExtra,
           ),
           clearSyncedFingerprint: !hasRemoteFp,
         );
@@ -2286,6 +2433,7 @@ class Day0SyncService extends ChangeNotifier {
             rawExtra: {
               ...freshCfg.rawExtra,
               _syncedFingerprintKey: resolved.fingerprint,
+              _syncedPrefsSigKey: resolvedPrefsSig,
             },
           ),
         );
@@ -2412,6 +2560,12 @@ class Day0SyncService extends ChangeNotifier {
     final token = cfg.serverToken.trim();
     try {
       final safetyDir = await resolveBackupsDir(cfg);
+      if (!_isSameActiveServer(controller, baseUrl)) {
+        return ServerSyncResult(
+          outcome: ServerSyncOutcome.error,
+          message: _syncCancelledMessage(controller.prefs.lang),
+        );
+      }
       final deviceName = _effectiveDeviceName(cfg);
       controller.backupRestore(
         raw: conflict.remoteRaw,
@@ -2421,8 +2575,46 @@ class Day0SyncService extends ChangeNotifier {
       );
       localRestored = true;
       _lastAutoBackupFingerprint = null;
+      final mergedPrefsSig = controller.syncablePrefsSignature;
       final exported = bridge.backupExport(deviceName: deviceName);
       final mergedFp = bridge.backupFingerprint();
+
+      // Anchor sync_base & lastRemoteRev to remote@remoteRev before uploading
+      // so offline/500/409 errors never wipe the 3-way common ancestor.
+      final stillSameBeforeUpload = _isSameActiveServer(controller, baseUrl);
+      if (stillSameBeforeUpload) {
+        _saveSyncBase(
+          controller,
+          conflict.remoteRev,
+          raw: conflict.remoteRaw,
+        );
+        if (conflict.remoteRev > 0) {
+          _remoteHeadRev = conflict.remoteRev;
+        }
+        final freshCfg = loadConfig(controller);
+        saveConfig(
+          controller,
+          freshCfg.copyWith(lastRemoteRev: conflict.remoteRev),
+          clearSyncedFingerprint: true,
+        );
+      } else {
+        _saveSyncBase(controller, 0);
+        saveConfig(
+          controller,
+          loadConfig(controller),
+          clearSyncedFingerprint: true,
+        );
+      }
+      _pendingConflict = null;
+      _conflictBannerDismissed = false;
+      if (!stillSameBeforeUpload) {
+        await refreshLocalSnapshots(controller);
+        return ServerSyncResult(
+          outcome: ServerSyncOutcome.error,
+          message: _syncCancelledMessage(controller.prefs.lang),
+        );
+      }
+
       final newRev = await uploadBackupJson(
         serverUrl: baseUrl,
         token: token,
@@ -2441,7 +2633,11 @@ class Day0SyncService extends ChangeNotifier {
           freshCfg.copyWith(
             lastRemoteRev: newRev,
             lastRemoteBackupTs: nowSec,
-            rawExtra: {...freshCfg.rawExtra, _syncedFingerprintKey: mergedFp},
+            rawExtra: {
+              ...freshCfg.rawExtra,
+              _syncedFingerprintKey: mergedFp,
+              _syncedPrefsSigKey: mergedPrefsSig,
+            },
           ),
         );
       } else {
@@ -2473,14 +2669,6 @@ class Day0SyncService extends ChangeNotifier {
       );
     } on _HeadConflictException catch (hc) {
       if (localRestored) {
-        try {
-          _saveSyncBase(controller, 0);
-          saveConfig(
-            controller,
-            loadConfig(controller),
-            clearSyncedFingerprint: true,
-          );
-        } catch (_) {}
         try {
           await refreshLocalSnapshots(controller);
         } catch (_) {}
@@ -2514,14 +2702,6 @@ class Day0SyncService extends ChangeNotifier {
       }
     } catch (e) {
       if (localRestored) {
-        try {
-          _saveSyncBase(controller, 0);
-          saveConfig(
-            controller,
-            loadConfig(controller),
-            clearSyncedFingerprint: true,
-          );
-        } catch (_) {}
         try {
           await refreshLocalSnapshots(controller);
         } catch (_) {}
@@ -2582,6 +2762,7 @@ class Day0SyncService extends ChangeNotifier {
       localRestored = true;
       _lastAutoBackupFingerprint = null;
       final newFp = bridge.backupFingerprint();
+      final newPrefsSig = controller.syncablePrefsSignature;
       final nowSec = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
       if (_isSameActiveServer(controller, baseUrl)) {
         _saveSyncBase(controller, conflict.remoteRev, raw: conflict.remoteRaw);
@@ -2591,7 +2772,11 @@ class Day0SyncService extends ChangeNotifier {
           freshCfg.copyWith(
             lastRemoteRev: conflict.remoteRev,
             lastRemoteBackupTs: nowSec,
-            rawExtra: {...freshCfg.rawExtra, _syncedFingerprintKey: newFp},
+            rawExtra: {
+              ...freshCfg.rawExtra,
+              _syncedFingerprintKey: newFp,
+              _syncedPrefsSigKey: newPrefsSig,
+            },
           ),
         );
         if (conflict.remoteRev > 0) {
@@ -2675,6 +2860,7 @@ class Day0SyncService extends ChangeNotifier {
     final token = cfg.serverToken.trim();
     try {
       final deviceName = _effectiveDeviceName(cfg);
+      final curPrefsSig = controller.syncablePrefsSignature;
       final exported = bridge.backupExport(deviceName: deviceName);
       final curFp = bridge.backupFingerprint();
       final newRev = await uploadBackupJson(
@@ -2701,7 +2887,11 @@ class Day0SyncService extends ChangeNotifier {
         freshCfg.copyWith(
           lastRemoteRev: newRev,
           lastRemoteBackupTs: nowSec,
-          rawExtra: {...freshCfg.rawExtra, _syncedFingerprintKey: curFp},
+          rawExtra: {
+            ...freshCfg.rawExtra,
+            _syncedFingerprintKey: curFp,
+            _syncedPrefsSigKey: curPrefsSig,
+          },
         ),
       );
       _lastAutoSyncUpToDateMs = 0;
@@ -2777,10 +2967,10 @@ class Day0SyncService extends ChangeNotifier {
     Day0Controller controller,
     IcsFeedConfig feed,
   ) async {
-    if (_busy) {
-      return (upserted: 0, deleted: 0);
-    }
     final lang = controller.prefs.lang;
+    if (_busy) {
+      throw _SyncException(_busyMessage(lang));
+    }
     _busy = true;
     _errorMessage = null;
     _statusMessage = null;
@@ -3377,6 +3567,10 @@ class Day0SyncService extends ChangeNotifier {
               ? '選択したファイルは有効な UTF-8 テキストではありません'
               : '所选文件不是有效的 UTF-8 文本',
         'BUSY' => _busyMessage(lang),
+        'PRESENTATION_UNAVAILABLE' =>
+          lang == AppLang.ja
+              ? '現在の画面状態ではシステムパネルを開けませんでした'
+              : '当前页面状态无法打开系统面板，请稍后重试',
         'PERMISSION_LOST' =>
           lang == AppLang.ja
               ? 'バックアップフォルダの権限が失効しました。再選択してください'

@@ -450,7 +450,11 @@ class DayAgendaSection extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = controller;
     final isToday = day == c.today;
-    final dayEvents = c.eventsForDay(day, sortOrder: MonthSortOrder.time);
+    final dayEvents = c.eventsForDay(
+      day,
+      sortOrder: MonthSortOrder.time,
+      applyFocusMask: true,
+    );
     final allDay = dayEvents.where((e) => e.allDay).toList();
     final timed = dayEvents.where((e) => !e.allDay).toList();
 

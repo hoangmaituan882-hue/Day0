@@ -22,6 +22,7 @@ pub struct ICloudSyncRuntime {
     pub last_sync_summary: Option<String>,
     pub error: Option<String>,
     pub sync_gen: u64,
+    pub account_gen: u64,
 }
 
 impl ICloudSyncRuntime {

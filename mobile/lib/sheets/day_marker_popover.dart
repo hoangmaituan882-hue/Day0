@@ -322,6 +322,7 @@ Future<void> showDayPeekSheet(
           final events = controller.eventsForDay(
             cleanDay,
             sortOrder: MonthSortOrder.time,
+            applyFocusMask: true,
           );
           final bottomSafe = MediaQuery.paddingOf(ctx).bottom;
           final maxH = MediaQuery.sizeOf(ctx).height * 0.68;

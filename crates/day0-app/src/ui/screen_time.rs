@@ -1945,12 +1945,7 @@ impl Day0App {
     }
 
     pub(crate) fn toggle_grid_compare_screen_time(&mut self, cx: &mut Context<Self>) {
-        if !self.prefs.screen_time_enabled {
-            return;
-        }
-        if self.prefs.grid_compare_screen_time
-            && (self.screen_time.is_connected() || self.screen_time.is_connecting())
-        {
+        if self.prefs.grid_compare_screen_time {
             self.prefs.grid_compare_screen_time = false;
             self.screen_time.inspected = None;
             self.screen_time.bucket_menu_open = false;
@@ -1959,6 +1954,9 @@ impl Day0App {
             }
             self.store.save_prefs(&self.prefs);
             cx.notify();
+            return;
+        }
+        if !self.prefs.screen_time_enabled {
             return;
         }
 

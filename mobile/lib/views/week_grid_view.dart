@@ -37,7 +37,8 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
   static const int _basePage = 5000;
   late final PageController _weekPager;
   late DateTime _anchorSunday;
-  bool _programmaticPage = false;
+  int _animToken = 0;
+  int? _animTargetPage;
 
   // 轻点放大日卡（0..6 = 周日..周六），null 表示未展开
   int? _expandedDayIdx;
@@ -69,17 +70,23 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
     final targetPage =
         _basePage +
         _weeksBetween(_anchorSunday, _sundayOf(widget.controller.selectedDate));
-    if (_weekPager.hasClients &&
-        (_weekPager.page?.round() ?? _basePage) != targetPage) {
-      _programmaticPage = true;
-      _weekPager
-          .animateToPage(
-            targetPage,
-            duration: const Duration(milliseconds: 260),
-            curve: Curves.easeOutCubic,
-          )
-          .whenComplete(() => _programmaticPage = false);
-    }
+    if (!_weekPager.hasClients) return;
+    if (_animTargetPage == targetPage) return;
+    final livePage = _weekPager.page?.round() ?? _basePage;
+    if (livePage == targetPage && _animTargetPage == null) return;
+    final token = ++_animToken;
+    _animTargetPage = targetPage;
+    _weekPager
+        .animateToPage(
+          targetPage,
+          duration: const Duration(milliseconds: 260),
+          curve: Curves.easeOutCubic,
+        )
+        .whenComplete(() {
+          if (_animToken == token) {
+            _animTargetPage = null;
+          }
+        });
   }
 
   @override
@@ -99,7 +106,9 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
   }
 
   static int _weeksBetween(DateTime fromSun, DateTime toSun) {
-    return (toSun.difference(fromSun).inHours / (24 * 7)).round();
+    final a = DateTime.utc(fromSun.year, fromSun.month, fromSun.day);
+    final b = DateTime.utc(toSun.year, toSun.month, toSun.day);
+    return b.difference(a).inDays ~/ 7;
   }
 
   void _openExpandedDay(int dayIdx) {
@@ -342,32 +351,44 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
       (i) => _addDays(activeSunday, i),
     );
 
-    return Container(
-      color: pal.dark ? const Color(0xFF111216) : const Color(0xFFF6F7F9),
-      child: Stack(
-        children: [
-          // 1. 整周水平滑动分页 Bento 网格
-          PageView.builder(
-            controller: _weekPager,
-            physics: _draggingMiniCal
-                ? const NeverScrollableScrollPhysics()
-                : const BouncingScrollPhysics(),
-            onPageChanged: (page) {
-              if (_programmaticPage) return;
-              final deltaWeeks = page - _basePage;
-              final sun = _addDays(_anchorSunday, deltaWeeks * 7);
-              HapticFeedback.selectionClick();
-              widget.controller.selectDate(sun);
-            },
-            itemBuilder: (context, page) {
-              final sun = _addDays(_anchorSunday, (page - _basePage) * 7);
-              return _buildWeekBentoPage(context, sun);
-            },
-          ),
-          // 2. 轻点某日放大后的左右滑切聚焦日卡浮层（保留底栏可见，复刻 `wg_expanded` / `wg_today_exp`）
-          if (_expandedDayIdx != null && _expandedPager != null)
-            _buildExpandedDayOverlay(context, activeDays),
-        ],
+    final c = widget.controller;
+    final shellHasOverlay =
+        c.nlPicking || c.peekEvent != null || c.peekStItem != null;
+
+    return PopScope(
+      canPop: _expandedDayIdx == null || shellHasOverlay,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && !shellHasOverlay && _expandedDayIdx != null) {
+          _closeExpandedDay();
+        }
+      },
+      child: Container(
+        color: pal.dark ? const Color(0xFF111216) : const Color(0xFFF6F7F9),
+        child: Stack(
+          children: [
+            // 1. 整周水平滑动分页 Bento 网格
+            PageView.builder(
+              controller: _weekPager,
+              physics: _draggingMiniCal
+                  ? const NeverScrollableScrollPhysics()
+                  : const BouncingScrollPhysics(),
+              onPageChanged: (page) {
+                if (_animTargetPage != null) return;
+                final deltaWeeks = page - _basePage;
+                final sun = _addDays(_anchorSunday, deltaWeeks * 7);
+                HapticFeedback.selectionClick();
+                widget.controller.selectDate(sun);
+              },
+              itemBuilder: (context, page) {
+                final sun = _addDays(_anchorSunday, (page - _basePage) * 7);
+                return _buildWeekBentoPage(context, sun);
+              },
+            ),
+            // 2. 轻点某日放大后的左右滑切聚焦日卡浮层（保留底栏可见，复刻 `wg_expanded` / `wg_today_exp`）
+            if (_expandedDayIdx != null && _expandedPager != null)
+              _buildExpandedDayOverlay(context, activeDays),
+          ],
+        ),
       ),
     );
   }
@@ -528,7 +549,7 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
     final c = widget.controller;
     final pal = widget.pal;
     final isToday = day == c.today;
-    final events = c.eventsForDay(day);
+    final events = c.eventsForDay(day, applyFocusMask: true);
     final maxVisible = size.maxVisibleEvents;
     final shown = events.take(maxVisible).toList();
     final overflow = events.length - shown.length;
@@ -1106,7 +1127,7 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
             itemBuilder: (context, idx) {
               final day = days[idx];
               final isToday = day == c.today;
-              final events = c.eventsForDay(day);
+              final events = c.eventsForDay(day, applyFocusMask: true);
               final dayIconKey = c.prefs.dayIconFor(day);
               final dayIcon = dayIconKey != null
                   ? lookupDayIcon(dayIconKey)

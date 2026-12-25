@@ -224,6 +224,143 @@ pub fn serialize_backup_envelope(env: &BackupEnvelope) -> Result<String, String>
     }
 }
 
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                if i > bytes.len() {
+                    return None;
+                }
+            }
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    match *bytes.get(start)? {
+        b'"' => skip_json_string(bytes, start),
+        b'{' | b'[' => {
+            let mut depth = 1usize;
+            let mut i = start + 1;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'"' => i = skip_json_string(bytes, i)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            (depth == 0).then_some(i)
+        }
+        _ => {
+            let mut i = start;
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            (i > start).then_some(i)
+        }
+    }
+}
+
+/// 在顶层 JSON 对象中定位指定成员的原始值切片（零额外依赖，严格遵循字符串转义与嵌套层级）。
+fn extract_top_level_json_field<'a>(raw: &'a str, target: &str) -> Option<&'a str> {
+    let bytes = raw.as_bytes();
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    if bytes.get(i) == Some(&b'}') {
+        return None;
+    }
+    while i < bytes.len() {
+        let key_start = i;
+        let key_end = skip_json_string(bytes, key_start)?;
+        let key_slice = raw.get(key_start..key_end)?;
+        let key_matches = if !key_slice.as_bytes().contains(&b'\\') {
+            &key_slice[1..key_slice.len() - 1] == target
+        } else {
+            serde_json::from_str::<String>(key_slice)
+                .ok()
+                .is_some_and(|decoded| decoded == target)
+        };
+
+        i = skip_json_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        let val_start = skip_json_ws(bytes, i + 1);
+        let val_end = skip_json_value(bytes, val_start)?;
+        if key_matches {
+            return raw.get(val_start..val_end);
+        }
+
+        i = skip_json_ws(bytes, val_end);
+        match bytes.get(i) {
+            Some(&b',') => i = skip_json_ws(bytes, i + 1),
+            Some(&b'}') => break,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// 压缩 JSON 原始切片中字符串字面量之外的空白字节，精确复现 `serde_json::to_string` 紧凑字节。
+fn compact_json_bytes(raw: &str) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_string = true;
+            out.push(b);
+            i += 1;
+        } else if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// 解析并校验 `.day0backup` 文本（验证版本、主数据与可选屏幕时间 SHA-256 及词典下标完整性）。
 pub fn parse_and_verify_backup(raw: &str) -> Result<BackupEnvelope, String> {
     let env: BackupEnvelope =
@@ -231,9 +368,9 @@ pub fn parse_and_verify_backup(raw: &str) -> Result<BackupEnvelope, String> {
     if env.schema_version == 0 || env.schema_version > BACKUP_SCHEMA_VERSION {
         return Err(format!("不支持的备份版本：v{}", env.schema_version));
     }
-    let canonical = serde_json::to_string(&env.data)
-        .map_err(|e| format!("校验备份数据失败：{e}"))?;
-    let actual = sha256_hex(canonical.as_bytes());
+    let raw_data = extract_top_level_json_field(raw, "data")
+        .ok_or_else(|| "备份文件缺少 data 字段".to_string())?;
+    let actual = sha256_hex(&compact_json_bytes(raw_data));
     if !actual.eq_ignore_ascii_case(env.checksum.trim()) {
         return Err("备份文件校验失败（SHA-256 不匹配，文件可能已损坏）".to_string());
     }
@@ -247,7 +384,9 @@ pub fn parse_and_verify_backup(raw: &str) -> Result<BackupEnvelope, String> {
         }
         (Some(st), Some(expected_cs)) => {
             validate_sync_snapshot(st)?;
-            let actual_st = compute_screen_time_checksum(st)?;
+            let raw_st = extract_top_level_json_field(raw, "screen_time")
+                .ok_or_else(|| "备份文件缺少 screen_time 字段".to_string())?;
+            let actual_st = sha256_hex(&compact_json_bytes(raw_st));
             if !actual_st.eq_ignore_ascii_case(expected_cs.trim()) {
                 return Err(
                     "屏幕时间数据校验失败（SHA-256 不匹配，文件可能已损坏）".to_string(),
@@ -292,7 +431,9 @@ pub fn decide_server_sync(
         let rolled_back = last_remote_rev > 0 && remote_head_rev < last_remote_rev;
         let local_unchanged =
             !last_synced_fp.trim().is_empty() && local_fp == last_synced_fp;
-        if !rolled_back && (local_unchanged || local_empty) {
+        let initial_empty =
+            local_empty && last_remote_rev == 0 && last_synced_fp.trim().is_empty();
+        if !rolled_back && (local_unchanged || initial_empty) {
             ServerSyncDecision::Pull
         } else {
             ServerSyncDecision::Conflict
@@ -300,10 +441,14 @@ pub fn decide_server_sync(
     }
 }
 
-/// 计算当前日程与待办内容的稳定 64 位指纹（用于变更驱动自动备份，无变更则零 IO / 零网络）。
+/// 计算当前日程与待办内容的稳定 64 位指纹（与切片顺序无关，用于变更驱动自动备份，无变更则零 IO / 零网络）。
 pub fn compute_data_fingerprint(events: &[CalendarEvent], todos: &[TodoItem]) -> u64 {
-    let ev_json = serde_json::to_string(events).unwrap_or_default();
-    let td_json = serde_json::to_string(todos).unwrap_or_default();
+    let mut sorted_events: Vec<&CalendarEvent> = events.iter().collect();
+    sorted_events.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut sorted_todos: Vec<&TodoItem> = todos.iter().collect();
+    sorted_todos.sort_by(|a, b| a.id.cmp(&b.id));
+    let ev_json = serde_json::to_string(&sorted_events).unwrap_or_default();
+    let td_json = serde_json::to_string(&sorted_todos).unwrap_or_default();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in ev_json.bytes().chain(std::iter::once(0xff)).chain(td_json.bytes()) {
         h ^= b as u64;
@@ -680,6 +825,127 @@ mod tests {
         assert_eq!(
             decide_server_sync(3, 5, "fp1", "fp1", true, false),
             ServerSyncDecision::Conflict
+        );
+        // 8. 曾同步过的设备被用户清空本地数据（local_empty == true 但 last_remote_rev > 0 或 last_synced_fp 非空）-> Conflict（绝不静默复活远端删除项）
+        assert_eq!(
+            decide_server_sync(6, 5, "fp_empty", "fp1", true, false),
+            ServerSyncDecision::Conflict
+        );
+        assert_eq!(
+            decide_server_sync(6, 5, "fp_empty", "", true, false),
+            ServerSyncDecision::Conflict
+        );
+        assert_eq!(
+            decide_server_sync(6, 0, "fp_empty", "fp1", true, false),
+            ServerSyncDecision::Conflict
+        );
+    }
+
+    #[test]
+    fn backup_verification_succeeds_across_schema_additions_unknown_fields_and_pretty_json() {
+        let ev = CalendarEvent {
+            id: "ev-cross".to_string(),
+            title: "Quote \"test\" \\ backslash".to_string(),
+            notes: "nested {\"data\": [1, 2, 3]}   spaces preserved".to_string(),
+            start_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            end_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            all_day: false,
+            start_min: 9 * 60,
+            end_min: 10 * 60,
+            color: CalendarColor::Mint,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+        };
+        let env = build_backup_envelope(&[ev], &[], &AppPrefs::default(), "OldPC").unwrap();
+        let pretty = serde_json::to_string_pretty(&env).unwrap();
+        assert!(parse_and_verify_backup(&pretty).is_ok());
+
+        // 1. 模拟旧版 v1 备份缺少新增的 #[serde(default)] 字段（如 last_seen_announcement_version）
+        let mut old_val: serde_json::Value = serde_json::from_str(&pretty).unwrap();
+        old_val["data"]["prefs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("last_seen_announcement_version");
+        let old_data_compact = serde_json::to_string(&old_val["data"]).unwrap();
+        old_val["checksum"] = serde_json::Value::String(sha256_hex(old_data_compact.as_bytes()));
+        let old_pretty = serde_json::to_string_pretty(&old_val).unwrap();
+        let parsed_old = parse_and_verify_backup(&old_pretty).expect("missing default field passes");
+        assert_eq!(parsed_old.data.events[0].title, "Quote \"test\" \\ backslash");
+        // 篡改字符串内的空格必须导致校验失败
+        let tampered_old = old_pretty.replace("spaces preserved", "spaces  preserved");
+        assert!(parse_and_verify_backup(&tampered_old).is_err());
+
+        // 2. 模拟未来版本 v1 备份携带当前未知字段
+        let mut future_val: serde_json::Value = serde_json::from_str(&pretty).unwrap();
+        future_val["data"]["prefs"]
+            .as_object_mut()
+            .unwrap()
+            .insert("future_ai_setting".to_string(), serde_json::json!({ "enabled": true, "level": 3 }));
+        let future_data_compact = serde_json::to_string(&future_val["data"]).unwrap();
+        future_val["checksum"] =
+            serde_json::Value::String(sha256_hex(future_data_compact.as_bytes()));
+        let future_pretty = serde_json::to_string_pretty(&future_val).unwrap();
+        assert!(parse_and_verify_backup(&future_pretty).is_ok());
+        // 篡改未知字段内容仍必须被 SHA-256 拦截
+        let tampered_future = future_pretty.replace("\"level\": 3", "\"level\": 4");
+        assert!(parse_and_verify_backup(&tampered_future).is_err());
+    }
+
+    #[test]
+    fn data_fingerprint_is_order_independent() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let mk_ev = |id: &str, title: &str| CalendarEvent {
+            id: id.to_string(),
+            title: title.to_string(),
+            notes: String::new(),
+            start_date: d,
+            end_date: d,
+            all_day: false,
+            start_min: 9 * 60,
+            end_min: 10 * 60,
+            color: CalendarColor::Sky,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+        };
+        let mk_td = |id: &str, title: &str| TodoItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            notes: String::new(),
+            due_date: Some(d),
+            priority: 1,
+            color: CalendarColor::Amber,
+            completed: false,
+            scheduled_event_id: None,
+            created_at_ms: 1_700_000_000_000,
+        };
+        let evs = vec![mk_ev("ev-a", "A"), mk_ev("ev-b", "B"), mk_ev("ev-c", "C")];
+        let mut evs_rev = evs.clone();
+        evs_rev.reverse();
+        let tds = vec![mk_td("td-1", "One"), mk_td("td-2", "Two")];
+        let mut tds_rev = tds.clone();
+        tds_rev.reverse();
+
+        assert_eq!(
+            compute_data_fingerprint(&evs, &tds),
+            compute_data_fingerprint(&evs_rev, &tds_rev)
         );
     }
 }

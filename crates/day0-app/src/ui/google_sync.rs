@@ -24,7 +24,9 @@ pub struct GoogleSyncRuntime {
     pub last_sync_summary: Option<String>,
     pub error: Option<String>,
     pub oauth_cancel_flag: Option<Arc<AtomicBool>>,
+    pub oauth_gen: u64,
     pub sync_gen: u64,
+    pub account_gen: u64,
 }
 
 impl GoogleSyncRuntime {
@@ -170,7 +172,7 @@ pub fn run_google_oauth_loopback(
 
     let deadline = Instant::now() + StdDuration::from_secs(180);
     let auth_code = loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             return Err("已取消授权".to_string());
         }
         if Instant::now() > deadline {
@@ -207,31 +209,48 @@ pub fn run_google_oauth_loopback(
                         }
                     }
                 }
-                let ok_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Day0</title>\
-                    <style>body{font-family:-apple-system,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#fafafa;color:#111;}\
-                    .card{padding:28px 36px;border-radius:14px;background:#fff;box-shadow:0 8px 30px rgba(0,0,0,.08);text-align:center;}\
-                    h2{margin:0 0 8px;font-size:18px;}p{margin:0;color:#666;font-size:13px;}</style></head>\
-                    <body><div class=\"card\"><h2>Day0 已完成 Google 授权</h2><p>可以关闭此浏览器标签页并返回 Day0。</p></div></body></html>";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    ok_html.len(),
-                    ok_html
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
+                let validated: Result<String, String> = if let Some(err) = oauth_err {
+                    Err(format!("Google 拒绝授权: {err}"))
+                } else if got_state.as_deref() != Some(state.as_str()) {
+                    Err("授权校验 state 不匹配".to_string())
+                } else if let Some(c) = code.filter(|c| !c.is_empty()) {
+                    Ok(c)
+                } else {
+                    Err("未收到授权码".to_string())
+                };
 
-                if let Some(err) = oauth_err {
-                    return Err(format!("Google 拒绝授权: {err}"));
-                }
-                if got_state.as_deref() != Some(state.as_str()) {
-                    return Err("授权校验 state 不匹配".to_string());
-                }
-                if let Some(c) = code {
-                    if !c.is_empty() {
+                match validated {
+                    Ok(c) => {
+                        let ok_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Day0</title>\
+                            <style>body{font-family:-apple-system,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#fafafa;color:#111;}\
+                            .card{padding:28px 36px;border-radius:14px;background:#fff;box-shadow:0 8px 30px rgba(0,0,0,.08);text-align:center;}\
+                            h2{margin:0 0 8px;font-size:18px;}p{margin:0;color:#666;font-size:13px;}</style></head>\
+                            <body><div class=\"card\"><h2>Day0 已完成 Google 授权</h2><p>可以关闭此浏览器标签页并返回 Day0。</p></div></body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            ok_html.len(),
+                            ok_html
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
                         break c;
                     }
+                    Err(err_msg) => {
+                        let err_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Day0</title>\
+                            <style>body{font-family:-apple-system,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#fafafa;color:#111;}\
+                            .card{padding:28px 36px;border-radius:14px;background:#fff;box-shadow:0 8px 30px rgba(0,0,0,.08);text-align:center;}\
+                            h2{margin:0 0 8px;font-size:18px;color:#c2410c;}p{margin:0;color:#666;font-size:13px;}</style></head>\
+                            <body><div class=\"card\"><h2>Google 授权未完成</h2><p>请关闭此页面并返回 Day0 重试。</p></div></body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err_html.len(),
+                            err_html
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        return Err(err_msg);
+                    }
                 }
-                return Err("未收到授权码".to_string());
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(StdDuration::from_millis(80));
@@ -239,6 +258,10 @@ pub fn run_google_oauth_loopback(
             Err(e) => return Err(format!("接收授权回调失败: {e}")),
         }
     };
+
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消授权".to_string());
+    }
 
     let form_body = format!(
         "code={}&client_id={}&client_secret={}&redirect_uri={}&grant_type=authorization_code",

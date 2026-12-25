@@ -337,22 +337,57 @@ fn is_sha256_hex(s: &str) -> bool {
 /// 校验更新下载 URL 是否为受信任的 GitHub HTTPS 域名，防止中间人或降级重定向。
 pub fn is_trusted_download_url(url: &str) -> bool {
     let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
     let Some(rest) = trimmed.strip_prefix("https://") else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority
-        .split('@')
-        .next_back()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    host == "github.com"
-        || host == "api.github.com"
-        || host.ends_with(".github.com")
-        || host.ends_with(".githubusercontent.com")
+    let (authority, remainder) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if !remainder.is_empty() && !remainder.starts_with('/') {
+        return false;
+    }
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host_raw = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port != "443" {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    if host_raw.is_empty()
+        || host_raw.starts_with('.')
+        || host_raw.ends_with('.')
+        || host_raw.contains("..")
+        || !host_raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    let host = host_raw.to_ascii_lowercase();
+    if host == "github.com" || host == "api.github.com" {
+        return true;
+    }
+    for suffix in [".github.com", ".githubusercontent.com"] {
+        if let Some(prefix) = host.strip_suffix(suffix)
+            && !prefix.is_empty()
+            && !prefix.ends_with('.')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// 结构化更新公告块，供 GPUI / Flutter 原生排版渲染（无需引入完整 Markdown 渲染器）。
@@ -536,11 +571,30 @@ mod tests {
             "https://github.com/hoangmaituan882-hue/Day0/releases/download/v1.0.0/day0-windows-x86_64.zip"
         ));
         assert!(is_trusted_download_url(
+            "https://github.com:443/hoangmaituan882-hue/Day0/releases/download/v1.0.0/day0.zip"
+        ));
+        assert!(is_trusted_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset-123/foo.zip"
         ));
         assert!(!is_trusted_download_url(
             "http://github.com/hoangmaituan882-hue/Day0/releases/download/v1.0.0/day0.zip"
         ));
         assert!(!is_trusted_download_url("https://evil.example.com/day0.zip"));
+        // Bypass vectors: query/fragment/backslash userinfo confusion, explicit userinfo, bad ports, malformed dots
+        assert!(!is_trusted_download_url("https://evil.com?@github.com"));
+        assert!(!is_trusted_download_url("https://evil.com#@github.com"));
+        assert!(!is_trusted_download_url("https://evil.com\\@github.com"));
+        assert!(!is_trusted_download_url("https://user@github.com/x"));
+        assert!(!is_trusted_download_url("https://github.com:8443/x"));
+        assert!(!is_trusted_download_url("https://github.com:/x"));
+        assert!(!is_trusted_download_url("https://.github.com/x"));
+        assert!(!is_trusted_download_url("https://github.com\\@evil.com/x"));
+        assert!(!is_trusted_download_url("https://github.com?@evil.com:8443/x"));
+        assert!(!is_trusted_download_url("https://github.com#@evil.com/x"));
+        assert!(!is_trusted_download_url("https://github.com/a b"));
+        assert!(!is_trusted_download_url("https://.githubusercontent.com/x"));
+        assert!(!is_trusted_download_url("https://a..github.com/x"));
+        assert!(!is_trusted_download_url("https://github.com./x"));
+        assert!(!is_trusted_download_url("https://github.com \t/x"));
     }
 }

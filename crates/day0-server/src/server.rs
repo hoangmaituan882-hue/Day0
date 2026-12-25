@@ -22,6 +22,7 @@ const MAX_CONCURRENT_CONNS: usize = 64;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(15);
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(5 * 60);
 const RATE_LIMIT_MAX_FAILURES: usize = 10;
+const MAX_TRACKED_IPS: usize = 4096;
 
 /// 恒定时间字节比较，避免时序侧信道泄露令牌。
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -59,11 +60,24 @@ impl RateLimiter {
     }
 
     fn record_failure(&mut self, ip: IpAddr, now: Instant) {
-        if self.failures.len() > 4096 {
+        if !self.failures.contains_key(&ip) && self.failures.len() >= MAX_TRACKED_IPS {
             self.failures.retain(|_, v| {
                 v.retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
                 !v.is_empty()
             });
+            while self.failures.len() >= MAX_TRACKED_IPS {
+                let oldest_ip = self
+                    .failures
+                    .iter()
+                    .min_by_key(|(_, v)| v.iter().max().copied().unwrap_or(now))
+                    .map(|(k, _)| *k);
+                match oldest_ip {
+                    Some(victim) => {
+                        self.failures.remove(&victim);
+                    }
+                    None => break,
+                }
+            }
         }
         let entries = self.failures.entry(ip).or_default();
         entries.retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
@@ -166,11 +180,11 @@ pub fn serve_listener(listener: TcpListener, state: Arc<ServerState>) -> std::io
     Ok(())
 }
 
-struct HttpRequest {
+struct HttpRequestHead {
     method: String,
     path: String,
     headers: HashMap<String, String>,
-    body: Vec<u8>,
+    content_length: Option<usize>,
 }
 
 struct HttpResponse {
@@ -223,6 +237,7 @@ fn status_reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
@@ -248,14 +263,16 @@ fn store_error_response(err: StoreError) -> HttpResponse {
 }
 
 pub fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: &ServerState) {
+    let deadline = Instant::now() + SOCKET_TIMEOUT;
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
 
-    let (resp, head_only) = match read_http_request(&mut stream) {
-        Ok(req) => {
-            let client_ip = resolve_client_ip(peer_ip, &req.headers);
-            let head_only = req.method == "HEAD";
-            (route_request(&req, client_ip, state), head_only)
+    let (resp, head_only) = match read_http_head(&mut stream, deadline) {
+        Ok((head, leftover)) => {
+            let client_ip = resolve_client_ip(peer_ip, &head.headers);
+            let head_only = head.method == "HEAD";
+            let resp = route_request(&mut stream, &head, &leftover, deadline, client_ip, state);
+            (resp, head_only)
         }
         Err(resp) => (resp, false),
     };
@@ -263,11 +280,19 @@ pub fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: &ServerS
     let _ = write_http_response(&mut stream, &resp, head_only);
 }
 
-/// 仅当直连来源为本机回环（反代 Caddy / Nginx / Cloudflare Tunnel）时解析代理客户端 IP，
-/// 避免单互联网来源触发限流误伤其他客户端，同时防止公网直连伪造 `X-Forwarded-For`。
+/// 仅当直连来源为本机回环（反代 Caddy / Nginx / Cloudflare Tunnel）时解析代理客户端 IP：
+/// 优先取 `X-Forwarded-For` 最右侧合法 IP（由受信任本机反代追加，防客户端伪造最左侧头），
+/// 仅当 `X-Forwarded-For` 无合法 IP 时回退 `X-Real-IP`。
 fn resolve_client_ip(peer_ip: IpAddr, headers: &HashMap<String, String>) -> IpAddr {
     if !peer_ip.is_loopback() {
         return peer_ip;
+    }
+    if let Some(xff) = headers.get("x-forwarded-for")
+        && let Some(rightmost) = xff
+            .rsplit(',')
+            .find_map(|s| s.trim().parse::<IpAddr>().ok())
+    {
+        return rightmost;
     }
     if let Some(real_ip) = headers
         .get("x-real-ip")
@@ -275,14 +300,20 @@ fn resolve_client_ip(peer_ip: IpAddr, headers: &HashMap<String, String>) -> IpAd
     {
         return real_ip;
     }
-    if let Some(xff) = headers.get("x-forwarded-for")
-        && let Some(first) = xff.split(',').next().and_then(|s| s.trim().parse::<IpAddr>().ok()) {
-            return first;
-        }
     peer_ip
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpResponse> {
+fn remaining_before_deadline(deadline: Instant) -> Result<Duration, HttpResponse> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(rem) if !rem.is_zero() => Ok(rem),
+        _ => Err(HttpResponse::error(408, "request timeout")),
+    }
+}
+
+fn read_http_head(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<(HttpRequestHead, Vec<u8>), HttpResponse> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
 
@@ -293,6 +324,8 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpResponse
         if buf.len() >= MAX_HEADER_BYTES {
             return Err(HttpResponse::error(400, "request headers too large"));
         }
+        let rem = remaining_before_deadline(deadline)?;
+        let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut tmp) {
             Ok(0) => return Err(HttpResponse::error(400, "empty request")),
             Ok(n) => {
@@ -300,6 +333,15 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpResponse
                 if buf.len() > MAX_HEADER_BYTES && find_header_end(&buf).is_none() {
                     return Err(HttpResponse::error(400, "request headers too large"));
                 }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(HttpResponse::error(408, "request timeout"));
             }
             Err(_) => return Err(HttpResponse::error(400, "failed reading request headers")),
         }
@@ -365,36 +407,73 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpResponse
                 "chunked transfer-encoding is not supported; send Content-Length",
             ));
         }
-        headers.insert(key, value);
+        if key == "x-forwarded-for" {
+            headers
+                .entry(key)
+                .and_modify(|existing| {
+                    existing.push_str(", ");
+                    existing.push_str(&value);
+                })
+                .or_insert(value);
+        } else {
+            headers.insert(key, value);
+        }
     }
 
     let body_start = header_end + 4;
-    let body = if let Some(expected_len) = content_length {
-        let mut body = Vec::with_capacity(expected_len.min(64 * 1024));
-        if buf.len() > body_start {
-            let take = (buf.len() - body_start).min(expected_len);
-            body.extend_from_slice(&buf[body_start..body_start + take]);
-        }
-        while body.len() < expected_len {
-            let remaining = expected_len - body.len();
-            let to_read = remaining.min(tmp.len());
-            match stream.read(&mut tmp[..to_read]) {
-                Ok(0) => return Err(HttpResponse::error(400, "unexpected EOF in request body")),
-                Ok(n) => body.extend_from_slice(&tmp[..n]),
-                Err(_) => return Err(HttpResponse::error(400, "failed reading request body")),
-            }
-        }
-        body
+    let leftover = if buf.len() > body_start {
+        buf[body_start..].to_vec()
     } else {
         Vec::new()
     };
 
-    Ok(HttpRequest {
-        method,
-        path,
-        headers,
-        body,
-    })
+    Ok((
+        HttpRequestHead {
+            method,
+            path,
+            headers,
+            content_length,
+        },
+        leftover,
+    ))
+}
+
+fn read_http_body(
+    stream: &mut TcpStream,
+    leftover: &[u8],
+    content_length: Option<usize>,
+    deadline: Instant,
+) -> Result<Vec<u8>, HttpResponse> {
+    let Some(expected_len) = content_length else {
+        return Ok(Vec::new());
+    };
+    let mut body = Vec::with_capacity(expected_len.min(64 * 1024));
+    if !leftover.is_empty() {
+        let take = leftover.len().min(expected_len);
+        body.extend_from_slice(&leftover[..take]);
+    }
+    let mut tmp = [0u8; 4096];
+    while body.len() < expected_len {
+        let rem = remaining_before_deadline(deadline)?;
+        let _ = stream.set_read_timeout(Some(rem));
+        let remaining = expected_len - body.len();
+        let to_read = remaining.min(tmp.len());
+        match stream.read(&mut tmp[..to_read]) {
+            Ok(0) => return Err(HttpResponse::error(400, "unexpected EOF in request body")),
+            Ok(n) => body.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(HttpResponse::error(408, "request timeout"));
+            }
+            Err(_) => return Err(HttpResponse::error(400, "failed reading request body")),
+        }
+    }
+    Ok(body)
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -431,13 +510,16 @@ fn write_http_response(
     stream.flush()
 }
 
-fn require_bearer(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Result<(), HttpResponse> {
+fn require_bearer(
+    headers: &HashMap<String, String>,
+    peer_ip: IpAddr,
+    state: &ServerState,
+) -> Result<(), HttpResponse> {
     if state.is_rate_limited(peer_ip) {
         return Err(HttpResponse::rate_limited());
     }
 
-    let provided = req
-        .headers
+    let provided = headers
         .get("authorization")
         .and_then(|raw| {
             let (scheme, token) = raw.split_once(' ')?;
@@ -457,7 +539,14 @@ fn require_bearer(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Re
     Err(HttpResponse::error(401, "unauthorized"))
 }
 
-fn route_request(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> HttpResponse {
+fn route_request(
+    stream: &mut TcpStream,
+    req: &HttpRequestHead,
+    leftover: &[u8],
+    deadline: Instant,
+    peer_ip: IpAddr,
+    state: &ServerState,
+) -> HttpResponse {
     let path = req.path.as_str();
 
     if path == "/" {
@@ -503,15 +592,11 @@ fn route_request(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Htt
     }
 
     if path == "/api/backups" {
-        if let Err(resp) = require_bearer(req, peer_ip, state) {
+        if let Err(resp) = require_bearer(&req.headers, peer_ip, state) {
             return resp;
         }
         return match req.method.as_str() {
             "POST" => {
-                let raw = match std::str::from_utf8(&req.body) {
-                    Ok(s) => s,
-                    Err(_) => return HttpResponse::error(400, "request body must be valid UTF-8"),
-                };
                 let expected_head_rev = match req
                     .headers
                     .get("x-expected-head-rev")
@@ -525,6 +610,14 @@ fn route_request(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Htt
                         }
                     },
                     None => None,
+                };
+                let body = match read_http_body(stream, leftover, req.content_length, deadline) {
+                    Ok(b) => b,
+                    Err(resp) => return resp,
+                };
+                let raw = match std::str::from_utf8(&body) {
+                    Ok(s) => s,
+                    Err(_) => return HttpResponse::error(400, "request body must be valid UTF-8"),
                 };
                 let env = match parse_and_verify_backup(raw) {
                     Ok(env) => env,
@@ -565,7 +658,7 @@ fn route_request(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Htt
     }
 
     if path == "/api/backups/latest" {
-        if let Err(resp) = require_bearer(req, peer_ip, state) {
+        if let Err(resp) = require_bearer(&req.headers, peer_ip, state) {
             return resp;
         }
         if req.method != "GET" {
@@ -581,7 +674,7 @@ fn route_request(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Htt
 
     if let Some(rest) = path.strip_prefix("/api/backups/") {
         if let Some(rev_str) = rest.strip_suffix("/promote") {
-            if let Err(resp) = require_bearer(req, peer_ip, state) {
+            if let Err(resp) = require_bearer(&req.headers, peer_ip, state) {
                 return resp;
             }
             if req.method != "POST" {
@@ -605,7 +698,7 @@ fn route_request(req: &HttpRequest, peer_ip: IpAddr, state: &ServerState) -> Htt
         }
 
         if !rest.contains('/') {
-            if let Err(resp) = require_bearer(req, peer_ip, state) {
+            if let Err(resp) = require_bearer(&req.headers, peer_ip, state) {
                 return resp;
             }
             if req.method != "GET" {
@@ -1359,5 +1452,108 @@ mod tests {
         assert!(!ics.body.contains("SecretScreenTimeThread"));
         assert!(!ics.body.contains("private.internal.local"));
         assert!(!ics.body.contains("VS Code"));
+    }
+
+    #[test]
+    fn resolve_client_ip_prefers_rightmost_xff_and_ignores_spoofing() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let public_peer: IpAddr = "198.51.100.9".parse().unwrap();
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert(
+            "x-forwarded-for".to_string(),
+            "1.2.3.4, 198.51.100.7, 203.0.113.42".to_string(),
+        );
+        hdrs.insert("x-real-ip".to_string(), "198.51.100.88".to_string());
+        // Behind loopback proxy, rightmost XFF wins over spoofed leftmost XFF and X-Real-IP
+        assert_eq!(
+            resolve_client_ip(loopback, &hdrs),
+            "203.0.113.42".parse::<IpAddr>().unwrap()
+        );
+        // Non-loopback peer ignores proxy headers completely
+        assert_eq!(resolve_client_ip(public_peer, &hdrs), public_peer);
+
+        // Invalid XFF falls back to X-Real-IP
+        hdrs.insert("x-forwarded-for".to_string(), "not-an-ip, ???".to_string());
+        assert_eq!(
+            resolve_client_ip(loopback, &hdrs),
+            "198.51.100.88".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn rate_limiter_enforces_hard_cap_and_evicts_oldest() {
+        let mut rl = RateLimiter::new();
+        let t0 = Instant::now();
+        for i in 0..(MAX_TRACKED_IPS + 50) {
+            let ip = IpAddr::from([
+                10,
+                ((i >> 16) & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ]);
+            rl.record_failure(ip, t0 + Duration::from_millis(i as u64));
+        }
+        assert!(rl.failures.len() <= MAX_TRACKED_IPS);
+        let oldest = IpAddr::from([10, 0, 0, 0]);
+        assert!(!rl.failures.contains_key(&oldest));
+        let newest_idx = MAX_TRACKED_IPS + 49;
+        let newest = IpAddr::from([
+            10,
+            ((newest_idx >> 16) & 0xff) as u8,
+            ((newest_idx >> 8) & 0xff) as u8,
+            (newest_idx & 0xff) as u8,
+        ]);
+        assert!(rl.failures.contains_key(&newest));
+    }
+
+    #[test]
+    fn pre_body_auth_rejects_large_unauthenticated_and_rate_limited_uploads_immediately() {
+        let dir = TempDir::new("prebody_auth");
+        let store = BackupStore::open(dir.path.clone()).unwrap();
+        let state = Arc::new(ServerState::new(
+            store,
+            "secret-tok".to_string(),
+            "ics-tok".to_string(),
+            None,
+        ));
+        let addr = spawn_test_server(state);
+
+        let send_headers_only = |auth_hdr: &str| -> u16 {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let req = format!(
+                "POST /api/backups HTTP/1.1\r\n\
+                 Host: 127.0.0.1\r\n\
+                 Authorization: {auth_hdr}\r\n\
+                 Content-Length: 10485760\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).unwrap();
+            let sep = find_header_end(&raw).expect("valid HTTP response");
+            let head = std::str::from_utf8(&raw[..sep]).unwrap();
+            head.lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap()
+        };
+
+        // 10 unauthenticated uploads advertising 10 MB body (sending 0 body bytes) -> immediate 401
+        for _ in 0..RATE_LIMIT_MAX_FAILURES {
+            assert_eq!(send_headers_only("Bearer wrong"), 401);
+        }
+        // Once rate-limited, even valid token with 10 MB body gets immediate 429 before body read
+        assert_eq!(send_headers_only("Bearer secret-tok"), 429);
+
+        // Expired deadline helper returns 408 immediately
+        let err = remaining_before_deadline(Instant::now()).unwrap_err();
+        assert_eq!(err.status, 408);
     }
 }

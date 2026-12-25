@@ -183,9 +183,9 @@ pub fn layout_day_timed_ext(
         let eff_end = ev.effective_end_min();
         if ev.recurrence.matches_day(ev.start_date, day) {
             let disp_end = if eff_end <= limit {
-                eff_end
+                eff_end.min(limit)
             } else {
-                DAY_MINUTES.max(ev.start_min.saturating_add(15))
+                DAY_MINUTES.max(ev.start_min)
             };
             day_events.push((ev.clone(), ev.start_min, disp_end));
         }
@@ -228,9 +228,9 @@ pub fn layout_days_timed_batch(
         }
         let eff_end = ev.effective_end_min();
         let disp_end = if eff_end <= limit {
-            eff_end
+            eff_end.min(limit)
         } else {
-            DAY_MINUTES.max(ev.start_min.saturating_add(15))
+            DAY_MINUTES.max(ev.start_min)
         };
         let has_tail = eff_end > limit;
         let tail_end = if has_tail {
@@ -274,6 +274,19 @@ pub fn layout_days_timed_batch(
         .collect()
 }
 
+#[inline]
+fn clamp_block_end(start_min: u16, end_min: u16) -> u16 {
+    if end_min <= DAY_MINUTES {
+        end_min.max(
+            start_min
+                .saturating_add(MIN_EVENT_DURATION_MINS)
+                .min(DAY_MINUTES),
+        )
+    } else {
+        end_min.max(start_min.saturating_add(MIN_EVENT_DURATION_MINS))
+    }
+}
+
 fn finalize_day_blocks(
     mut day_events: Vec<(CalendarEvent, u16, u16)>,
     focus_mask: bool,
@@ -294,7 +307,7 @@ fn finalize_day_blocks(
             } else {
                 blocks.push(PlacedGridBlock {
                     start_min: s,
-                    end_min: e.max(s + 15),
+                    end_min: clamp_block_end(s, e),
                     kind: GridBlockKind::Event { event: ev },
                     sub_col: 0,
                     sub_cols: 1,
@@ -326,7 +339,7 @@ fn finalize_day_blocks(
                     let (ev, s, e) = grp.remove(0);
                     out.push(PlacedGridBlock {
                         start_min: s,
-                        end_min: e.max(s + 15),
+                        end_min: clamp_block_end(s, e),
                         kind: GridBlockKind::Event { event: ev },
                         sub_col: 0,
                         sub_cols: 1,
@@ -335,7 +348,7 @@ fn finalize_day_blocks(
                     let start_min = grp.iter().map(|(_, s, _)| *s).min().unwrap_or(0);
                     let end_min = grp
                         .iter()
-                        .map(|(_, s, e)| (*e).max(s + 15))
+                        .map(|(_, s, e)| clamp_block_end(*s, *e))
                         .max()
                         .unwrap_or(start_min + 30);
                     let count = grp.len();
@@ -357,14 +370,14 @@ fn finalize_day_blocks(
                 s
             };
             if group.is_empty() {
-                group_end = e.max(s + 15);
+                group_end = clamp_block_end(s, e);
                 group.push((ev, s, e));
             } else if v_start <= group_end.saturating_add(30) {
-                group_end = group_end.max(e.max(s + 15));
+                group_end = group_end.max(clamp_block_end(s, e));
                 group.push((ev, s, e));
             } else {
                 flush_group(&mut group, &mut blocks);
-                group_end = e.max(s + 15);
+                group_end = clamp_block_end(s, e);
                 group.push((ev, s, e));
             }
         }
@@ -374,7 +387,7 @@ fn finalize_day_blocks(
         for (ev, s, e) in day_events {
             blocks.push(PlacedGridBlock {
                 start_min: s,
-                end_min: e.max(s + 15),
+                end_min: clamp_block_end(s, e),
                 kind: GridBlockKind::Event { event: ev },
                 sub_col: 0,
                 sub_cols: 1,
@@ -429,9 +442,9 @@ pub fn layout_days_timed_adaptive_batch(
         }
         let eff_end = ev.effective_end_min();
         let disp_end = if eff_end <= limit {
-            eff_end.max(ev.start_min.saturating_add(15))
+            eff_end.min(limit)
         } else {
-            (24 * 60).max(ev.start_min.saturating_add(15))
+            DAY_MINUTES.max(ev.start_min)
         };
         let has_tail = eff_end > limit;
         let tail_end = if has_tail {
@@ -506,7 +519,7 @@ fn finalize_day_adaptive_blocks(
             } else {
                 blocks.push(AdaptiveGridBlock {
                     start_min: s,
-                    end_min: e.max(s + 15),
+                    end_min: clamp_block_end(s, e),
                     kind: AdaptiveBlockKind::Event { event: ev },
                     sub_col: 0,
                     sub_cols: 1,
@@ -518,7 +531,7 @@ fn finalize_day_adaptive_blocks(
         for (ev, s, e) in day_events {
             blocks.push(AdaptiveGridBlock {
                 start_min: s,
-                end_min: e.max(s + 15),
+                end_min: clamp_block_end(s, e),
                 kind: AdaptiveBlockKind::Event { event: ev },
                 sub_col: 0,
                 sub_cols: 1,
@@ -552,7 +565,7 @@ fn finalize_day_adaptive_blocks(
                 let ev = evts.remove(0);
                 out.push(AdaptiveGridBlock {
                     start_min: rs,
-                    end_min: re.max(rs + 15),
+                    end_min: clamp_block_end(rs, re),
                     kind: AdaptiveBlockKind::Event { event: ev },
                     sub_col: 0,
                     sub_cols: 1,
@@ -699,7 +712,7 @@ fn push_grouped_events_spans(
             let (ev, s, e) = grp.remove(0);
             dst.push(AdaptiveGridBlock {
                 start_min: s,
-                end_min: e.max(s + 15),
+                end_min: clamp_block_end(s, e),
                 kind: AdaptiveBlockKind::Event { event: ev },
                 sub_col: 0,
                 sub_cols: 1,
@@ -708,7 +721,7 @@ fn push_grouped_events_spans(
             let start_min = grp.iter().map(|(_, s, _)| *s).min().unwrap_or(0);
             let end_min = grp
                 .iter()
-                .map(|(_, s, e)| (*e).max(s + 15))
+                .map(|(_, s, e)| clamp_block_end(*s, *e))
                 .max()
                 .unwrap_or(start_min + 30);
             let list: Vec<CalendarEvent> = grp.drain(..).map(|(ev, _, _)| ev).collect();
@@ -732,14 +745,14 @@ fn push_grouped_events_spans(
             s
         };
         if group.is_empty() {
-            group_end = e.max(s + 15);
+            group_end = clamp_block_end(s, e);
             group.push((ev, s, e));
         } else if v_start <= group_end.saturating_add(max_gap_mins) {
-            group_end = group_end.max(e.max(s + 15));
+            group_end = group_end.max(clamp_block_end(s, e));
             group.push((ev, s, e));
         } else {
             flush(&mut group, out);
-            group_end = e.max(s + 15);
+            group_end = clamp_block_end(s, e);
             group.push((ev, s, e));
         }
     }
@@ -1279,6 +1292,91 @@ mod tests {
         // Empty days slice
         assert!(layout_days_timed_batch(&events, &[], false, 24 * 60).is_empty());
     }
+
+    #[test]
+    fn extreme_years_and_late_night_2355_and_multiday_month_week_behave_safely() {
+        // 1. Extreme years and out-of-range months never panic
+        for &(y, m) in &[(i32::MIN, 0), (0, 13), (9999, 12), (i32::MAX, 12)] {
+            let grid = month_grid_dates(y, m);
+            assert!(!grid.is_empty());
+            assert_eq!(grid.len() % 7, 0);
+        }
+        for y in [i32::MIN, -1, 0, 1, 9999, i32::MAX] {
+            let idx = build_year_index(y, &[], false);
+            assert_eq!(idx.months.len(), 12);
+            assert!((1..=9999).contains(&idx.year));
+        }
+
+        // 2. Overnight event starting at 23:55 with day_end_mins == 1440 never bleeds past DAY_MINUTES
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let late_ev = sample_event("late2355", d1, d1, false, 23 * 60 + 55, 25 * 60, Recurrence::None);
+        let d1_blocks = layout_day_timed_ext(std::slice::from_ref(&late_ev), d1, false, DAY_MINUTES);
+        let d2_blocks = layout_day_timed_ext(std::slice::from_ref(&late_ev), d2, false, DAY_MINUTES);
+        assert_eq!(d1_blocks.len(), 1);
+        assert_eq!(d1_blocks[0].start_min, 23 * 60 + 55);
+        assert_eq!(d1_blocks[0].end_min, DAY_MINUTES);
+        assert_eq!(d2_blocks.len(), 1);
+        assert_eq!(d2_blocks[0].start_min, 0);
+        assert_eq!(d2_blocks[0].end_min, 60);
+
+        let batch = layout_days_timed_batch(std::slice::from_ref(&late_ev), &[d1, d2], false, DAY_MINUTES);
+        assert_eq!(batch[0][0].end_min, DAY_MINUTES);
+        assert_eq!(batch[1][0].end_min, 60);
+
+        let adaptive = layout_days_timed_adaptive_batch(
+            std::slice::from_ref(&late_ev),
+            &[d1, d2],
+            false,
+            56.0,
+            200.0,
+            DAY_MINUTES,
+        );
+        assert_eq!(adaptive[0][0].end_min, DAY_MINUTES);
+        assert_eq!(adaptive[1][0].end_min, 60);
+
+        // 3. layout_month_week_with_sort includes multi-day timed events on every spanned day
+        //    and computes SecondaryCluster end_min with effective_end_min()
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let week_days: [NaiveDate; 7] = std::array::from_fn(|i| mon + Duration::days(i as i64));
+        let multiday_timed = sample_event(
+            "night-shift",
+            week_days[1],
+            week_days[2],
+            false,
+            22 * 60,
+            8 * 60,
+            Recurrence::None,
+        );
+        let mut sec_a = sample_event("sa", week_days[0], week_days[0], false, 22 * 60, 23 * 60, Recurrence::None);
+        sec_a.secondary = true;
+        let mut sec_b = sample_event("sb", week_days[0], week_days[1], false, 23 * 60, 60, Recurrence::None);
+        sec_b.secondary = true;
+        let wk = layout_month_week_with_sort(
+            &[multiday_timed, sec_a, sec_b],
+            week_days,
+            true,
+            MonthSortOrder::Time,
+        );
+        // night-shift appears on both week_days[1] and week_days[2]
+        assert!(wk.day_timed[1]
+            .iter()
+            .any(|item| matches!(item, MonthTimedItem::Event(e) if e.id == "night-shift")));
+        assert!(wk.day_timed[2]
+            .iter()
+            .any(|item| matches!(item, MonthTimedItem::Event(e) if e.id == "night-shift")));
+        // SecondaryCluster on week_days[0] uses effective_end_min() -> 25:00 (1500), not 23:15
+        let cluster = wk.day_timed[0]
+            .iter()
+            .find_map(|item| match item {
+                MonthTimedItem::SecondaryCluster { start_min, end_min, count } => {
+                    Some((*count, *start_min, *end_min))
+                }
+                _ => None,
+            })
+            .expect("secondary cluster present");
+        assert_eq!(cluster, (2, 22 * 60, 25 * 60));
+    }
 }
 
 // ───────────────────────── 月视图与年视图核心布局与预聚合 ─────────────────────────
@@ -1345,13 +1443,17 @@ pub struct YearCalendarIndex {
 
 /// 返回指定年月的完整周一对齐网格日期（完整 4–6 周，长度为 7 的倍数）。
 pub fn month_grid_dates(year: i32, month: u32) -> Vec<NaiveDate> {
-    let first = NaiveDate::from_ymd_opt(year, month, 1)
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
-    let next_month_first = if month == 12 {
-        NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap()
+    let clamped_year = year.clamp(1, 9999);
+    let clamped_month = month.clamp(1, 12);
+    let first = NaiveDate::from_ymd_opt(clamped_year, clamped_month, 1)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).expect("2026-01-01 valid"));
+    let (ny, nm) = if first.month() == 12 {
+        (first.year() + 1, 1)
     } else {
-        NaiveDate::from_ymd_opt(year, month + 1, 1).unwrap()
+        (first.year(), first.month() + 1)
     };
+    let next_month_first =
+        NaiveDate::from_ymd_opt(ny, nm, 1).unwrap_or(first + Duration::days(31));
     let last = next_month_first - Duration::days(1);
 
     let lead = first.weekday().num_days_from_monday() as i64;
@@ -1477,7 +1579,15 @@ pub fn layout_month_week_with_sort(
     for (col, &day) in days.iter().enumerate() {
         let mut timed: Vec<CalendarEvent> = events
             .iter()
-            .filter(|ev| !ev.all_day && ev.recurrence.matches_day(ev.start_date, day))
+            .filter(|ev| {
+                !ev.all_day
+                    && if ev.recurrence.is_recurring() {
+                        ev.recurrence.matches_day(ev.start_date, day)
+                    } else {
+                        let end = ev.end_date.max(ev.start_date);
+                        day >= ev.start_date && day <= end
+                    }
+            })
             .cloned()
             .collect();
         timed.sort_by(|a, b| compare_month_timed_events(a, b, sort_order));
@@ -1496,7 +1606,7 @@ pub fn layout_month_week_with_sort(
                 let start_min = secondary.iter().map(|e| e.start_min).min().unwrap_or(0);
                 let end_min = secondary
                     .iter()
-                    .map(|e| e.end_min.max(e.start_min + 15))
+                    .map(|e| e.effective_end_min())
                     .max()
                     .unwrap_or(start_min + 30);
                 let cluster = MonthTimedItem::SecondaryCluster {
@@ -1551,10 +1661,12 @@ pub fn build_year_index(
     events: &[CalendarEvent],
     focus_mask: bool,
 ) -> YearCalendarIndex {
-    let jan1 = NaiveDate::from_ymd_opt(year, 1, 1)
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
-    let next_jan1 = NaiveDate::from_ymd_opt(year + 1, 1, 1)
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
+    let clamped_year = year.clamp(1, 9999);
+    let jan1 = NaiveDate::from_ymd_opt(clamped_year, 1, 1)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).expect("2026-01-01 valid"));
+    let eff_year = jan1.year();
+    let next_jan1 = NaiveDate::from_ymd_opt(eff_year + 1, 1, 1)
+        .unwrap_or_else(|| jan1 + Duration::days(365));
     let dec31 = next_jan1 - Duration::days(1);
     let total_days = (next_jan1 - jan1).num_days().max(365) as usize;
 
@@ -1623,7 +1735,7 @@ pub fn build_year_index(
                 crate::model::Recurrence::Monthly => {
                     let target_day = ev.start_date.day();
                     for m in 1..=12u32 {
-                        if let Some(d) = NaiveDate::from_ymd_opt(year, m, target_day)
+                        if let Some(d) = NaiveDate::from_ymd_opt(eff_year, m, target_day)
                             && d >= start && d <= dec31 {
                                 let idx = (d - jan1).num_days() as usize;
                                 cells[idx].event_count += 1;
@@ -1676,20 +1788,21 @@ pub fn build_year_index(
     let mut year_total = 0usize;
     let mut cursor = 0usize;
     for m in 1..=12u32 {
-        let first = NaiveDate::from_ymd_opt(year, m, 1).unwrap();
+        let first = NaiveDate::from_ymd_opt(eff_year, m, 1).unwrap_or(jan1);
         let next_first = if m == 12 {
             next_jan1
         } else {
-            NaiveDate::from_ymd_opt(year, m + 1, 1).unwrap()
+            NaiveDate::from_ymd_opt(eff_year, m + 1, 1).unwrap_or(next_jan1)
         };
-        let days_in_month = (next_first - first).num_days() as u32;
+        let days_in_month = (next_first - first).num_days().max(0) as u32;
         let leading_blanks = first.weekday().num_days_from_monday() as usize;
-        let slice = cells[cursor..cursor + days_in_month as usize].to_vec();
-        cursor += days_in_month as usize;
+        let end_idx = (cursor + days_in_month as usize).min(cells.len());
+        let slice = cells[cursor..end_idx].to_vec();
+        cursor = end_idx;
         let m_total: usize = slice.iter().map(|c| c.event_count).sum();
         year_total += m_total;
         months.push(YearMonthModel {
-            year,
+            year: eff_year,
             month: m,
             leading_blanks,
             days_in_month,
@@ -1699,7 +1812,7 @@ pub fn build_year_index(
     }
 
     YearCalendarIndex {
-        year,
+        year: eff_year,
         total_events: year_total,
         months,
     }

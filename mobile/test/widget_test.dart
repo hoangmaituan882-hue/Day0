@@ -20,6 +20,7 @@ import 'package:day0_mobile/views/list_view.dart';
 import 'package:day0_mobile/views/month_view.dart';
 import 'package:day0_mobile/views/screen_time_view.dart';
 import 'package:day0_mobile/views/timeline_view.dart';
+import 'package:day0_mobile/views/week_grid_view.dart';
 import 'package:day0_mobile/views/widgets/elastic_slider.dart';
 import 'package:day0_mobile/views/year_view.dart';
 import 'package:flutter/rendering.dart';
@@ -178,6 +179,35 @@ class _ConflictTestSyncService extends _IsolatedSyncService {
       outcome: isRemote ? ServerSyncOutcome.pulled : ServerSyncOutcome.pushed,
       rev: isRemote ? conflict.remoteRev : conflict.remoteRev + 1,
     );
+  }
+}
+
+/// Extends _ConflictTestSyncService to mirror real Day0SyncService.saveConfig notifying on URL change.
+class _NotifyingConflictSyncService extends _ConflictTestSyncService {
+  int notifyOnSaveCount = 0;
+
+  _NotifyingConflictSyncService(
+    super.dir, {
+    super.initialConfig,
+    super.initialConflict,
+  });
+
+  @override
+  void saveConfig(
+    Day0Controller controller,
+    BackupConfig config, {
+    bool clearSyncedFingerprint = false,
+  }) {
+    final prevUrl = loadConfig(controller).normalizedServerUrl;
+    super.saveConfig(
+      controller,
+      config,
+      clearSyncedFingerprint: clearSyncedFingerprint,
+    );
+    if (prevUrl != config.normalizedServerUrl && pendingConflict != null) {
+      notifyOnSaveCount += 1;
+      clearConflict();
+    }
   }
 }
 
@@ -4620,6 +4650,478 @@ void main() {
         isEmpty,
         reason: flutterErrors.map((e) => e.exceptionAsString()).join('\n'),
       );
+    },
+  );
+
+  test('isoWeekNumber handles year boundaries accurately', () {
+    expect(isoWeekNumber(DateTime(2024, 12, 30)), 1);
+    expect(isoWeekNumber(DateTime(2025, 12, 29)), 1);
+    expect(isoWeekNumber(DateTime(2021, 1, 1)), 53);
+    expect(isoWeekNumber(DateTime(2026, 12, 25)), 52);
+    expect(isoWeekNumber(DateTime(2020, 12, 31)), 53);
+    expect(isoWeekNumber(DateTime(2023, 1, 1)), 52);
+    expect(isoWeekNumber(DateTime(2026, 1, 1)), 1);
+  });
+
+  test('syncablePrefsSignature and prefsRev track syncable prefs only', () {
+    final ctrl = Day0Controller();
+    addTearDown(ctrl.dispose);
+
+    final initialRev = ctrl.prefsRev;
+    final initialSig = ctrl.syncablePrefsSignature;
+
+    // Local-only prefs must NOT bump prefsRev or alter syncablePrefsSignature.
+    ctrl.updatePrefs(
+      ctrl.prefs.copyWith(
+        skippedUpdateVersion: '9.9.9',
+        lastSeenAnnouncementVersion: '1.2.0',
+        hasCompletedOnboarding: true,
+      ),
+    );
+    expect(ctrl.prefsRev, initialRev);
+    expect(ctrl.syncablePrefsSignature, initialSig);
+
+    // Syncable prefs MUST bump prefsRev and alter syncablePrefsSignature.
+    ctrl.setDayIcon(DateTime(2026, 12, 25), 'plane');
+    expect(ctrl.prefsRev, initialRev + 1);
+    expect(ctrl.syncablePrefsSignature, isNot(initialSig));
+
+    final revAfterIcon = ctrl.prefsRev;
+    ctrl.toggleMonthDarkDay(DateTime(2026, 12, 25));
+    expect(ctrl.prefsRev, revAfterIcon + 1);
+
+    final revAfterDarkDay = ctrl.prefsRev;
+    ctrl.updatePrefs(ctrl.prefs.copyWith(darkMode: true, dayEndHour: 26));
+    expect(ctrl.prefsRev, revAfterDarkDay + 1);
+  });
+
+  testWidgets(
+    'SettingsBackupSubpage.dispose() with dirty Server URL and active conflict emits zero FlutterErrors',
+    (tester) async {
+      final flutterErrors = <FlutterErrorDetails>[];
+      final prevOnError = FlutterError.onError;
+      FlutterError.onError = flutterErrors.add;
+      addTearDown(() => FlutterError.onError = prevOnError);
+
+      final tmpDir = Directory.systemTemp.createTempSync('day0_dispose_test_');
+      addTearDown(() {
+        if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+      });
+
+      final fakeBridge = _FakeConflictBridge(
+        backupConfig: const BackupConfig(
+          serverEnabled: true,
+          serverUrl: 'https://old.day0.example',
+          serverToken: 'secret-token',
+          deviceName: 'Pixel-Test',
+          lastRemoteRev: 4,
+        ),
+        diffReport: _buildFullSyncConflict(remoteRolledBack: false).diff!,
+        inspectInfo: _buildFullSyncConflict(remoteRolledBack: false).remoteInfo,
+      );
+      final ctrl = Day0Controller(bridge: fakeBridge)..initialized = true;
+      final sync = _NotifyingConflictSyncService(
+        tmpDir.path,
+        initialConfig: fakeBridge.backupConfig,
+        initialConflict: _buildFullSyncConflict(remoteRolledBack: false),
+      );
+      addTearDown(sync.dispose);
+      addTearDown(ctrl.dispose);
+
+      var showSubpage = true;
+      late StateSetter setHostState;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimatedBuilder(
+              animation: sync,
+              builder: (context, _) {
+                return StatefulBuilder(
+                  builder: (context, setState) {
+                    setHostState = setState;
+                    if (!showSubpage) {
+                      return Text('conflict:${sync.pendingConflict != null}');
+                    }
+                    return SingleChildScrollView(
+                      child: SettingsBackupSubpage(
+                        controller: ctrl,
+                        syncService: sync,
+                        onBack: () {},
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Edit the Server URL text field so _configDirty becomes true without flushing.
+      final urlField = find.byWidgetPredicate(
+        (w) =>
+            w is TextField &&
+            w.controller?.text == 'https://old.day0.example',
+      );
+      expect(urlField, findsOneWidget);
+      await tester.enterText(urlField, 'https://new.day0.example');
+      await tester.pump();
+
+      // Unmount SettingsBackupSubpage while widget tree is locked -> triggers dispose().
+      setHostState(() => showSubpage = false);
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      expect(
+        flutterErrors,
+        isEmpty,
+        reason: flutterErrors.map((e) => e.exceptionAsString()).join('\n'),
+      );
+      expect(sync.loadConfig(ctrl).serverUrl, 'https://new.day0.example');
+      expect(sync.pendingConflict, isNull);
+      expect(sync.notifyOnSaveCount, greaterThanOrEqualTo(1));
+      expect(find.text('conflict:false'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'focusMask hides secondary events in List View (DayAgendaSection) and Week Grid View (Day0WeekGridView)',
+    (tester) async {
+      final today = DateTime(2026, 12, 25);
+      final ctrl = Day0Controller()
+        ..today = today
+        ..selectedDate = today
+        ..nowMins = 8 * 60;
+      addTearDown(ctrl.dispose);
+
+      ctrl.upsertEvent(
+        CalendarEvent(
+          id: 'ev-primary',
+          title: '核心架构评审',
+          startDate: today,
+          endDate: today,
+          startMin: 10 * 60,
+          endMin: 11 * 60,
+          color: CalendarColor.mint,
+          secondary: false,
+        ),
+      );
+      ctrl.upsertEvent(
+        CalendarEvent(
+          id: 'ev-secondary',
+          title: '次要杂项任务',
+          startDate: today,
+          endDate: today,
+          startMin: 14 * 60,
+          endMin: 15 * 60,
+          color: CalendarColor.slate,
+          secondary: true,
+        ),
+      );
+
+      final pal = Day0Palette.forTheme(false, Day0ColorScheme.day0);
+      const txt = UiText(AppLang.zh);
+
+      // 1. DayAgendaSection (List View)
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimatedBuilder(
+              animation: ctrl,
+              builder: (_, _) => SingleChildScrollView(
+                child: DayAgendaSection(
+                  day: today,
+                  controller: ctrl,
+                  pal: pal,
+                  txt: txt,
+                  showEndedToday: true,
+                  onToggleEnded: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('核心架构评审'), findsOneWidget);
+      expect(find.text('次要杂项任务'), findsOneWidget);
+
+      ctrl.updatePrefs(ctrl.prefs.copyWith(focusMask: true));
+      await tester.pumpAndSettle();
+      expect(find.text('核心架构评审'), findsOneWidget);
+      expect(find.text('次要杂项任务'), findsNothing);
+
+      // Empty-state check when only secondary events exist on a day.
+      final tomorrow = DateTime(2026, 12, 26);
+      ctrl.upsertEvent(
+        CalendarEvent(
+          id: 'ev-sec-only',
+          title: '仅次要事项',
+          startDate: tomorrow,
+          endDate: tomorrow,
+          startMin: 10 * 60,
+          endMin: 11 * 60,
+          color: CalendarColor.slate,
+          secondary: true,
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: DayAgendaSection(
+                day: tomorrow,
+                controller: ctrl,
+                pal: pal,
+                txt: txt,
+                showEndedToday: true,
+                onToggleEnded: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('仅次要事项'), findsNothing);
+      expect(find.text(txt.noEvents), findsOneWidget);
+
+      // 2. Day0WeekGridView (card + expanded day overlay)
+      ctrl.updatePrefs(ctrl.prefs.copyWith(focusMask: false));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimatedBuilder(
+              animation: ctrl,
+              builder: (_, _) => Day0WeekGridView(
+                controller: ctrl,
+                pal: pal,
+                txt: txt,
+                onCreateForDate: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('核心架构评审'), findsOneWidget);
+      expect(find.text('次要杂项任务'), findsOneWidget);
+
+      ctrl.updatePrefs(ctrl.prefs.copyWith(focusMask: true));
+      await tester.pumpAndSettle();
+      expect(find.text('核心架构评审'), findsOneWidget);
+      expect(find.text('次要杂项任务'), findsNothing);
+
+      // Tap Friday (2026-12-25 -> weekday=5, Sunday-based dayIdx=5) to open expanded overlay.
+      final todayCard = find.byKey(const ValueKey('wg-day-5'));
+      expect(todayCard, findsOneWidget);
+      await tester.ensureVisible(todayCard);
+      await tester.tap(todayCard);
+      await tester.pumpAndSettle();
+
+      // Overlay should also hide secondary events.
+      expect(find.text('次要杂项任务'), findsNothing);
+      expect(find.text('核心架构评审'), findsAtLeastNWidgets(1));
+    },
+  );
+
+  testWidgets(
+    'Day0WeekGridView expanded day overlay intercepts Back via PopScope',
+    (tester) async {
+      final today = DateTime(2026, 12, 25);
+      final ctrl = Day0Controller()
+        ..today = today
+        ..selectedDate = today;
+      addTearDown(ctrl.dispose);
+
+      final navKey = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => Scaffold(
+                          body: Day0WeekGridView(
+                            controller: ctrl,
+                            pal: Day0Palette.forTheme(
+                              false,
+                              Day0ColorScheme.day0,
+                            ),
+                            txt: const UiText(AppLang.zh),
+                            onCreateForDate: (_) {},
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('Open Week'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Open Week'));
+      await tester.pumpAndSettle();
+      expect(find.byType(Day0WeekGridView), findsOneWidget);
+
+      // Open expanded day overlay by tapping Friday card (dayIdx = 5).
+      final dayCard = find.byKey(const ValueKey('wg-day-5'));
+      await tester.ensureVisible(dayCard);
+      await tester.tap(dayCard);
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.close_rounded), findsAtLeastNWidgets(1));
+      final weekPopScopeFinder = find.descendant(
+        of: find.byType(Day0WeekGridView),
+        matching: find.byWidgetPredicate((w) => w is PopScope),
+      );
+      expect(
+        tester.widget<PopScope<dynamic>>(weekPopScopeFinder).canPop,
+        isFalse,
+      );
+
+      // First system Back is intercepted by PopScope: closes expanded overlay without popping route.
+      final handledFirst = await navKey.currentState!.maybePop();
+      await tester.pumpAndSettle();
+      expect(handledFirst, isTrue);
+      expect(find.byIcon(Icons.close_rounded), findsNothing);
+      expect(find.byType(Day0WeekGridView), findsOneWidget);
+      expect(
+        tester.widget<PopScope<dynamic>>(weekPopScopeFinder).canPop,
+        isTrue,
+      );
+
+      // Second system Back pops the route normally.
+      final handledSecond = await navKey.currentState!.maybePop();
+      await tester.pumpAndSettle();
+      expect(handledSecond, isTrue);
+      expect(find.byType(Day0WeekGridView), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'ComposerSheet enforces 15m min duration, preserves late-night endMin, and preserves distant dates',
+    (tester) async {
+      final today = DateTime(2026, 12, 25);
+      final ctrl = Day0Controller()
+        ..today = today
+        ..selectedDate = today;
+      addTearDown(ctrl.dispose);
+
+      final pal = Day0Palette.forTheme(false, Day0ColorScheme.day0);
+      const txt = UiText(AppLang.zh);
+      late BuildContext hostCtx;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                hostCtx = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      Future<void> openComposerFor(CalendarEvent ev) async {
+        showModalBottomSheet<void>(
+          context: hostCtx,
+          isScrollControlled: true,
+          backgroundColor: Colors.transparent,
+          builder: (_) => Day0ComposerSheet(
+            controller: ctrl,
+            pal: pal,
+            txt: txt,
+            editing: ev,
+            initialDate: ev.startDate,
+            initialStartMin: ev.startMin,
+            initialEndMin: ev.endMin,
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      // 1. Enforce 15m minimum duration and startMin <= 23:45 in edit mode.
+      final shortLateEv = CalendarEvent(
+        id: 'ev-short-late',
+        title: '深夜短会',
+        startDate: today,
+        endDate: today,
+        startMin: 23 * 60 + 50,
+        endMin: 23 * 60 + 55,
+        color: CalendarColor.coral,
+      );
+      ctrl.upsertEvent(shortLateEv);
+
+      await openComposerFor(shortLateEv);
+      expect(find.text('23:45'), findsOneWidget);
+      expect(find.text('24:00'), findsOneWidget);
+
+      await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+      await tester.pumpAndSettle();
+      final savedShort = ctrl.events.firstWhere((e) => e.id == 'ev-short-late');
+      expect(savedShort.startMin, 23 * 60 + 45);
+      expect(savedShort.endMin, 24 * 60);
+
+      // 2. Preserve late-night endMin (+2:30 = 1590) even when prefs.dayEndHour was lowered to 24.
+      ctrl.updatePrefs(ctrl.prefs.copyWith(dayEndHour: 24));
+      final overnightEv = CalendarEvent(
+        id: 'ev-overnight',
+        title: '跨夜发布',
+        startDate: today,
+        endDate: today,
+        startMin: 23 * 60,
+        endMin: 26 * 60 + 30,
+        color: CalendarColor.lavender,
+      );
+      ctrl.upsertEvent(overnightEv);
+
+      await openComposerFor(overnightEv);
+      expect(find.text('+2:30'), findsOneWidget);
+
+      await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+      await tester.pumpAndSettle();
+      final savedOvernight = ctrl.events.firstWhere(
+        (e) => e.id == 'ev-overnight',
+      );
+      expect(savedOvernight.startMin, 23 * 60);
+      expect(savedOvernight.endMin, 26 * 60 + 30);
+
+      // 3. Preserve distant future date (today + 240d) even after opening date/time wheel.
+      final distantDate = DateTime(today.year, today.month, today.day + 240);
+      final distantEv = CalendarEvent(
+        id: 'ev-distant',
+        title: '年度大会',
+        startDate: distantDate,
+        endDate: distantDate,
+        startMin: 10 * 60,
+        endMin: 11 * 60,
+        color: CalendarColor.sky,
+      );
+      ctrl.upsertEvent(distantEv);
+
+      await openComposerFor(distantEv);
+
+      // Open the inline start wheel to exercise dynamic wheel bounds around distantDate.
+      await tester.tap(find.text('10:00'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+      await tester.pumpAndSettle();
+      final savedDistant = ctrl.events.firstWhere((e) => e.id == 'ev-distant');
+      expect(dateOnly(savedDistant.startDate), distantDate);
+      expect(dateOnly(savedDistant.endDate), distantDate);
     },
   );
 }

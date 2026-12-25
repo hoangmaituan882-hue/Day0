@@ -278,13 +278,14 @@ impl BackupStore {
             screen_time_checksum: env.screen_time_checksum.clone(),
         };
 
-        self.index.next_rev = rev.saturating_add(1);
-        self.index.head_rev = Some(rev);
-        self.index.revisions.push(meta);
+        let mut next_index = self.index.clone();
+        next_index.next_rev = rev.saturating_add(1);
+        next_index.head_rev = Some(rev);
+        next_index.revisions.push(meta);
 
-        // Run GFS rotation while never pruning head_rev
-        let slots: Vec<SnapshotSlot> = self
-            .index
+        // Run GFS rotation on next_index while never pruning head_rev;
+        // defer removing revision files until index.json is durably persisted.
+        let slots: Vec<SnapshotSlot> = next_index
             .revisions
             .iter()
             .map(|r| SnapshotSlot {
@@ -295,33 +296,37 @@ impl BackupStore {
                 is_safety: false,
             })
             .collect();
-        let head = self.index.head_rev;
+        let head = next_index.head_rev;
         let prune_ids: std::collections::HashSet<u64> = select_gfs_prune_ids(&slots, now_utc)
             .into_iter()
             .filter_map(|id| id.parse::<u64>().ok())
             .filter(|id| Some(*id) != head)
             .collect();
 
+        let mut to_remove = Vec::new();
         if !prune_ids.is_empty() {
-            let mut kept = Vec::with_capacity(self.index.revisions.len());
-            let mut to_remove = Vec::new();
-            for item in self.index.revisions.drain(..) {
+            let mut kept = Vec::with_capacity(next_index.revisions.len());
+            for item in next_index.revisions.drain(..) {
                 if prune_ids.contains(&item.rev) {
                     to_remove.push(item.filename);
                 } else {
                     kept.push(item);
                 }
             }
-            self.index.revisions = kept;
-
-            for fname in to_remove {
-                if is_safe_filename(&fname) {
-                    let _ = fs::remove_file(self.revisions_dir.join(fname));
-                }
-            }
+            next_index.revisions = kept;
         }
 
-        self.persist_index()?;
+        if let Err(err) = self.persist_index_data(&next_index) {
+            let _ = fs::remove_file(&file_path);
+            return Err(err);
+        }
+
+        self.index = next_index;
+        for fname in to_remove {
+            if is_safe_filename(&fname) {
+                let _ = fs::remove_file(self.revisions_dir.join(fname));
+            }
+        }
 
         Ok(SaveResult {
             rev,
@@ -372,8 +377,10 @@ impl BackupStore {
         if !path.is_file() {
             return Ok(None);
         }
-        self.index.head_rev = Some(rev);
-        self.persist_index()?;
+        let mut next_index = self.index.clone();
+        next_index.head_rev = Some(rev);
+        self.persist_index_data(&next_index)?;
+        self.index = next_index;
         Ok(Some(rev))
     }
 
@@ -386,8 +393,8 @@ impl BackupStore {
         Ok(export_events_to_ics(&env.data.events))
     }
 
-    fn persist_index(&self) -> Result<(), StoreError> {
-        let json = serde_json::to_string_pretty(&self.index)
+    fn persist_index_data(&self, index: &StoreIndex) -> Result<(), StoreError> {
+        let json = serde_json::to_string_pretty(index)
             .map_err(|e| StoreError::Internal(format!("failed to serialize index: {e}")))?;
         atomic_write(&self.index_path, json.as_bytes(), false)
             .map_err(|e| StoreError::Internal(format!("failed to persist index: {e}")))
@@ -449,4 +456,73 @@ fn atomic_write(target: &Path, bytes: &[u8], restrictive: bool) -> std::io::Resu
         let _ = fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use day0_core::backup::{build_backup_envelope, serialize_backup_envelope};
+    use day0_core::model::{AppPrefs, CalendarColor, CalendarEvent, PrepKind, Recurrence};
+
+    fn make_raw_backup(title: &str) -> String {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let ev = CalendarEvent {
+            id: format!("ev-{title}"),
+            title: title.to_string(),
+            notes: String::new(),
+            start_date: d,
+            end_date: d,
+            all_day: false,
+            start_min: 9 * 60,
+            end_min: 10 * 60,
+            color: CalendarColor::Sky,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+        };
+        let env = build_backup_envelope(&[ev], &[], &AppPrefs::default(), "TestPC").unwrap();
+        serialize_backup_envelope(&env).unwrap()
+    }
+
+    #[test]
+    fn failed_index_persist_leaves_in_memory_state_and_revision_files_intact() {
+        let dir = std::env::temp_dir().join(format!("day0-store-atomic-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut store = BackupStore::open(dir.clone()).unwrap();
+        let r1 = store.save_backup(&make_raw_backup("One")).unwrap();
+        let r2 = store.save_backup(&make_raw_backup("Two")).unwrap();
+        assert_eq!(r1.rev, 1);
+        assert_eq!(r2.rev, 2);
+        assert_eq!(store.head_rev(), Some(2));
+        assert_eq!(store.revision_count(), 2);
+
+        // Replace index.json with a directory so atomic_write rename into index.json fails
+        let index_path = dir.join(INDEX_FILE);
+        fs::remove_file(&index_path).unwrap();
+        fs::create_dir(&index_path).unwrap();
+
+        // promote_revision failure must NOT mutate head_rev in memory
+        assert!(store.promote_revision(1).is_err());
+        assert_eq!(store.head_rev(), Some(2));
+
+        // save_backup failure must NOT mutate head_rev/revision_count, leave orphan rev file, or delete existing revisions
+        assert!(store.save_backup(&make_raw_backup("Three")).is_err());
+        assert_eq!(store.head_rev(), Some(2));
+        assert_eq!(store.revision_count(), 2);
+        assert!(dir.join(REVISIONS_DIR).join("rev-000001.day0backup").is_file());
+        assert!(dir.join(REVISIONS_DIR).join("rev-000002.day0backup").is_file());
+        assert!(!dir.join(REVISIONS_DIR).join("rev-000003.day0backup").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

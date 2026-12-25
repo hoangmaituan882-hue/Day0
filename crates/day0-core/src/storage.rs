@@ -560,32 +560,53 @@ fn db_worker_loop(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
     }
 }
 
+fn exec_single_write(conn: &Connection, write: &DbWrite) -> Result<(), String> {
+    match write {
+        DbWrite::UpsertEvent(ev) => exec_upsert_event(conn, ev),
+        DbWrite::DeleteEvent(id) => exec_delete_event(conn, id),
+        DbWrite::ApplyEventBatch {
+            upserts,
+            delete_ids,
+        } => exec_event_batch_ops(conn, upserts, delete_ids),
+        DbWrite::UpsertTodo(todo) => exec_upsert_todo(conn, todo),
+        DbWrite::DeleteTodo(id) => exec_delete_todo(conn, id),
+        DbWrite::SaveKv { key, json } => exec_save_kv(conn, key, json),
+        DbWrite::DeleteKv { key } => exec_delete_kv(conn, key),
+    }
+}
+
 fn exec_write_batch(conn: &mut Connection, batch: &mut Vec<DbWrite>) {
     if batch.is_empty() {
         return;
     }
-    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
-        batch.clear();
-        return;
-    };
-    for write in batch.drain(..) {
-        let res = match write {
-            DbWrite::UpsertEvent(ev) => exec_upsert_event(&tx, &ev),
-            DbWrite::DeleteEvent(id) => exec_delete_event(&tx, &id),
-            DbWrite::ApplyEventBatch {
-                upserts,
-                delete_ids,
-            } => exec_event_batch_ops(&tx, &upserts, &delete_ids),
-            DbWrite::UpsertTodo(todo) => exec_upsert_todo(&tx, &todo),
-            DbWrite::DeleteTodo(id) => exec_delete_todo(&tx, &id),
-            DbWrite::SaveKv { key, json } => exec_save_kv(&tx, key, &json),
-            DbWrite::DeleteKv { key } => exec_delete_kv(&tx, key),
-        };
-        if res.is_err() {
-            return;
+
+    let batch_res: Result<(), String> = (|| {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("开启批量写入事务失败：{e}"))?;
+        for write in batch.iter() {
+            exec_single_write(&tx, write)?;
         }
+        tx.commit().map_err(|e| format!("提交批量写入事务失败：{e}"))
+    })();
+
+    if let Err(batch_err) = batch_res {
+        eprintln!("[day0-storage] 批量写入事务失败，降级逐条提交：{batch_err}");
+        for write in batch.drain(..) {
+            let item_res: Result<(), String> = (|| {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| format!("开启单条写入事务失败：{e}"))?;
+                exec_single_write(&tx, &write)?;
+                tx.commit().map_err(|e| format!("提交单条写入事务失败：{e}"))
+            })();
+            if let Err(err) = item_res {
+                eprintln!("[day0-storage] 单条异步写入失败（已跳过，不影响其余记录）：{err}");
+            }
+        }
+    } else {
+        batch.clear();
     }
-    let _ = tx.commit();
 }
 
 fn exec_non_write_cmd(conn: &mut Connection, cmd: DbCmd) {
@@ -832,7 +853,7 @@ fn seed_if_first_run(conn: &mut Connection) -> Result<(), String> {
 fn exec_load_events(conn: &Connection) -> Vec<CalendarEvent> {
     let mut stmt = match conn.prepare_cached(
         "SELECT id, title, notes, start_date, end_date, all_day, start_min, end_min, color, recurrence, todo_id, completed, secondary, icon, solid_accent, prep_mins, prep_kind, striped, external_source, external_id
-         FROM events ORDER BY start_date ASC, start_min ASC",
+         FROM events ORDER BY start_date ASC, start_min ASC, id ASC",
     ) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
@@ -964,7 +985,7 @@ fn exec_event_batch_ops(
 fn exec_load_todos(conn: &Connection) -> Vec<TodoItem> {
     let mut stmt = match conn.prepare_cached(
         "SELECT id, title, notes, due_date, priority, color, completed, scheduled_event_id, created_at_ms
-         FROM todos ORDER BY completed ASC, priority DESC, created_at_ms DESC",
+         FROM todos ORDER BY completed ASC, priority DESC, created_at_ms DESC, id ASC",
     ) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
@@ -2544,6 +2565,88 @@ mod tests {
         let reopened = Day0Store::open_at(&db).expect("reopen");
         assert!(reopened.load_sync_base().is_none());
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_batch_fallback_preserves_healthy_writes_when_one_item_fails() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|t| t.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "day0_test_batch_resilience_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("day0.db");
+        let store = Day0Store::open_at(&db).expect("open store");
+        store.flush();
+        drop(store);
+
+        let mut conn = Connection::open(&db).expect("open raw conn");
+        conn.execute_batch(
+            "CREATE TRIGGER reject_poison BEFORE INSERT ON events
+             WHEN NEW.id = 'poison'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated failure');
+             END;",
+        )
+        .unwrap();
+
+        let d = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let mk_ev = |id: &str| CalendarEvent {
+            id: id.into(),
+            title: id.into(),
+            notes: String::new(),
+            start_date: d,
+            end_date: d,
+            all_day: false,
+            start_min: 9 * 60,
+            end_min: 10 * 60,
+            color: CalendarColor::Sky,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+        };
+        let good_todo = TodoItem {
+            id: "td-ok".into(),
+            title: "Surviving Todo".into(),
+            notes: String::new(),
+            due_date: Some(d),
+            priority: 1,
+            color: CalendarColor::Mint,
+            completed: false,
+            scheduled_event_id: None,
+            created_at_ms: 1_700_000_000_000,
+        };
+
+        let mut batch = vec![
+            DbWrite::UpsertEvent(mk_ev("ok-before")),
+            DbWrite::UpsertEvent(mk_ev("poison")),
+            DbWrite::UpsertEvent(mk_ev("ok-after")),
+            DbWrite::UpsertTodo(good_todo),
+        ];
+        exec_write_batch(&mut conn, &mut batch);
+        assert!(batch.is_empty());
+
+        let evs = exec_load_events(&conn);
+        assert!(evs.iter().any(|e| e.id == "ok-before"));
+        assert!(evs.iter().any(|e| e.id == "ok-after"));
+        assert!(!evs.iter().any(|e| e.id == "poison"));
+        let tds = exec_load_todos(&conn);
+        assert!(tds.iter().any(|t| t.id == "td-ok"));
+
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

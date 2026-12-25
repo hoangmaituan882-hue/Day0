@@ -25,10 +25,16 @@ class Day0Controller extends ChangeNotifier {
   int eventsRev = 0;
   int todosRev = 0;
   int screenTimeRev = 0;
+  int _prefsRev = 0;
+  int get prefsRev => _prefsRev;
+  String _lastSyncablePrefsSig = const AppPrefs().syncableSignature;
+  String get syncablePrefsSignature => prefs.syncableSignature;
   int syncRestoreEpoch = 0;
   bool canUndo = false;
   bool canRedo = false;
   String? lastUndoToast;
+  bool _disposed = false;
+  bool get isDisposed => _disposed;
 
   MobileViewMode viewMode = MobileViewMode.timeline;
   DateTime today = dateOnly(DateTime.now());
@@ -234,6 +240,7 @@ class Day0Controller extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _clockTimer?.cancel();
     super.dispose();
   }
@@ -289,6 +296,7 @@ class Day0Controller extends ChangeNotifier {
     events = snap.events;
     todos = snap.todos;
     prefs = snap.prefs;
+    _lastSyncablePrefsSig = prefs.syncableSignature;
     screenTimeRev = snap.screenTimeRev;
     mobileUiState = snap.mobileUiState ?? const MobileUiState();
     if (dockStyle == MobileDockStyle.compact) {
@@ -546,35 +554,44 @@ class Day0Controller extends ChangeNotifier {
     }
   }
 
-  List<CalendarEvent> eventsForDay(DateTime day, {MonthSortOrder? sortOrder}) {
+  List<CalendarEvent> eventsForDay(
+    DateTime day, {
+    MonthSortOrder? sortOrder,
+    bool applyFocusMask = false,
+  }) {
     _ensureCacheFresh();
     final d = dateOnly(day);
     final effectiveSort = sortOrder ?? prefs.monthSortOrder;
     final key =
         '$eventsRev|${formatIsoDate(d)}|${effectiveSort.name}|$_hiddenColorsKey';
-    final cached = _eventsForDayCache[key];
-    if (cached != null) return cached;
-
-    final res = visibleEvents.where((ev) {
-      if (ev.recurrence.isRecurring) {
-        return ev.recurrence.matchesDay(ev.startDate, d);
-      }
-      final sd = dateOnly(ev.startDate);
-      final ed = dateOnly(ev.endDate).isBefore(sd) ? sd : dateOnly(ev.endDate);
-      return !d.isBefore(sd) && !d.isAfter(ed);
-    }).toList();
-    res.sort((a, b) {
-      if (a.allDay != b.allDay) return a.allDay ? -1 : 1;
-      if (a.allDay && b.allDay) {
-        final cs = a.startMin.compareTo(b.startMin);
-        if (cs != 0) return cs;
-        final ce = b.endMin.compareTo(a.endMin);
-        return ce != 0 ? ce : a.title.compareTo(b.title);
-      }
-      return _compareTimedEvents(a, b, effectiveSort);
-    });
-    if (_eventsForDayCache.length >= 128) _eventsForDayCache.clear();
-    _eventsForDayCache[key] = res;
+    var res = _eventsForDayCache[key];
+    if (res == null) {
+      res = visibleEvents.where((ev) {
+        if (ev.recurrence.isRecurring) {
+          return ev.recurrence.matchesDay(ev.startDate, d);
+        }
+        final sd = dateOnly(ev.startDate);
+        final ed = dateOnly(ev.endDate).isBefore(sd)
+            ? sd
+            : dateOnly(ev.endDate);
+        return !d.isBefore(sd) && !d.isAfter(ed);
+      }).toList();
+      res.sort((a, b) {
+        if (a.allDay != b.allDay) return a.allDay ? -1 : 1;
+        if (a.allDay && b.allDay) {
+          final cs = a.startMin.compareTo(b.startMin);
+          if (cs != 0) return cs;
+          final ce = b.endMin.compareTo(a.endMin);
+          return ce != 0 ? ce : a.title.compareTo(b.title);
+        }
+        return _compareTimedEvents(a, b, effectiveSort);
+      });
+      if (_eventsForDayCache.length >= 128) _eventsForDayCache.clear();
+      _eventsForDayCache[key] = res;
+    }
+    if (applyFocusMask && prefs.focusMask) {
+      return res.where((e) => !e.secondary).toList();
+    }
     return res;
   }
 
@@ -583,6 +600,7 @@ class Day0Controller extends ChangeNotifier {
     final todayTimed = eventsForDay(
       today,
       sortOrder: MonthSortOrder.time,
+      applyFocusMask: true,
     ).where((e) => !e.allDay).toList();
     for (final ev in todayTimed) {
       final effEnd = ev.effectiveEndMin;
@@ -1243,6 +1261,7 @@ class Day0Controller extends ChangeNotifier {
     events = res.events;
     todos = res.todos;
     prefs = res.prefs;
+    _lastSyncablePrefsSig = prefs.syncableSignature;
     screenTimeRev = res.screenTimeRev;
     _clearStCaches();
     peekStItem = null;
@@ -1297,6 +1316,7 @@ class Day0Controller extends ChangeNotifier {
     events = res.events;
     todos = res.todos;
     prefs = res.prefs;
+    _lastSyncablePrefsSig = prefs.syncableSignature;
     screenTimeRev = res.screenTimeRev;
     _clearStCaches();
     peekStItem = null;
@@ -1531,8 +1551,14 @@ class Day0Controller extends ChangeNotifier {
   // ───────────────────────── 偏好与设置 ─────────────────────────
 
   void updatePrefs(AppPrefs next) {
+    final prevSig = _lastSyncablePrefsSig;
     final langChanged = next.lang != prefs.lang;
     prefs = _bridge?.savePrefs(next) ?? next;
+    final nextSig = prefs.syncableSignature;
+    if (nextSig != prevSig) {
+      _lastSyncablePrefsSig = nextSig;
+      _prefsRev += 1;
+    }
     _lunarCache.clear();
     if (langChanged) {
       _clearStCaches();

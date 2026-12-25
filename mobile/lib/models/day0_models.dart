@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 
 const int maxPrepMins = 180;
@@ -824,6 +826,53 @@ class AppPrefs {
   bool isMonthDarkDay(DateTime day) =>
       monthDarkDays.contains(formatIsoDate(day));
   String? dayIconFor(DateTime day) => dayIcons[formatIsoDate(day)];
+
+  /// 规范序列化所有可跨设备同步的偏好字段（排除本机引导/更新跳过/公告状态等纯本机字段）。
+  String get syncableSignature {
+    final sortedDarkDays = monthDarkDays.toList()..sort();
+    final sortedIconKeys = dayIcons.keys.toList()..sort();
+    final sortedDayIcons = <String, String>{
+      for (final k in sortedIconKeys) k: dayIcons[k]!,
+    };
+    return jsonEncode(<String, dynamic>{
+      'days_count': daysCount,
+      'hour_height': hourHeight,
+      'sidebar_open': sidebarOpen,
+      'todo_open': todoOpen,
+      'view_mode': viewMode,
+      'dark_mode': darkMode,
+      'focus_mask': focusMask,
+      'show_lunar': showLunar,
+      'lang': lang.toJson(),
+      'card_style': cardStyle.toJson(),
+      'color_scheme': colorScheme.toJson(),
+      'day_end_hour': clampedDayEndHour,
+      'sharp_card_corners': sharpCardCorners,
+      'card_time_at_bottom': cardTimeAtBottom,
+      'grid_past_events': gridPastEvents.toJson(),
+      'month_time_after_title': monthTimeAfterTitle,
+      'month_adjacent_events': monthAdjacentEvents.toJson(),
+      'month_past_events': monthPastEvents.toJson(),
+      'month_items_per_day': monthItemsPerDay,
+      'month_sort_order': monthSortOrder.toJson(),
+      'month_title_two_lines': monthTitleTwoLines,
+      'month_scroll_direction': monthScrollDirection.toJson(),
+      'month_dark_days': sortedDarkDays,
+      'day_icons': sortedDayIcons,
+      'weather_enabled': weatherEnabled,
+      'weather_city_name': weatherCityName,
+      'weather_location_key': weatherLocationKey,
+      'weather_lat': weatherLat,
+      'weather_lon': weatherLon,
+      'screen_time_enabled': screenTimeEnabled,
+      'grid_compare_screen_time': gridCompareScreenTime,
+      'screen_time_bucket_mins': screenTimeBucketMins,
+      'st_bucket_auto': stBucketAuto,
+      'st_day_fold_away': stDayFoldAway,
+      'st_day_merge_mins': stDayMergeMins,
+      'auto_check_updates': autoCheckUpdates,
+    });
+  }
 
   AppPrefs copyWith({
     int? daysCount,
@@ -3185,7 +3234,7 @@ String weekdayLong(DateTime d, AppLang lang) {
 
 int isoWeekNumber(DateTime date) {
   final d = DateTime.utc(date.year, date.month, date.day);
-  final dayOfYear = d.difference(DateTime.utc(d.year, 1, 1)).inDays + 1;
-  final woy = ((dayOfYear - d.weekday + 10) / 7).floor();
-  return woy < 1 ? 52 : (woy > 53 ? 1 : woy);
+  final thu = d.add(Duration(days: 4 - d.weekday));
+  final jan1 = DateTime.utc(thu.year, 1, 1);
+  return (thu.difference(jan1).inDays ~/ 7) + 1;
 }

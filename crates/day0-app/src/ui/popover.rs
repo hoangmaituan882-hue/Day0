@@ -1328,11 +1328,16 @@ impl Day0App {
                                                                     el.on_click(cx.listener(
                                                                         move |this, _, _, cx| {
                                                                             let lim = this.prefs.day_end_mins();
-                                                                            let max_h = this.prefs.clamped_day_end_hour() as u16;
                                                                             if let Some(d) =
                                                                                 &mut this.draft
                                                                             {
+                                                                                let hi = d.effective_max_end(lim);
+                                                                                let max_h = hi / 60;
                                                                                 if picker_is_end {
+                                                                                    let min_end = d
+                                                                                        .start_min
+                                                                                        .saturating_add(15)
+                                                                                        .min(hi);
                                                                                     let h =
                                                                                         (d.end_min
                                                                                             / 60)
@@ -1341,9 +1346,8 @@ impl Day0App {
                                                                                         * 60
                                                                                         + m)
                                                                                         .clamp(
-                                                                                            d.start_min
-                                                                                                + 15,
-                                                                                            lim,
+                                                                                            min_end,
+                                                                                            hi,
                                                                                         );
                                                                                     d.end_min =
                                                                                         next;
@@ -1364,8 +1368,8 @@ impl Day0App {
                                                                                     d.start_min =
                                                                                         next;
                                                                                     d.end_min =
-                                                                                        (next + dur)
-                                                                                            .min(lim);
+                                                                                        next.saturating_add(dur)
+                                                                                            .min(hi);
                                                                                 }
                                                                                 cx.notify();
                                                                             }
@@ -1467,7 +1471,12 @@ impl Day0App {
                                                                             if let Some(d) =
                                                                                 &mut this.draft
                                                                             {
+                                                                                let hi = d.effective_max_end(lim);
                                                                                 if picker_is_end {
+                                                                                    let min_end = d
+                                                                                        .start_min
+                                                                                        .saturating_add(15)
+                                                                                        .min(hi);
                                                                                     let rem =
                                                                                         d.end_min
                                                                                             % 60;
@@ -1475,9 +1484,8 @@ impl Day0App {
                                                                                         * 60
                                                                                         + rem)
                                                                                         .clamp(
-                                                                                            d.start_min
-                                                                                                + 15,
-                                                                                            lim,
+                                                                                            min_end,
+                                                                                            hi,
                                                                                         );
                                                                                     d.end_min =
                                                                                         next;
@@ -1497,8 +1505,8 @@ impl Day0App {
                                                                                     d.start_min =
                                                                                         next;
                                                                                     d.end_min =
-                                                                                        (next + dur)
-                                                                                            .min(lim);
+                                                                                        next.saturating_add(dur)
+                                                                                            .min(hi);
                                                                                 }
                                                                                 cx.notify();
                                                                             }
@@ -1563,8 +1571,13 @@ impl Day0App {
                                                                                 if let Some(d) =
                                                                                     &mut this.draft
                                                                                 {
+                                                                                    let hi = d.effective_max_end(lim);
+                                                                                    let min_end = d
+                                                                                        .start_min
+                                                                                        .saturating_add(15)
+                                                                                        .min(hi);
                                                                                     let rem = if h
-                                                                                        == day_end_h
+                                                                                        >= hi / 60
                                                                                     {
                                                                                         0
                                                                                     } else {
@@ -1575,9 +1588,8 @@ impl Day0App {
                                                                                         * 60
                                                                                         + rem)
                                                                                         .clamp(
-                                                                                            d.start_min
-                                                                                                + 15,
-                                                                                            lim,
+                                                                                            min_end,
+                                                                                            hi,
                                                                                         );
                                                                                     cx.notify();
                                                                                 }

@@ -348,16 +348,19 @@ pub fn build_icloud_put_payload(
 /// 将苹果日历 HEX 颜色（如 `#FF2D55FF`、`#0E61B9`）按 RGB 欧氏距离映射为最接近的 Day0 语义色。
 pub fn icloud_hex_color_to_day0(raw: &str) -> CalendarColor {
     let hex = raw.trim().trim_start_matches('#');
-    if hex.len() < 6 {
+    if !hex.is_ascii() || hex.len() < 6 {
         return CalendarColor::Sky;
     }
-    let Ok(r) = u8::from_str_radix(&hex[0..2], 16) else {
+    let (Some(rs), Some(gs), Some(bs)) = (hex.get(0..2), hex.get(2..4), hex.get(4..6)) else {
         return CalendarColor::Sky;
     };
-    let Ok(g) = u8::from_str_radix(&hex[2..4], 16) else {
+    let Ok(r) = u8::from_str_radix(rs, 16) else {
         return CalendarColor::Sky;
     };
-    let Ok(b) = u8::from_str_radix(&hex[4..6], 16) else {
+    let Ok(g) = u8::from_str_radix(gs, 16) else {
+        return CalendarColor::Sky;
+    };
+    let Ok(b) = u8::from_str_radix(bs, 16) else {
         return CalendarColor::Sky;
     };
     let anchors: [(CalendarColor, (i32, i32, i32)); 10] = [
@@ -701,5 +704,12 @@ END:VCALENDAR</C:calendar-data>
         assert!(is_caldav_multistatus_complete("<multistatus></multistatus>"));
         assert!(!is_caldav_multistatus_complete("<d:multistatus><d:response>"));
         assert!(!is_caldav_multistatus_complete("<x></foo-multistatus>"));
+    }
+
+    #[test]
+    fn icloud_hex_color_handles_non_ascii_without_panic() {
+        assert_eq!(icloud_hex_color_to_day0("#红色颜色"), CalendarColor::Sky);
+        assert_eq!(icloud_hex_color_to_day0("#🌈🎨"), CalendarColor::Sky);
+        assert_eq!(icloud_hex_color_to_day0("#FF3B30FF"), CalendarColor::Coral);
     }
 }

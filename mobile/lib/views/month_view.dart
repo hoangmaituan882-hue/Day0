@@ -2335,7 +2335,7 @@ class _MonthSplitBodyState extends State<_MonthSplitBody> {
           final cellWeatherVis = cellWeather != null
               ? weatherIconAndColor(cellWeather.kind, cellPal.dark)
               : null;
-          final dayEvents = c.eventsForDay(d);
+          final dayEvents = c.eventsForDay(d, applyFocusMask: true);
           final dots = <Color>[];
           for (final ev in dayEvents) {
             dots.add(

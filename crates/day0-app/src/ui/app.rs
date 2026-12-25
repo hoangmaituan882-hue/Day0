@@ -33,7 +33,7 @@ use day0_core::backup::{
     build_backup_envelope_with_screen_time, compute_data_fingerprint,
     compute_screen_time_checksum, decide_server_sync, serialize_backup_envelope,
 };
-use day0_core::google_cal::{GoogleCalendarConfig, IcsFeedConfig};
+use day0_core::google_cal::{GoogleCalendarConfig, IcsFeedConfig, event_to_gcal_payload};
 use day0_core::history::{HistoryStack, UndoAction};
 use day0_core::icloud_cal::ICloudCalendarConfig;
 use day0_core::layout::{
@@ -585,6 +585,9 @@ pub struct Day0App {
     pub(crate) icloud_connect_gen: u64,
     /// 最近推送回写的外部事件 ID 保护集合（避免在途旧拉取误删刚新建的日程）
     pub(crate) recent_pushed_ext_ids: HashSet<String>,
+    /// 正在向 Google 发起初始 POST 创建的本地事件 ID 集合（防并发重复 POST）
+    pub(crate) inflight_google_creates: HashMap<String, u64>,
+    pub(crate) inflight_google_create_seq: u64,
     /// 年视图预聚合索引缓存（按 `(year, events_rev, focus_mask, hidden_mask)` O(1) 零拷贝命中）
     pub(crate) year_index_cache:
         RefCell<Option<((i32, u64, bool, u16), Rc<YearCalendarIndex>)>>,
@@ -1272,6 +1275,8 @@ impl Day0App {
             month_dark_anims: HashMap::new(),
             icloud_connect_gen: 0,
             recent_pushed_ext_ids: HashSet::new(),
+            inflight_google_creates: HashMap::new(),
+            inflight_google_create_seq: 0,
             year_index_cache: RefCell::new(None),
             visible_events_cache: RefCell::new(None),
             event_idx_cache: RefCell::new(None),
@@ -3619,7 +3624,8 @@ impl Day0App {
         let step = if ev.modifiers.alt { 5_i32 } else { 15_i32 };
         let delta_mins = (dx / 6.0 * 5.0).round() as i32;
         let day_end_mins = self.prefs.day_end_mins();
-        let max_dur = (day_end_mins as i32 - draft.start_min as i32).clamp(15, 8 * 60);
+        let eff_hi = draft.effective_max_end(day_end_mins);
+        let max_dur = (eff_hi as i32 - draft.start_min as i32).clamp(15, 8 * 60);
         let raw = (rd.origin_duration as i32 + delta_mins).clamp(15, max_dur);
         let snapped = (((raw + step / 2) / step) * step).clamp(15, max_dur) as u16;
         if draft.duration_mins() != snapped {
@@ -4206,6 +4212,8 @@ impl Day0App {
             return;
         }
 
+        self.google_sync.oauth_gen = self.google_sync.oauth_gen.wrapping_add(1);
+        let req_gen = self.google_sync.oauth_gen;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.google_sync.oauth_waiting = true;
         self.google_sync.error = None;
@@ -4218,6 +4226,9 @@ impl Day0App {
                 .spawn(async move { run_google_oauth_loopback(&client_id, &client_secret, cancel) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                if this.google_sync.oauth_gen != req_gen {
+                    return;
+                }
                 this.google_sync.oauth_waiting = false;
                 this.google_sync.oauth_cancel_flag = None;
                 match res {
@@ -4249,8 +4260,9 @@ impl Day0App {
     }
 
     pub(crate) fn cancel_google_oauth(&mut self, cx: &mut Context<Self>) {
+        self.google_sync.oauth_gen = self.google_sync.oauth_gen.wrapping_add(1);
         if let Some(flag) = self.google_sync.oauth_cancel_flag.take() {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            flag.store(true, std::sync::atomic::Ordering::Release);
         }
         self.google_sync.oauth_waiting = false;
         cx.notify();
@@ -4259,7 +4271,9 @@ impl Day0App {
     pub(crate) fn disconnect_google(&mut self, cx: &mut Context<Self>) {
         self.cancel_google_oauth(cx);
         self.google_sync.sync_gen = self.google_sync.sync_gen.wrapping_add(1);
+        self.google_sync.account_gen = self.google_sync.account_gen.wrapping_add(1);
         self.google_sync.syncing = false;
+        self.inflight_google_creates.clear();
         self.google_cfg.enabled = false;
         self.google_cfg.access_token.clear();
         self.google_cfg.refresh_token.clear();
@@ -4269,6 +4283,7 @@ impl Day0App {
         self.remove_events_by_source_prefix("gcal:");
         self.google_sync.error = None;
         self.google_sync.last_sync_summary = None;
+        self.note_local_data_edit(cx);
         cx.notify();
     }
 
@@ -4559,8 +4574,27 @@ impl Day0App {
         if !self.google_cfg.is_oauth_connected() {
             return;
         }
-        let cfg = self.google_cfg.clone();
+        let is_create_post = !(is_gcal
+            && ev
+                .external_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()));
         let local_id = ev.id.clone();
+        let mut create_token: Option<u64> = None;
+        if is_create_post {
+            if self.inflight_google_creates.contains_key(&local_id) {
+                return;
+            }
+            self.inflight_google_create_seq = self.inflight_google_create_seq.wrapping_add(1);
+            let tok = self.inflight_google_create_seq;
+            self.inflight_google_creates.insert(local_id.clone(), tok);
+            create_token = Some(tok);
+        }
+        let sent_payload = is_create_post.then(|| event_to_gcal_payload(&ev).to_string());
+        let ev_tombstone = is_create_post.then(|| ev.clone());
+        let account_gen = self.google_sync.account_gen;
+        let backup_gen = self.backup_runtime.backup_gen;
+        let cfg = self.google_cfg.clone();
         let cal_id = if cfg.calendar_id.trim().is_empty() {
             "primary".to_string()
         } else {
@@ -4572,6 +4606,17 @@ impl Day0App {
                 .spawn(async move { push_gcal_upsert(&cfg, &ev) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                if let Some(tok) = create_token {
+                    if this.inflight_google_creates.get(&local_id).copied() == Some(tok) {
+                        this.inflight_google_creates.remove(&local_id);
+                    }
+                }
+                if !this.google_cfg.is_oauth_connected()
+                    || this.google_sync.account_gen != account_gen
+                    || this.backup_runtime.backup_gen != backup_gen
+                {
+                    return;
+                }
                 match res {
                     Ok((remote_id, refreshed)) => {
                         if let Some((tok, exp)) = refreshed {
@@ -4581,17 +4626,39 @@ impl Day0App {
                         }
                         let src = format!("gcal:{cal_id}");
                         this.recent_pushed_ext_ids.insert(remote_id.clone());
+                        let mut followup_update: Option<CalendarEvent> = None;
+                        let mut deleted_while_inflight = false;
+                        let mut ext_updated = false;
                         if let Some(slot) = this.events.iter_mut().find(|e| e.id == local_id) {
                             if slot.external_id.as_deref() != Some(remote_id.as_str())
                                 || slot.external_source.as_deref() != Some(src.as_str())
                             {
-                                slot.external_source = Some(src);
-                                slot.external_id = Some(remote_id);
+                                slot.external_source = Some(src.clone());
+                                slot.external_id = Some(remote_id.clone());
                                 let _ = this.store.upsert_event(slot);
-                                this.bump_events_rev();
+                                ext_updated = true;
                             }
+                            if let Some(ref sent) = sent_payload {
+                                if event_to_gcal_payload(slot).to_string() != *sent {
+                                    followup_update = Some(slot.clone());
+                                }
+                            }
+                        } else if is_create_post {
+                            deleted_while_inflight = true;
+                        }
+                        if ext_updated {
+                            this.bump_events_rev();
                         }
                         this.google_sync.error = None;
+                        if let Some(updated_ev) = followup_update {
+                            this.push_event_to_google_if_connected(updated_ev, cx);
+                        } else if deleted_while_inflight {
+                            if let Some(mut tombstone) = ev_tombstone {
+                                tombstone.external_source = Some(src);
+                                tombstone.external_id = Some(remote_id);
+                                this.delete_event_from_google_if_connected(&tombstone, cx);
+                            }
+                        }
                     }
                     Err(e) => {
                         this.google_sync.error = Some(e);
@@ -4607,6 +4674,8 @@ impl Day0App {
         if !self.icloud_cfg.is_connected() {
             return;
         }
+        let account_gen = self.icloud_sync.account_gen;
+        let backup_gen = self.backup_runtime.backup_gen;
         let cfg = self.icloud_cfg.clone();
         let local_id = ev.id.clone();
         cx.spawn(async move |weak, cx| {
@@ -4615,6 +4684,12 @@ impl Day0App {
                 .spawn(async move { push_icloud_upsert(&cfg, &ev) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                if !this.icloud_cfg.is_connected()
+                    || this.icloud_sync.account_gen != account_gen
+                    || this.backup_runtime.backup_gen != backup_gen
+                {
+                    return;
+                }
                 match res {
                     Ok((src, resource_href)) => {
                         this.recent_pushed_ext_ids.insert(resource_href.clone());
@@ -4652,6 +4727,8 @@ impl Day0App {
             let Some(res_href) = ev.external_id.clone().filter(|s| !s.is_empty()) else {
                 return;
             };
+            let account_gen = self.icloud_sync.account_gen;
+            let backup_gen = self.backup_runtime.backup_gen;
             let cfg = self.icloud_cfg.clone();
             cx.spawn(async move |weak, cx| {
                 let res = cx
@@ -4659,6 +4736,12 @@ impl Day0App {
                     .spawn(async move { push_icloud_delete(&cfg, &res_href) })
                     .await;
                 let _ = weak.update(cx, |this, cx| {
+                    if !this.icloud_cfg.is_connected()
+                        || this.icloud_sync.account_gen != account_gen
+                        || this.backup_runtime.backup_gen != backup_gen
+                    {
+                        return;
+                    }
                     if let Err(e) = res {
                         this.icloud_sync.error = Some(e);
                     }
@@ -4681,6 +4764,8 @@ impl Day0App {
         let Some(remote_id) = ev.external_id.clone().filter(|s| !s.is_empty()) else {
             return;
         };
+        let account_gen = self.google_sync.account_gen;
+        let backup_gen = self.backup_runtime.backup_gen;
         let cfg = self.google_cfg.clone();
         cx.spawn(async move |weak, cx| {
             let res = cx
@@ -4688,6 +4773,12 @@ impl Day0App {
                 .spawn(async move { push_gcal_delete(&cfg, &remote_id) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                if !this.google_cfg.is_oauth_connected()
+                    || this.google_sync.account_gen != account_gen
+                    || this.backup_runtime.backup_gen != backup_gen
+                {
+                    return;
+                }
                 match res {
                     Ok(refreshed) => {
                         if let Some((tok, exp)) = refreshed {
@@ -4771,6 +4862,7 @@ impl Day0App {
     pub(crate) fn disconnect_icloud(&mut self, cx: &mut Context<Self>) {
         self.icloud_connect_gen = self.icloud_connect_gen.wrapping_add(1);
         self.icloud_sync.sync_gen = self.icloud_sync.sync_gen.wrapping_add(1);
+        self.icloud_sync.account_gen = self.icloud_sync.account_gen.wrapping_add(1);
         self.icloud_cfg.enabled = false;
         self.icloud_cfg.app_password.clear();
         self.icloud_cfg.principal_href.clear();
@@ -4783,6 +4875,7 @@ impl Day0App {
         self.icloud_sync.syncing = false;
         self.icloud_sync.error = None;
         self.icloud_sync.last_sync_summary = None;
+        self.note_local_data_edit(cx);
         cx.notify();
     }
 
@@ -4866,6 +4959,7 @@ impl Day0App {
         } else {
             self.remove_events_by_source_prefix(&format!("icloud:{cal_href}"));
         }
+        self.note_local_data_edit(cx);
         cx.notify();
     }
 
@@ -4896,6 +4990,7 @@ impl Day0App {
         if !updated.is_empty() {
             let _ = self.store.apply_event_batch(&updated, &[]);
             self.bump_events_rev();
+            self.note_local_data_edit(cx);
         }
         cx.notify();
     }
@@ -4974,6 +5069,7 @@ impl Day0App {
         } else {
             self.remove_events_by_source_prefix(&format!("ics:{feed_id}"));
         }
+        self.note_local_data_edit(cx);
         cx.notify();
     }
 
@@ -4999,6 +5095,7 @@ impl Day0App {
         if !updated.is_empty() {
             let _ = self.store.apply_event_batch(&updated, &[]);
             self.bump_events_rev();
+            self.note_local_data_edit(cx);
         }
         cx.notify();
     }
@@ -5009,6 +5106,7 @@ impl Day0App {
         self.google_cfg.ics_feeds.retain(|f| f.id != feed_id);
         self.store.save_google_config(&self.google_cfg);
         self.remove_events_by_source_prefix(&format!("ics:{feed_id}"));
+        self.note_local_data_edit(cx);
         cx.notify();
     }
 
@@ -5085,7 +5183,27 @@ impl Day0App {
             self.screen_time
                 .reconnect(self.prefs.clipflow_data_dir.as_deref(), self.prefs.lang);
         } else {
-            self.screen_time = ScreenTimeRuntime::disabled();
+            self.screen_time.disconnect_and_clear();
+        }
+    }
+
+    fn clear_transient_interaction_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag = None;
+        self.liquid_pill.trigger_retract();
+        self.editing_todo_id = None;
+        self.ruler_drag = None;
+        self.ruler_expanded = false;
+        self.popover_time_picker = 0;
+        self.popover_icon_picker = false;
+        self.day_marker = None;
+        self.day_marker_last = None;
+        self.focus_spotlight = None;
+        if self.nl_mode != NlMode::Idle {
+            self.reset_nl_composer_state(window, cx);
         }
     }
 
@@ -5200,15 +5318,26 @@ impl Day0App {
             return;
         }
 
-        // 作废旧库上的在途备份回调，避免回写污染新库
+        // 作废旧库上的在途备份与外部推送回调，避免回写污染新库
         self.backup_runtime.backup_gen = self.backup_runtime.backup_gen.wrapping_add(1);
         self.backup_runtime.busy = false;
+        self.inflight_google_creates.clear();
         self.store = new_store;
 
         if existed {
+            self.google_sync.oauth_gen = self.google_sync.oauth_gen.wrapping_add(1);
+            if let Some(flag) = self.google_sync.oauth_cancel_flag.take() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            self.google_sync.oauth_waiting = false;
             self.google_sync.sync_gen = self.google_sync.sync_gen.wrapping_add(1);
+            self.google_sync.account_gen = self.google_sync.account_gen.wrapping_add(1);
             self.google_sync.syncing = false;
+            self.recent_pushed_ext_ids.clear();
+            self.icloud_connect_gen = self.icloud_connect_gen.wrapping_add(1);
+            self.icloud_sync.connecting = false;
             self.icloud_sync.sync_gen = self.icloud_sync.sync_gen.wrapping_add(1);
+            self.icloud_sync.account_gen = self.icloud_sync.account_gen.wrapping_add(1);
             self.icloud_sync.syncing = false;
             let prev_lang = self.prefs.lang;
             self.events = self.store.load_events();
@@ -5254,6 +5383,7 @@ impl Day0App {
             self.day_peek = None;
             self.day_peek_last = None;
             self.agenda_peek = None;
+            self.clear_transient_interaction_state(window, cx);
             self.year_index_cache.borrow_mut().take();
         }
 
@@ -5404,6 +5534,7 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) {
         if !self.backup_runtime.busy
+            && self.drag.is_none()
             && std::mem::take(&mut self.backup_runtime.pending_post_edit_sync)
             && self.backup_runtime.pending_conflict.is_none()
             && self.backup_cfg.has_valid_server()
@@ -5455,6 +5586,10 @@ impl Day0App {
             || self.backup_runtime.pending_restore.is_some()
             || self.backup_runtime.pending_conflict.is_some()
         {
+            return;
+        }
+        if self.drag.is_some() {
+            self.backup_runtime.pending_post_edit_sync = true;
             return;
         }
         let now_ts = chrono::Utc::now().timestamp();
@@ -5557,6 +5692,10 @@ impl Day0App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !is_manual && self.drag.is_some() {
+            self.backup_runtime.pending_post_edit_sync = true;
+            return;
+        }
         let live_base = self.load_valid_sync_base();
         let cur_fp = compute_data_fingerprint(&self.events, &self.todos);
         let cur_fp_hex = format!("{cur_fp:016x}");
@@ -5786,6 +5925,7 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) {
         self.backup_runtime.error = None;
+        let req_gen = self.backup_runtime.backup_gen;
         cx.spawn(async move |weak, cx| {
             let res: Result<PendingBackupRestore, String> = cx
                 .background_executor()
@@ -5804,6 +5944,9 @@ impl Day0App {
                 .await;
 
             let _ = weak.update(cx, |this, cx| {
+                if this.backup_runtime.backup_gen != req_gen {
+                    return;
+                }
                 match res {
                     Ok(pending) => {
                         this.backup_runtime.error = None;
@@ -5827,6 +5970,7 @@ impl Day0App {
     ) -> u64 {
         self.backup_runtime.backup_gen = self.backup_runtime.backup_gen.wrapping_add(1);
         self.backup_runtime.busy = false;
+        self.inflight_google_creates.clear();
         self.events = self.store.load_events();
         self.todos = self.store.load_todos();
         self.bump_events_rev();
@@ -5850,6 +5994,7 @@ impl Day0App {
         self.day_peek = None;
         self.day_peek_last = None;
         self.agenda_peek = None;
+        self.clear_transient_interaction_state(window, cx);
         self.month_dark_anims.clear();
         self.year_index_cache.borrow_mut().take();
         let new_fp = compute_data_fingerprint(&self.events, &self.todos);
@@ -5889,6 +6034,7 @@ impl Day0App {
             Ok((ev_n, td_n)) => {
                 self.apply_reloaded_state_after_restore(mode, window, cx);
                 self.backup_cfg.last_synced_fingerprint.clear();
+                self.backup_cfg.last_local_edit_ts = chrono::Utc::now().timestamp();
                 self.store.clear_sync_base();
                 self.store.save_backup_config(&self.backup_cfg);
                 self.backup_runtime.pending_conflict = None;
@@ -6036,6 +6182,10 @@ impl Day0App {
                 envelope,
                 local_st,
             } => {
+                if !is_manual && self.drag.is_some() {
+                    self.backup_runtime.pending_post_edit_sync = true;
+                    return;
+                }
                 // 若网络在途期间用户在本地做了新编辑，基于实时本地态重算三向差异：可静默合并且无冲突则自动合并，否则弹冲突提醒
                 let cur_fp = compute_data_fingerprint(&self.events, &self.todos);
                 let cur_fp_hex = format!("{cur_fp:016x}");
@@ -6939,8 +7089,8 @@ impl Day0App {
         match action {
             UndoAction::UpsertEvent { before, after, .. } => match before {
                 Some(mut prev) => {
-                    if prev.external_id.is_none() {
-                        if let Some(cur) = self.events.iter().find(|e| e.id == prev.id) {
+                    if let Some(cur) = self.events.iter().find(|e| e.id == prev.id) {
+                        if cur.external_id.is_some() {
                             prev.external_source = cur.external_source.clone();
                             prev.external_id = cur.external_id.clone();
                         }
@@ -7085,8 +7235,8 @@ impl Day0App {
         let label = action.label();
         match action {
             UndoAction::UpsertEvent { mut after, .. } => {
-                if after.external_id.is_none() {
-                    if let Some(cur) = self.events.iter().find(|e| e.id == after.id) {
+                if let Some(cur) = self.events.iter().find(|e| e.id == after.id) {
+                    if cur.external_id.is_some() {
                         after.external_source = cur.external_source.clone();
                         after.external_id = cur.external_id.clone();
                     }
@@ -7118,6 +7268,9 @@ impl Day0App {
             } => {
                 let _ = self.store.delete_todo(&removed_todo.id);
                 self.todos.retain(|t| t.id != removed_todo.id);
+                if self.editing_todo_id.as_deref() == Some(removed_todo.id.as_str()) {
+                    self.editing_todo_id = None;
+                }
                 if let Some(ev) = linked_event {
                     self.delete_event_with_remote_sync(&ev.id, &ev, cx);
                 }
@@ -7214,7 +7367,7 @@ impl Day0App {
             title,
             notes: String::new(),
             due_date: Some(self.selected_date),
-            priority: 1,
+            priority: 0,
             color: self.todo_new_color,
             completed: false,
             scheduled_event_id: None,
@@ -7353,10 +7506,35 @@ impl Day0App {
         due_date: Option<NaiveDate>,
         cx: &mut Context<Self>,
     ) {
+        let mut linked_ev: Option<String> = None;
+        let mut touched = false;
         if let Some(todo) = self.todos.iter_mut().find(|t| t.id == todo_id) {
-            todo.due_date = due_date;
-            let _ = self.store.upsert_todo(todo);
-            self.bump_todos_rev();
+            if todo.due_date != due_date {
+                todo.due_date = due_date;
+                let _ = self.store.upsert_todo(todo);
+                linked_ev = todo.scheduled_event_id.clone();
+                self.bump_todos_rev();
+                touched = true;
+            }
+        }
+        if let (Some(ev_id), Some(d)) = (linked_ev, due_date) {
+            let mut pushed = None;
+            if let Some(ev) = self.events.iter_mut().find(|e| e.id == ev_id) {
+                let span = (ev.end_date - ev.start_date).num_days().max(0);
+                let next_end = d + Duration::days(span);
+                if ev.start_date != d || ev.end_date != next_end {
+                    ev.start_date = d;
+                    ev.end_date = next_end;
+                    let _ = self.store.upsert_event(ev);
+                    pushed = Some(ev.clone());
+                    self.bump_events_rev();
+                }
+            }
+            if let Some(ev) = pushed {
+                self.push_event_to_google_if_connected(ev, cx);
+            }
+        }
+        if touched {
             self.note_local_data_edit(cx);
         }
         cx.notify();
@@ -7599,7 +7777,7 @@ impl Day0App {
             title: ev.title.clone(),
             notes: ev.notes.clone(),
             due_date: Some(ev.start_date),
-            priority: 1,
+            priority: 0,
             color: ev.color,
             completed: ev.completed,
             scheduled_event_id: None,
@@ -7808,12 +7986,15 @@ impl Day0App {
         let content = self.grid_content_bounds.get();
         let local_y = f32::from(ev.position.y - content.origin.y);
         let hour_h = self.rendered_hour_h.max(24.0);
-        let pointer_mins = y_to_exact_minutes_max(local_y, hour_h, self.prefs.day_end_mins());
+        let mut pointer_mins = y_to_exact_minutes_max(local_y, hour_h, self.prefs.day_end_mins());
+        if !event.recurrence.is_recurring() && display_date > event.start_date {
+            pointer_mins += 24.0 * 60.0;
+        }
         let min_grab = -(event.effective_prep_mins() as f32);
         let grab_offset_mins = (pointer_mins - event.start_min as f32)
             .clamp(min_grab, event.duration_mins().max(15) as f32);
         let target_start_min = event.start_min;
-        let target_end_min = event.end_min;
+        let target_end_min = event.effective_end_min();
         self.begin_drag(
             DragSession::new(
                 ev.position,
@@ -7882,7 +8063,7 @@ impl Day0App {
         ev: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        let target_end_min = event.end_min;
+        let target_end_min = event.effective_end_min();
         let mut session = DragSession::new(
             ev.position,
             ev.modifiers.alt,
@@ -8036,6 +8217,17 @@ impl Day0App {
                 }
             }
             self.liquid_pill.trigger_retract();
+            if self.backup_runtime.pending_post_edit_sync {
+                let win_handle = self.main_window_handle;
+                cx.spawn(async move |weak, cx| {
+                    let _ = win_handle.update(cx, |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.maybe_flush_pending_post_edit_sync(window, cx);
+                        });
+                    });
+                })
+                .detach();
+            }
             cx.notify();
         }
     }
@@ -8224,6 +8416,7 @@ impl Day0App {
         match &mut session.kind {
             DragKind::MoveEvent {
                 event,
+                display_date,
                 grab_offset_mins,
                 target_date,
                 target_start_min,
@@ -8234,13 +8427,28 @@ impl Day0App {
                 *hover_todo_drawer = is_over_todo(pos);
                 if !*hover_todo_drawer {
                     let col = x_to_day_index(local_x, content_w, days.len());
-                    *target_date = days[col];
                     let pointer_mins = y_to_exact_minutes_max(local_y, hour_h, day_end_mins);
                     let desired_start = (pointer_mins - *grab_offset_mins).round() as i32;
-                    let (s, e) =
-                        clamp_move_range_max(desired_start, event.duration_mins(), step, day_end_mins);
-                    *target_start_min = s;
-                    *target_end_min = e;
+                    let is_tail = !event.recurrence.is_recurring() && *display_date > event.start_date;
+                    if is_tail && desired_start < 0 {
+                        *target_date = days[col] - Duration::days(1);
+                        let rolled_start = (24 * 60 + desired_start).max(0);
+                        let (s, e) = clamp_move_range_max(
+                            rolled_start,
+                            event.duration_mins(),
+                            step,
+                            day0_core::model::MAX_DAY_END_MINS,
+                        );
+                        *target_start_min = s;
+                        *target_end_min = e;
+                    } else {
+                        *target_date = days[col];
+                        let max_end = day_end_mins.max(event.effective_end_min());
+                        let (s, e) =
+                            clamp_move_range_max(desired_start, event.duration_mins(), step, max_end);
+                        *target_start_min = s;
+                        *target_end_min = e;
+                    }
                 }
             }
             DragKind::ResizeTop {
@@ -8279,7 +8487,8 @@ impl Day0App {
                         day0_core::model::MAX_DAY_END_MINS,
                     );
                 } else {
-                    *target_end_min = compute_resize_bottom_max(event.start_min, raw, day_end_mins);
+                    let max_end = day_end_mins.max(event.effective_end_min());
+                    *target_end_min = compute_resize_bottom_max(event.start_min, raw, max_end);
                 }
             }
             DragKind::CreateTimed { current_min, .. } => {
@@ -8430,7 +8639,7 @@ impl Day0App {
     fn on_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = &mut self.drag else {
@@ -8447,6 +8656,7 @@ impl Day0App {
                 }
             }
             self.liquid_pill.trigger_retract();
+            self.maybe_flush_pending_post_edit_sync(window, cx);
             cx.notify();
             return;
         }
@@ -8457,8 +8667,13 @@ impl Day0App {
             None
         };
         session.update_pointer(ev.position, ev.modifiers.alt);
-        if session.active {
+        let is_active = session.active;
+        let start_autoscroll = !was_active && is_active && session.supports_edge_autoscroll();
+        if is_active {
             self.reproject_drag_target();
+            if start_autoscroll {
+                self.ensure_autoscroll_loop(cx);
+            }
             let next_sig = self.drag.as_ref().and_then(Self::drag_snap_signature);
             if !was_active || prev_sig.is_none() || next_sig.is_none() || prev_sig != next_sig {
                 cx.notify();
@@ -8508,6 +8723,7 @@ impl Day0App {
                 }
                 _ => cx.notify(),
             }
+            self.maybe_flush_pending_post_edit_sync(window, cx);
             return;
         }
         self.liquid_pill.trigger_retract();
@@ -8527,9 +8743,14 @@ impl Day0App {
                     self.convert_event_to_todo(event, cx);
                 } else {
                     let delta_days = (target_date - display_date).num_days();
-                    if delta_days != 0
+                    let date_changed = if event.recurrence.is_recurring() {
+                        delta_days != 0
+                    } else {
+                        event.start_date != target_date || event.end_date != target_date
+                    };
+                    if date_changed
                         || event.start_min != target_start_min
-                        || event.end_min != target_end_min
+                        || event.effective_end_min() != target_end_min
                     {
                         if event.recurrence.is_recurring() {
                             event.start_date += Duration::days(delta_days);
@@ -8551,6 +8772,13 @@ impl Day0App {
                 ..
             } => {
                 if event.start_min != target_start_min {
+                    if !event.all_day
+                        && event.end_date == event.start_date + Duration::days(1)
+                        && event.end_min <= 4 * 60
+                    {
+                        event.end_min = event.effective_end_min();
+                        event.end_date = event.start_date;
+                    }
                     event.start_min = target_start_min;
                     self.last_dragged_event_id = Some(event.id.clone());
                     self.commit_event_change("调整时长", event, cx);
@@ -8577,7 +8805,10 @@ impl Day0App {
                 target_end_min,
                 ..
             } => {
-                if event.end_min != target_end_min {
+                if event.effective_end_min() != target_end_min {
+                    if !event.all_day && event.end_date > event.start_date {
+                        event.end_date = event.start_date;
+                    }
                     event.end_min = target_end_min;
                     self.last_dragged_event_id = Some(event.id.clone());
                     self.commit_event_change("调整时长", event, cx);
@@ -8690,6 +8921,7 @@ impl Day0App {
                 }
             }
         }
+        self.maybe_flush_pending_post_edit_sync(window, cx);
         cx.notify();
     }
 
@@ -8729,12 +8961,12 @@ impl Day0App {
                 self.close_draft(window, cx);
                 return;
             }
-            if self.updater.modal_open {
-                self.close_update_modal(cx);
-                return;
-            }
             if self.is_conflict_sheet_open() {
                 self.close_conflict_sheet(window, cx);
+                return;
+            }
+            if self.updater.modal_open {
+                self.close_update_modal(cx);
                 return;
             }
             if self.prefs_window_open {
@@ -8800,6 +9032,10 @@ impl Day0App {
 
         if (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
             && ev.keystroke.key == ","
+            && !(self.updater.modal_open
+                || self.is_conflict_sheet_open()
+                || self.draft.is_some()
+                || self.nl_mode == NlMode::Composing)
         {
             if self.prefs_window_open {
                 self.close_settings_window(window, cx);

@@ -878,6 +878,13 @@ impl Day0App {
             } => {
                 if let Some(orig) = visible_events.iter().find(|e| e.id == event.id) {
                     let mut updated = orig.clone();
+                    if !updated.all_day
+                        && updated.end_date == updated.start_date + Duration::days(1)
+                        && updated.end_min <= 4 * 60
+                    {
+                        updated.end_min = updated.effective_end_min();
+                        updated.end_date = updated.start_date;
+                    }
                     updated.start_min = *target_start_min;
                     from_replace(
                         orig,
@@ -921,6 +928,9 @@ impl Day0App {
             } => {
                 if let Some(orig) = visible_events.iter().find(|e| e.id == event.id) {
                     let mut updated = orig.clone();
+                    if !updated.all_day && updated.end_date > updated.start_date {
+                        updated.end_date = updated.start_date;
+                    }
                     updated.end_min = *target_end_min;
                     from_replace(
                         orig,
@@ -1521,7 +1531,7 @@ impl Day0App {
                                 .is_some_and(|(pid, pday, _)| pid == &event.id && *pday == day);
                             let (fits_active, fits_render, dur) =
                                 if (is_active && show_resize_dur) || is_resize_pill_owner {
-                                    let dur = event.end_min.saturating_sub(event.start_min).max(15);
+                                    let dur = event.duration_mins();
                                     let est_pill_w =
                                         estimate_pill_width(&format_duration_short(dur), 10.0, 6.0);
                                     let time_at_bottom = self.prefs.card_time_at_bottom;
@@ -1576,7 +1586,7 @@ impl Day0App {
                                 let anchor_min = if is_resize_prep {
                                     event.start_min.saturating_sub(prep_eff)
                                 } else if is_resize_bottom {
-                                    event.end_min
+                                    event.effective_end_min()
                                 } else {
                                     event.start_min
                                 };
@@ -3398,7 +3408,7 @@ impl Day0App {
                 let is_todo_block = event.todo_id.is_some();
                 let is_done = event.completed;
                 let recurring = event.recurrence.is_recurring();
-                let dur_mins = event.end_min.saturating_sub(event.start_min).max(15);
+                let dur_mins = event.duration_mins();
                 let is_resize_pill_owner = self
                     .last_resize_pill
                     .as_ref()

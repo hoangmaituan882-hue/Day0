@@ -1168,8 +1168,10 @@ pub fn compute_sync_diff(
         }
     }
 
-    let can_auto_merge =
-        !remote_rolled_back && event_conflicts.is_empty() && todo_conflicts.is_empty();
+    let can_auto_merge = !remote_rolled_back
+        && event_conflicts.is_empty()
+        && todo_conflicts.is_empty()
+        && (base.is_some() || safe_changes.is_empty());
 
     SyncDiffReport {
         has_base: base.is_some(),
@@ -1204,7 +1206,7 @@ fn make_unique_copy_id(base_id: &str, used_ids: &mut BTreeSet<String>) -> String
 }
 
 pub fn apply_sync_resolution(
-    _base: Option<&SyncBaseSnapshot>,
+    base: Option<&SyncBaseSnapshot>,
     local_events: &[CalendarEvent],
     local_todos: &[TodoItem],
     local_prefs: &AppPrefs,
@@ -1248,6 +1250,9 @@ pub fn apply_sync_resolution(
         .iter()
         .map(|e| (e.id.as_str(), e))
         .collect();
+    let base_ev_map: BTreeMap<&str, &CalendarEvent> = base
+        .map(|b| b.events.iter().map(|e| (e.id.as_str(), e)).collect())
+        .unwrap_or_default();
     let local_td_map: BTreeMap<&str, &TodoItem> =
         local_todos.iter().map(|t| (t.id.as_str(), t)).collect();
     let remote_td_map: BTreeMap<&str, &TodoItem> = remote
@@ -1381,10 +1386,30 @@ pub fn apply_sync_resolution(
                 if let Some(lv) = &ec.local {
                     final_events.insert(lv.id.clone(), lv.clone());
                 }
+                if ec.kind == EventConflictKind::ExactTimeCollision
+                    && let Some(rv) = &ec.remote
+                    && ec.local.as_ref().is_none_or(|lv| lv.id != rv.id)
+                    && let Some(prev) = local_ev_map
+                        .get(rv.id.as_str())
+                        .copied()
+                        .or_else(|| base_ev_map.get(rv.id.as_str()).copied())
+                {
+                    final_events.insert(prev.id.clone(), prev.clone());
+                }
             }
             ConflictResolutionChoice::KeepRemote => {
                 if let Some(rv) = &ec.remote {
                     final_events.insert(rv.id.clone(), rv.clone());
+                }
+                if ec.kind == EventConflictKind::ExactTimeCollision
+                    && let Some(lv) = &ec.local
+                    && ec.remote.as_ref().is_none_or(|rv| rv.id != lv.id)
+                    && let Some(prev) = remote_ev_map
+                        .get(lv.id.as_str())
+                        .copied()
+                        .or_else(|| base_ev_map.get(lv.id.as_str()).copied())
+                {
+                    final_events.insert(prev.id.clone(), prev.clone());
                 }
             }
             ConflictResolutionChoice::KeepBoth => {
@@ -2318,5 +2343,133 @@ mod tests {
         assert!(rep_ad.can_auto_merge);
         assert!(rep_ad.event_conflicts.is_empty());
         assert_eq!(rep_ad.safe_changes.len(), 2);
+    }
+
+    #[test]
+    fn two_way_fallback_without_base_blocks_auto_merge_when_unilateral_changes_exist() {
+        let day = d(2026, 12, 25);
+        let ev_shared = mk_ev("ev-shared", "Standup", day, 9 * 60, 10 * 60);
+        let ev_remote_only = mk_ev("ev-r-only", "Deleted Locally?", day, 15 * 60, 16 * 60);
+
+        // Unilateral item without base cannot distinguish deletion vs addition -> must NOT auto-merge
+        let remote_diff = mk_remote(
+            vec![ev_shared.clone(), ev_remote_only],
+            vec![],
+            "2026-12-25T10:00:00Z",
+        );
+        let rep_diff = compute_sync_diff(
+            None,
+            std::slice::from_ref(&ev_shared),
+            &[],
+            0,
+            &remote_diff,
+            5,
+            4,
+        );
+        assert!(!rep_diff.has_base);
+        assert!(rep_diff.event_conflicts.is_empty());
+        assert_eq!(rep_diff.safe_changes.len(), 1);
+        assert!(!rep_diff.can_auto_merge);
+
+        // Identical datasets without base (safe_changes empty) may still auto-merge cleanly
+        let remote_same = mk_remote(vec![ev_shared.clone()], vec![], "2026-12-25T10:00:00Z");
+        let rep_same = compute_sync_diff(None, &[ev_shared], &[], 0, &remote_same, 5, 4);
+        assert!(!rep_same.has_base);
+        assert!(rep_same.safe_changes.is_empty());
+        assert!(rep_same.can_auto_merge);
+    }
+
+    #[test]
+    fn exact_time_collision_rejecting_rescheduled_existing_event_restores_pre_move_slot() {
+        let day = d(2026, 12, 25);
+        let ev_r_orig = mk_ev("ev-r-move", "Client Sync", day, 10 * 60, 11 * 60);
+        let ev_l_orig = mk_ev("ev-l-move", "Design Review", day, 9 * 60, 10 * 60);
+        let base = SyncBaseSnapshot {
+            rev: 3,
+            events: vec![ev_r_orig.clone(), ev_l_orig.clone()],
+            todos: vec![],
+        };
+
+        // Case 1: Local adds ev-l-new at 14:00-15:00 while Remote moves pre-existing ev-r-move from 10:00 to 14:00.
+        // User chooses KeepLocal -> ev-l-new stays at 14:00 AND ev-r-move is restored to 10:00-11:00 (NOT deleted!).
+        let ev_l_new = mk_ev("ev-l-new", "Dentist", day, 14 * 60, 15 * 60);
+        let mut ev_r_moved = ev_r_orig.clone();
+        ev_r_moved.start_min = 14 * 60;
+        ev_r_moved.end_min = 15 * 60;
+        let local_1 = vec![ev_r_orig.clone(), ev_l_orig.clone(), ev_l_new.clone()];
+        let remote_1 = mk_remote(
+            vec![ev_r_moved, ev_l_orig.clone()],
+            vec![],
+            "2026-12-25T10:00:00Z",
+        );
+
+        let rep_1 = compute_sync_diff(Some(&base), &local_1, &[], 0, &remote_1, 4, 3);
+        assert_eq!(rep_1.event_conflicts.len(), 1);
+        let cid_1 = rep_1.event_conflicts[0].conflict_id.clone();
+        assert_eq!(
+            rep_1.event_conflicts[0].kind,
+            EventConflictKind::ExactTimeCollision
+        );
+
+        let mut req_keep_local = ResolutionRequest::default();
+        req_keep_local
+            .choices
+            .insert(cid_1, ConflictResolutionChoice::KeepLocal);
+        let res_1 = apply_sync_resolution(
+            Some(&base),
+            &local_1,
+            &[],
+            &AppPrefs::default(),
+            &remote_1,
+            &rep_1,
+            &req_keep_local,
+        );
+        assert!(res_1.events.iter().any(|e| e.id == "ev-l-new" && e.start_min == 14 * 60));
+        let restored_r = res_1
+            .events
+            .iter()
+            .find(|e| e.id == "ev-r-move")
+            .expect("pre-existing rescheduled remote event must not be deleted");
+        assert_eq!(restored_r.start_min, 10 * 60);
+        assert_eq!(restored_r.end_min, 11 * 60);
+
+        // Case 2 (symmetric): Local moves pre-existing ev-l-move from 09:00 to 16:00 while Remote adds ev-r-new at 16:00.
+        // User chooses KeepRemote -> ev-r-new stays at 16:00 AND ev-l-move is restored to 09:00-10:00!
+        let mut ev_l_moved = ev_l_orig.clone();
+        ev_l_moved.start_min = 16 * 60;
+        ev_l_moved.end_min = 17 * 60;
+        let ev_r_new = mk_ev("ev-r-new", "Gym", day, 16 * 60, 17 * 60);
+        let local_2 = vec![ev_r_orig.clone(), ev_l_moved];
+        let remote_2 = mk_remote(
+            vec![ev_r_orig, ev_l_orig, ev_r_new],
+            vec![],
+            "2026-12-25T10:00:00Z",
+        );
+
+        let rep_2 = compute_sync_diff(Some(&base), &local_2, &[], 0, &remote_2, 4, 3);
+        assert_eq!(rep_2.event_conflicts.len(), 1);
+        let cid_2 = rep_2.event_conflicts[0].conflict_id.clone();
+
+        let mut req_keep_remote = ResolutionRequest::default();
+        req_keep_remote
+            .choices
+            .insert(cid_2, ConflictResolutionChoice::KeepRemote);
+        let res_2 = apply_sync_resolution(
+            Some(&base),
+            &local_2,
+            &[],
+            &AppPrefs::default(),
+            &remote_2,
+            &rep_2,
+            &req_keep_remote,
+        );
+        assert!(res_2.events.iter().any(|e| e.id == "ev-r-new" && e.start_min == 16 * 60));
+        let restored_l = res_2
+            .events
+            .iter()
+            .find(|e| e.id == "ev-l-move")
+            .expect("pre-existing rescheduled local event must not be deleted");
+        assert_eq!(restored_l.start_min, 9 * 60);
+        assert_eq!(restored_l.end_min, 10 * 60);
     }
 }

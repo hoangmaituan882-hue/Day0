@@ -420,6 +420,41 @@ pub fn fetch_server_head_rev(server_url: &str, token: &str) -> Result<u64, Strin
     }
 }
 
+fn parse_upload_server_response(status: u16, resp_body: &str) -> Result<u64, UploadServerError> {
+    match status {
+        200 | 201 => {
+            if !resp_body.trim_start().starts_with('{') {
+                return Err(UploadServerError::Failed(
+                    "备份服务器返回格式无效".to_string(),
+                ));
+            }
+            extract_json_u64_field(resp_body, "rev")
+                .filter(|&r| r > 0)
+                .ok_or_else(|| {
+                    UploadServerError::Failed("备份服务器未返回有效修订号".to_string())
+                })
+        }
+        409 => Err(UploadServerError::Conflict {
+            head_rev: extract_json_u64_field(resp_body, "head_rev").unwrap_or(0),
+        }),
+        401 | 403 => Err(UploadServerError::Failed(
+            "访问令牌无效或无权限 (HTTP 401)".to_string(),
+        )),
+        413 => Err(UploadServerError::Failed(
+            "备份体积超过服务器限制 (HTTP 413)".to_string(),
+        )),
+        429 => Err(UploadServerError::Failed(
+            "请求过于频繁，请稍后重试 (HTTP 429)".to_string(),
+        )),
+        500..=599 => Err(UploadServerError::Failed(format!(
+            "备份服务器内部错误 (HTTP {status})"
+        ))),
+        _ => Err(UploadServerError::Failed(format!(
+            "上传备份失败 (HTTP {status})"
+        ))),
+    }
+}
+
 /// 上传备份 JSON 至自托管 `day0-server`（`POST /api/backups`），支持可选 `X-Expected-Head-Rev` 乐观并发检查。
 pub fn upload_backup_to_server_checked(
     server_url: &str,
@@ -451,27 +486,7 @@ pub fn upload_backup_to_server_checked(
     }
     let (status, resp_body) = http_request("POST", &url, &headers, Some(body_json.as_bytes()))
         .map_err(UploadServerError::Failed)?;
-    match status {
-        200 | 201 => Ok(extract_json_u64_field(&resp_body, "rev").unwrap_or(0)),
-        409 => Err(UploadServerError::Conflict {
-            head_rev: extract_json_u64_field(&resp_body, "head_rev").unwrap_or(0),
-        }),
-        401 | 403 => Err(UploadServerError::Failed(
-            "访问令牌无效或无权限 (HTTP 401)".to_string(),
-        )),
-        413 => Err(UploadServerError::Failed(
-            "备份体积超过服务器限制 (HTTP 413)".to_string(),
-        )),
-        429 => Err(UploadServerError::Failed(
-            "请求过于频繁，请稍后重试 (HTTP 429)".to_string(),
-        )),
-        500..=599 => Err(UploadServerError::Failed(format!(
-            "备份服务器内部错误 (HTTP {status})"
-        ))),
-        _ => Err(UploadServerError::Failed(format!(
-            "上传备份失败 (HTTP {status})"
-        ))),
-    }
+    parse_upload_server_response(status, &resp_body)
 }
 
 /// 上传备份 JSON 至自托管 `day0-server`（`POST /api/backups`），返回服务端分配的 `rev`。
@@ -1220,5 +1235,33 @@ mod tests {
         assert!(rb_diff.event_conflicts.is_empty());
         let rb_pending = PendingServerConflict::from_diff(3, rb_env, rb_diff);
         assert!(rb_pending.safe_expanded);
+    }
+
+    #[test]
+    fn upload_response_rejects_non_json_and_zero_rev() {
+        assert!(matches!(
+            parse_upload_server_response(200, "<html><body>Proxy Login</body></html>"),
+            Err(UploadServerError::Failed(_))
+        ));
+        assert!(matches!(
+            parse_upload_server_response(200, "{}"),
+            Err(UploadServerError::Failed(_))
+        ));
+        assert!(matches!(
+            parse_upload_server_response(200, r#"{"rev":0}"#),
+            Err(UploadServerError::Failed(_))
+        ));
+        assert_eq!(
+            parse_upload_server_response(200, r#"{"rev":12}"#).ok(),
+            Some(12)
+        );
+        assert_eq!(
+            parse_upload_server_response(201, r#"{"ok":true,"rev":7}"#).ok(),
+            Some(7)
+        );
+        assert!(matches!(
+            parse_upload_server_response(409, r#"{"head_rev":9}"#),
+            Err(UploadServerError::Conflict { head_rev: 9 })
+        ));
     }
 }

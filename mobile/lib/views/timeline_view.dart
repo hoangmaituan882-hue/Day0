@@ -125,6 +125,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
   bool _pinchPassedDefault = false;
   bool _pinchHitEdge = false;
   bool _springAnchorFocal = false;
+  int _densityAnimToken = 0;
   double? _pendingAnchorScroll;
   String? _zoomHudText;
   bool _zoomHudIsDensity = false;
@@ -1068,6 +1069,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     bool anchorFocal = true,
     bool persistOnDone = true,
   }) {
+    final token = ++_densityAnimToken;
     final clampedTarget = targetH.clamp(_minHourH, _maxHourH);
     _springAnchorFocal = anchorFocal;
     _densitySpringCtrl.stop();
@@ -1097,7 +1099,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
       velocity.clamp(-240.0, 240.0),
     );
     _densitySpringCtrl.animateWith(sim).whenCompleteOrCancel(() {
-      if (!mounted || _pinchActive) return;
+      if (!mounted || _pinchActive || token != _densityAnimToken) return;
       _liveHourH = clampedTarget;
       _pendingAnchorScroll = null;
       if (persistOnDone) {
@@ -1114,6 +1116,7 @@ class _Day0TimelineViewState extends State<Day0TimelineView>
     final pts = _activePointers.values.take(2).toList();
     if (pts.length < 2) return;
     // 若正在弹性回弹或惯性滑行，立即可中断并从当前高度无缝接管
+    _densityAnimToken++;
     _densitySpringCtrl.stop();
     final p1 = pts[0];
     final p2 = pts[1];

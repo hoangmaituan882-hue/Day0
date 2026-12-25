@@ -1922,37 +1922,51 @@ impl ClipFlowScreenTimeReader {
         resolved
     }
 
-    /// 极轻量查询 `[start_date, end_date]` 内所有存在活跃记录的日期（供左侧迷你月历展示圆点与历史跳转）。
+    /// 极轻量查询 `[start_date, end_date]` 内所有存在活跃记录的日期（供左侧迷你月历展示圆点与历史跳转，正确覆盖跨午夜会话）。
     pub fn query_active_days(
         &self,
         start_date: NaiveDate,
         end_date: NaiveDate,
     ) -> Result<HashSet<NaiveDate>, String> {
-        let range_start_ms = local_day_start_ms(start_date);
-        let range_end_ms = local_day_start_ms(end_date + Duration::days(1));
+        if end_date < start_date {
+            return Ok(HashSet::new());
+        }
+        let day_bounds = build_local_day_bounds(start_date, end_date);
+        let range_start_ms = day_bounds[0].1;
+        let range_end_ms = day_bounds[day_bounds.len() - 1].2;
+        let lower_seek = range_start_ms.saturating_sub(SESSION_LOOKBACK_MS);
+
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT DISTINCT date(start_ms / 1000, 'unixepoch', 'localtime')
+                "SELECT start_ms, end_ms
                  FROM sr_sessions
-                 WHERE start_ms >= ?1 AND start_ms < ?2
+                 WHERE start_ms >= ?3
+                   AND start_ms < ?2
+                   AND end_ms > ?1
                    AND end_ms > start_ms
                    AND COALESCE(stage, '') != 'away'
                    AND COALESCE(source, '') != 'away'",
             )
             .map_err(|e| format!("查询活跃日期失败：{e}"))?;
         let rows = stmt
-            .query_map(params![range_start_ms, range_end_ms], |r| {
-                r.get::<_, Option<String>>(0)
+            .query_map(params![range_start_ms, range_end_ms, lower_seek], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
             })
             .map_err(|e| format!("读取活跃日期失败：{e}"))?;
         let mut out = HashSet::new();
         for item in rows {
-            if let Some(s) = item.map_err(|e| format!("解析活跃日期失败：{e}"))?
-                && let Ok(d) = NaiveDate::parse_from_str(&s, "%Y-%m-%d")
-                    && d >= start_date && d <= end_date {
-                        out.insert(d);
-                    }
+            let (s_ms, e_ms) = item.map_err(|e| format!("解析活跃日期失败：{e}"))?;
+            let s = s_ms.max(range_start_ms);
+            let e = e_ms.min(range_end_ms);
+            if e <= s {
+                continue;
+            }
+            let mut di = day_bounds.partition_point(|b| b.2 <= s);
+            while di < day_bounds.len() && day_bounds[di].1 < e {
+                out.insert(day_bounds[di].0);
+                di += 1;
+            }
         }
         Ok(out)
     }
@@ -2040,98 +2054,201 @@ impl ClipFlowScreenTimeReader {
     }
 
     /// 高速查询 `[start_date, end_date]`（月视图 42 天 / 年视图 365 天）每日分类汇总：
-    /// 先在 SQL 层按 `(local_day, app_id, title_id, stage, source)` 预聚合（压缩 50–100× 行数），毫秒级完成全年汇总。
+    /// 单日会话在 SQL 层按 `(local_day, app_id, title_id, stage, source)` 预聚合（压缩 50–100× 行数），
+    /// 跨本地午夜会话按重叠本地日精确切分归属，兼顾毫秒级速度与跨夜精确统计。
     pub fn query_daily_summaries(
         &self,
         start_date: NaiveDate,
         end_date: NaiveDate,
     ) -> Result<HashMap<NaiveDate, ScreenTimeDaySummary>, String> {
-        let range_start_ms = local_day_start_ms(start_date);
-        let range_end_ms = local_day_start_ms(end_date + Duration::days(1));
+        if end_date < start_date {
+            return Ok(HashMap::new());
+        }
+        let day_bounds = build_local_day_bounds(start_date, end_date);
+        let range_start_ms = day_bounds[0].1;
+        let range_end_ms = day_bounds[day_bounds.len() - 1].2;
         let lower_seek = range_start_ms.saturating_sub(SESSION_LOOKBACK_MS);
 
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "SELECT date(MAX(s.start_ms, ?1) / 1000, 'unixepoch', 'localtime') AS d_key,
-                        COALESCE(NULLIF(TRIM(a.exe_key), ''), ''),
-                        COALESCE(NULLIF(TRIM(a.display_name), ''), NULLIF(TRIM(a.exe_key), ''), ''),
-                        COALESCE(t.raw_title, ''),
-                        COALESCE(t.subwindow_name, ''),
-                        t.domain,
-                        COALESCE(s.stage, 'browse'),
-                        COALESCE(s.source, 'auto'),
-                        COALESCE(s.manual_note, ''),
-                        SUM(MIN(s.end_ms, ?2) - MAX(s.start_ms, ?1)) AS dur_ms
-                 FROM sr_sessions s
-                 LEFT JOIN sr_apps a ON a.id = s.app_id
-                 LEFT JOIN sr_title_dict t ON t.id = s.title_id
-                 WHERE s.start_ms >= ?3
-                   AND s.start_ms < ?2
-                   AND s.end_ms > ?1
-                   AND s.end_ms > s.start_ms
-                   AND COALESCE(s.stage, '') != 'away'
-                   AND COALESCE(s.source, '') != 'away'
-                 GROUP BY d_key, s.app_id, s.title_id, s.stage, s.source, s.manual_note",
-            )
-            .map_err(|e| format!("预编译日汇总查询失败：{e}"))?;
-
-        let iter = stmt
-            .query_map(params![range_start_ms, range_end_ms, lower_seek], |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, i64>(9)?,
-                ))
-            })
-            .map_err(|e| format!("执行日汇总查询失败：{e}"))?;
-
         let mut by_day: HashMap<NaiveDate, HashMap<String, (String, u32, i64)>> = HashMap::new();
-        for item in iter {
-            let (d_opt, exe_key, app_name, raw_title, sub_name, domain, stage, source, note, dur) =
-                item.map_err(|e| format!("读取日汇总行失败：{e}"))?;
-            if dur <= 0 {
-                continue;
-            }
-            let Some(d_str) = d_opt else {
-                continue;
-            };
-            let Ok(d) = NaiveDate::parse_from_str(&d_str, "%Y-%m-%d") else {
-                continue;
-            };
-            if d < start_date || d > end_date {
-                continue;
-            }
+        let classify_row = |exe_key: &str,
+                            app_name: &str,
+                            raw_title: &str,
+                            sub_name: &str,
+                            domain: Option<&str>,
+                            stage: &str,
+                            source: &str,
+                            note: &str| {
             let eff_domain = domain
-                .as_deref()
                 .map(clean_host)
                 .filter(|s| !s.is_empty())
-                .or_else(|| infer_browser_domain(&exe_key, &app_name, &raw_title, &sub_name));
+                .or_else(|| infer_browser_domain(exe_key, app_name, raw_title, sub_name));
             let title_for_cls = if source == "manual" && !note.trim().is_empty() {
-                note.as_str()
+                note
             } else if !sub_name.is_empty() {
-                sub_name.as_str()
+                sub_name
             } else {
-                raw_title.as_str()
+                raw_title
             };
-            let meta = self.classifier.classify(
-                &exe_key,
-                eff_domain.as_deref(),
-                title_for_cls,
-                &stage,
-            );
-            let day_map = by_day.entry(d).or_default();
-            let entry = day_map
-                .entry(meta.id.clone())
-                .or_insert_with(|| (meta.name.clone(), meta.color_hex, 0));
-            entry.2 += dur;
+            self.classifier
+                .classify(exe_key, eff_domain.as_deref(), title_for_cls, stage)
+        };
+
+        // 1. 同日会话走 SQL 预聚合快速路径
+        {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT date(MAX(s.start_ms, ?1) / 1000, 'unixepoch', 'localtime') AS d_key,
+                            COALESCE(NULLIF(TRIM(a.exe_key), ''), ''),
+                            COALESCE(NULLIF(TRIM(a.display_name), ''), NULLIF(TRIM(a.exe_key), ''), ''),
+                            COALESCE(t.raw_title, ''),
+                            COALESCE(t.subwindow_name, ''),
+                            t.domain,
+                            COALESCE(s.stage, 'browse'),
+                            COALESCE(s.source, 'auto'),
+                            COALESCE(s.manual_note, ''),
+                            SUM(MIN(s.end_ms, ?2) - MAX(s.start_ms, ?1)) AS dur_ms
+                     FROM sr_sessions s
+                     LEFT JOIN sr_apps a ON a.id = s.app_id
+                     LEFT JOIN sr_title_dict t ON t.id = s.title_id
+                     WHERE s.start_ms >= ?3
+                       AND s.start_ms < ?2
+                       AND s.end_ms > ?1
+                       AND s.end_ms > s.start_ms
+                       AND COALESCE(s.stage, '') != 'away'
+                       AND COALESCE(s.source, '') != 'away'
+                       AND date(MAX(s.start_ms, ?1) / 1000, 'unixepoch', 'localtime')
+                           = date((MIN(s.end_ms, ?2) - 1) / 1000, 'unixepoch', 'localtime')
+                     GROUP BY d_key, s.app_id, s.title_id, s.stage, s.source, s.manual_note",
+                )
+                .map_err(|e| format!("预编译日汇总查询失败：{e}"))?;
+
+            let iter = stmt
+                .query_map(params![range_start_ms, range_end_ms, lower_seek], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, i64>(9)?,
+                    ))
+                })
+                .map_err(|e| format!("执行日汇总查询失败：{e}"))?;
+
+            for item in iter {
+                let (d_opt, exe_key, app_name, raw_title, sub_name, domain, stage, source, note, dur) =
+                    item.map_err(|e| format!("读取日汇总行失败：{e}"))?;
+                if dur <= 0 {
+                    continue;
+                }
+                let Some(d_str) = d_opt else {
+                    continue;
+                };
+                let Ok(d) = NaiveDate::parse_from_str(&d_str, "%Y-%m-%d") else {
+                    continue;
+                };
+                if d < start_date || d > end_date {
+                    continue;
+                }
+                let meta = classify_row(
+                    &exe_key,
+                    &app_name,
+                    &raw_title,
+                    &sub_name,
+                    domain.as_deref(),
+                    &stage,
+                    &source,
+                    &note,
+                );
+                let day_map = by_day.entry(d).or_default();
+                let entry = day_map
+                    .entry(meta.id.clone())
+                    .or_insert_with(|| (meta.name.clone(), meta.color_hex, 0));
+                entry.2 += dur;
+            }
+        }
+
+        // 2. 跨本地午夜会话按每个重叠本地日精确切分
+        {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT MAX(s.start_ms, ?1),
+                            MIN(s.end_ms, ?2),
+                            COALESCE(NULLIF(TRIM(a.exe_key), ''), ''),
+                            COALESCE(NULLIF(TRIM(a.display_name), ''), NULLIF(TRIM(a.exe_key), ''), ''),
+                            COALESCE(t.raw_title, ''),
+                            COALESCE(t.subwindow_name, ''),
+                            t.domain,
+                            COALESCE(s.stage, 'browse'),
+                            COALESCE(s.source, 'auto'),
+                            COALESCE(s.manual_note, '')
+                     FROM sr_sessions s
+                     LEFT JOIN sr_apps a ON a.id = s.app_id
+                     LEFT JOIN sr_title_dict t ON t.id = s.title_id
+                     WHERE s.start_ms >= ?3
+                       AND s.start_ms < ?2
+                       AND s.end_ms > ?1
+                       AND s.end_ms > s.start_ms
+                       AND COALESCE(s.stage, '') != 'away'
+                       AND COALESCE(s.source, '') != 'away'
+                       AND date(MAX(s.start_ms, ?1) / 1000, 'unixepoch', 'localtime')
+                           != date((MIN(s.end_ms, ?2) - 1) / 1000, 'unixepoch', 'localtime')",
+                )
+                .map_err(|e| format!("预编译跨午夜日汇总查询失败：{e}"))?;
+
+            let iter = stmt
+                .query_map(params![range_start_ms, range_end_ms, lower_seek], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                    ))
+                })
+                .map_err(|e| format!("执行跨午夜日汇总查询失败：{e}"))?;
+
+            for item in iter {
+                let (s, e, exe_key, app_name, raw_title, sub_name, domain, stage, source, note) =
+                    item.map_err(|e| format!("读取跨午夜日汇总行失败：{e}"))?;
+                if e <= s {
+                    continue;
+                }
+                let meta = classify_row(
+                    &exe_key,
+                    &app_name,
+                    &raw_title,
+                    &sub_name,
+                    domain.as_deref(),
+                    &stage,
+                    &source,
+                    &note,
+                );
+                let mut di = day_bounds.partition_point(|b| b.2 <= s);
+                while di < day_bounds.len() && day_bounds[di].1 < e {
+                    let (day, d_start, d_end) = day_bounds[di];
+                    let seg_dur = e.min(d_end) - s.max(d_start);
+                    if seg_dur > 0 {
+                        let day_map = by_day.entry(day).or_default();
+                        let entry = day_map
+                            .entry(meta.id.clone())
+                            .or_insert_with(|| (meta.name.clone(), meta.color_hex, 0));
+                        entry.2 += seg_dur;
+                    }
+                    di += 1;
+                }
+            }
         }
 
         let mut out = HashMap::with_capacity(by_day.len());
@@ -3517,6 +3634,23 @@ pub fn adaptive_bucket_mins_for_hour_height(hour_height: f32) -> u16 {
     }
 }
 
+fn build_local_day_bounds(
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> Vec<(NaiveDate, i64, i64)> {
+    let mut day_bounds = Vec::new();
+    let mut cur_day = start_date;
+    let mut cur_start = local_day_start_ms(cur_day);
+    while cur_day <= end_date {
+        let next_day = cur_day + Duration::days(1);
+        let next_start = local_day_start_ms(next_day);
+        day_bounds.push((cur_day, cur_start, next_start));
+        cur_day = next_day;
+        cur_start = next_start;
+    }
+    day_bounds
+}
+
 /// DST 安全本地午夜时间戳：若某时区春季拨快跳过 00:00:00，自动向前步进至当日首个有效本地时刻（绝不回退 1970）。
 fn local_day_start_ms(date: NaiveDate) -> i64 {
     for mins in 0..180u32 {
@@ -3887,6 +4021,57 @@ mod tests {
         let empty_day = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
         let snap_empty = reader.build_sync_snapshot(empty_day, "Desktop-Det").unwrap();
         assert_eq!(snap_empty.exported_at, "2020-01-01T00:00:00Z");
+
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn midnight_crossing_session_splits_daily_summaries_and_marks_both_active_days() {
+        let dir = std::env::temp_dir().join(format!("day0_st_midnight_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open(dir.join("chenocr.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE sr_apps (id INTEGER PRIMARY KEY, exe_key TEXT NOT NULL, display_name TEXT NOT NULL, icon_rel_path TEXT);
+             CREATE TABLE sr_title_dict (id INTEGER PRIMARY KEY, app_id INTEGER NOT NULL, raw_title TEXT NOT NULL, subwindow_name TEXT NOT NULL, domain TEXT, git_repo TEXT);
+             CREATE TABLE sr_sessions (id INTEGER PRIMARY KEY, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, app_id INTEGER, title_id INTEGER, stage TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'auto', manual_note TEXT);",
+        )
+        .unwrap();
+
+        let day1 = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let day2 = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let d1_start = local_day_start_ms(day1);
+        let d2_start = local_day_start_ms(day2);
+        conn.execute("INSERT INTO sr_apps VALUES (1, 'code.exe', 'VS Code', NULL)", [])
+            .unwrap();
+        // 23:00 on day1 -> 02:00 on day2 (1h on day1, 2h on day2)
+        conn.execute(
+            "INSERT INTO sr_sessions (start_ms, end_ms, app_id, title_id, stage, source)
+             VALUES (?1, ?2, 1, NULL, 'flow', 'auto')",
+            params![d1_start + 23 * 3_600_000, d2_start + 2 * 3_600_000],
+        )
+        .unwrap();
+
+        let reader = ClipFlowScreenTimeReader::open(dir.clone(), AppLang::Zh).unwrap();
+
+        // Full 2-day query: both days active, 1h on day1 and 2h on day2
+        let active_both = reader.query_active_days(day1, day2).unwrap();
+        assert!(active_both.contains(&day1));
+        assert!(active_both.contains(&day2));
+
+        // Querying ONLY day2 must still detect day2 as active and report 2h
+        let active_d2 = reader.query_active_days(day2, day2).unwrap();
+        assert!(active_d2.contains(&day2));
+        assert_eq!(active_d2.len(), 1);
+
+        let sums_both = reader.query_daily_summaries(day1, day2).unwrap();
+        assert_eq!(sums_both[&day1].total_active_ms, 3_600_000);
+        assert_eq!(sums_both[&day2].total_active_ms, 2 * 3_600_000);
+
+        let sums_d2 = reader.query_daily_summaries(day2, day2).unwrap();
+        assert_eq!(sums_d2[&day2].total_active_ms, 2 * 3_600_000);
 
         drop(reader);
         let _ = std::fs::remove_dir_all(&dir);
