@@ -12,7 +12,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/hoangmaituan882-hue/Day0/releases/latest"><strong>下载正式版 (v1.1.0 · Windows / Android)</strong></a>
+    <a href="https://github.com/hoangmaituan882-hue/Day0/releases/latest"><strong>下载正式版 (v1.2.0 · Windows / Android)</strong></a>
     &nbsp;·&nbsp;
     <a href="#核心体验">核心体验</a>
     &nbsp;·&nbsp;
@@ -29,10 +29,10 @@
 桌面日历往往在「WebView 套壳的内存膨胀」和「系统日历的交互僵硬」之间妥协。  
 **Day0** 基于 **纯 Rust + 原生 GPUI 0.3（Direct3D 11 / DirectWrite）** 构建，移除重型第三方 UI 组件层，核心逻辑与移动端（Flutter + Rust FFI）共享同一套 `day0-core` 引擎——不依赖浏览器内核、不绑定云端账号，开机秒开、拖拽跟手，同时支持作为官方伴侣插件只读直连 [ClipFlow](https://github.com/hoangmaituan882-hue/ClipFlow) 屏幕时间。
 
-| 指标 | Day0 v1.1.0 实测 |
+| 指标 | Day0 v1.2.0 实测 |
 | :--- | :--- |
 | **渲染引擎** | 纯 Rust 原生 GPUI 0.3 + 自研 `kit/` 原生控件（零 WebView） |
-| **分发包体积** | `~9.2 MB` ZIP 压缩包 / 单文件便携版 `day0.exe` |
+| **分发包体积** | `~9.9 MB` ZIP 压缩包 / 单文件便携版 `day0.exe` |
 | **后台静置占用** | `~1–2 MB` Working Set · `0%` 静置 CPU |
 | **自然语言解析** | `0 ms` 离线本地求解（中文 / 日本語 / English） |
 | **本地存储与撤销** | SQLite WAL 异步 FIFO 写入 · 100 步可分支撤销/重做 |
