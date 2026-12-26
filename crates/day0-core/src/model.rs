@@ -124,15 +124,17 @@ pub enum Recurrence {
     Weekdays,
     Weekly,
     Monthly,
+    Yearly,
 }
 
 impl Recurrence {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::None,
         Self::Daily,
         Self::Weekdays,
         Self::Weekly,
         Self::Monthly,
+        Self::Yearly,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -142,6 +144,7 @@ impl Recurrence {
             Self::Weekdays => "weekdays",
             Self::Weekly => "weekly",
             Self::Monthly => "monthly",
+            Self::Yearly => "yearly",
         }
     }
 
@@ -152,6 +155,7 @@ impl Recurrence {
             "weekdays" => Self::Weekdays,
             "weekly" => Self::Weekly,
             "monthly" => Self::Monthly,
+            "yearly" => Self::Yearly,
             _ => Self::None,
         }
     }
@@ -167,11 +171,13 @@ impl Recurrence {
             (AppLang::Zh, Self::Weekdays) => "工作日",
             (AppLang::Zh, Self::Weekly) => "每周",
             (AppLang::Zh, Self::Monthly) => "每月",
+            (AppLang::Zh, Self::Yearly) => "每年",
             (AppLang::Ja, Self::None) => "なし",
             (AppLang::Ja, Self::Daily) => "毎日",
             (AppLang::Ja, Self::Weekdays) => "平日",
             (AppLang::Ja, Self::Weekly) => "毎週",
             (AppLang::Ja, Self::Monthly) => "毎月",
+            (AppLang::Ja, Self::Yearly) => "毎年",
         }
     }
 
@@ -179,7 +185,7 @@ impl Recurrence {
         !matches!(self, Self::None)
     }
 
-    /// 判断以 `origin` 为起点的重复规则是否命中 `day`。
+    /// 判断以 `origin` 为起点的基础重复规则是否命中 `day`（含月末智能钳制与闰年 2/29 → 2/28 钳制）。
     pub fn matches_day(self, origin: NaiveDate, day: NaiveDate) -> bool {
         if day < origin {
             return false;
@@ -189,7 +195,127 @@ impl Recurrence {
             Self::Daily => true,
             Self::Weekdays => day.weekday().num_days_from_monday() < 5,
             Self::Weekly => day.weekday() == origin.weekday(),
-            Self::Monthly => day.day() == origin.day(),
+            Self::Monthly => {
+                day.day()
+                    == origin
+                        .day()
+                        .min(crate::recurrence::days_in_month(day.year(), day.month()))
+            }
+            Self::Yearly => {
+                day.month() == origin.month()
+                    && day.day()
+                        == origin
+                            .day()
+                            .min(crate::recurrence::days_in_month(day.year(), day.month()))
+            }
+        }
+    }
+}
+
+fn default_rec_interval() -> u16 {
+    1
+}
+
+fn is_one_u16(v: &u16) -> bool {
+    *v == 1
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// 月重复模式：按每月日期（含月末智能钳制）或按第 N 个/最后一个周几。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MonthlyRuleMode {
+    #[default]
+    DayOfMonth,
+    /// `nth` ∈ {1, 2, 3, 4, -1}（-1 表示最后一个），`weekday` ∈ 0..=6（0=周一 .. 6=周日）
+    NthWeekday { nth: i8, weekday: u8 },
+}
+
+impl MonthlyRuleMode {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::DayOfMonth)
+    }
+}
+
+/// 重复结束条件：永不结束 / 截止至某日（含）/ 固定重复次数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum RecurrenceEnd {
+    #[default]
+    Never,
+    Until(NaiveDate),
+    Count(u32),
+}
+
+impl RecurrenceEnd {
+    pub fn is_never(&self) -> bool {
+        matches!(self, Self::Never)
+    }
+}
+
+/// 重复事件的高级规则扩展（全默认值时可规范化为 `None`，保持旧版序列化零开销）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecurrenceRule {
+    /// 重复间隔（1..=99，默认 1）
+    #[serde(default = "default_rec_interval", skip_serializing_if = "is_one_u16")]
+    pub interval: u16,
+    /// 每周多选星期位掩码（bit 0 = 周一 .. bit 6 = 周日；0 表示沿用 `start_date` 星期）
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub by_weekdays: u8,
+    /// 每月重复模式（按日期 / 按第 N 个或最后一个周几）
+    #[serde(default, skip_serializing_if = "MonthlyRuleMode::is_default")]
+    pub monthly_mode: MonthlyRuleMode,
+    /// 重复结束条件
+    #[serde(default, skip_serializing_if = "RecurrenceEnd::is_never")]
+    pub end: RecurrenceEnd,
+    /// 被单次跳过或已拆分为独立例外事件的排除日期（始终升序去重）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exdates: Vec<NaiveDate>,
+}
+
+impl Default for RecurrenceRule {
+    fn default() -> Self {
+        Self {
+            interval: 1,
+            by_weekdays: 0,
+            monthly_mode: MonthlyRuleMode::DayOfMonth,
+            end: RecurrenceEnd::Never,
+            exdates: Vec::new(),
+        }
+    }
+}
+
+impl RecurrenceRule {
+    /// 钳制 `interval` 至 `1..=99`、掩码 `by_weekdays &= 0x7F`、规范化 `NthWeekday` 并排序去重 `exdates`；
+    /// 若全部为默认值则返回 `None`。
+    pub fn normalized(mut self) -> Option<Self> {
+        self.interval = self.interval.clamp(1, 99);
+        self.by_weekdays &= 0x7F;
+        if let MonthlyRuleMode::NthWeekday { nth, weekday } = self.monthly_mode {
+            let clean_nth = match nth {
+                1..=4 => nth,
+                n if n < 0 => -1,
+                _ => 4,
+            };
+            self.monthly_mode = MonthlyRuleMode::NthWeekday {
+                nth: clean_nth,
+                weekday: weekday.min(6),
+            };
+        }
+        self.exdates.sort_unstable();
+        self.exdates.dedup();
+        if self.interval == 1
+            && self.by_weekdays == 0
+            && self.monthly_mode.is_default()
+            && self.end.is_never()
+            && self.exdates.is_empty()
+        {
+            None
+        } else {
+            Some(self)
         }
     }
 }
@@ -320,6 +446,15 @@ pub struct CalendarEvent {
     /// 外部日历事件唯一 ID（Google Calendar Event ID 或 iCalendar UID）
     #[serde(default)]
     pub external_id: Option<String>,
+    /// 高级重复规则（间隔 / 多选星期 / 月度第 N 个周几 / 结束条件 / 排除日期）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrence_rule: Option<RecurrenceRule>,
+    /// 若本条为单次例外事件，指向所属重复主系列的 ID
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrence_parent_id: Option<String>,
+    /// 若本条为单次例外事件，记录其原本对应的重复发生日期（RECURRENCE-ID）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_start_date: Option<NaiveDate>,
 }
 
 pub const MAX_PREP_MINS: u16 = 180;
@@ -368,6 +503,23 @@ impl CalendarEvent {
             format_minutes(self.start_min),
             format_minutes(self.effective_end_min())
         )
+    }
+
+    /// 判断本条日程在 `day` 是否存在有效发生（支持高级重复规则、月末钳制、结束条件与排除日期）。
+    pub fn matches_occurrence(&self, day: NaiveDate) -> bool {
+        crate::recurrence::matches_occurrence(self, day)
+    }
+
+    /// 判断本条日程是否属于某个重复主系列的单次例外事件。
+    pub fn is_recurring_exception(&self) -> bool {
+        self.recurrence_parent_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// 返回面向界面展示的简明重复摘要（中/日文，不含 ` · ` 中点连接符）。
+    pub fn recurrence_summary(&self, lang: AppLang) -> String {
+        crate::recurrence::format_recurrence_summary(self, lang)
     }
 }
 

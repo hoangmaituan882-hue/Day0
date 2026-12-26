@@ -1,7 +1,7 @@
 use chrono::{Datelike, NaiveDate};
 use gpui::{
-    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use crate::kit::spring;
 use crate::kit::{
@@ -93,7 +93,6 @@ impl Day0App {
             window.request_animation_frame();
         }
         let (nav_x, nav_op) = self.evaluate_nav_slide(reduce, window);
-        let zoom_hud_overlay = self.render_zoom_hud_overlay(pal, window, cx);
 
         // 找出今天即将开始的第一场日程（贴 Up Next 珊瑚红小标）
         let today_up_next_id: Option<String> = {
@@ -178,7 +177,6 @@ impl Day0App {
                             }),
                     ),
             )
-            .when_some(zoom_hud_overlay, |el, hud| el.child(hud))
             .when(peek_w > 0.5, |el| {
                 el.child(self.render_agenda_peek_panel(
                     peeked_event.as_ref(),
@@ -207,14 +205,7 @@ impl Day0App {
         let is_today = day == self.today;
         let allday: Vec<&CalendarEvent> = visible_events
             .iter()
-            .filter(|e| {
-                e.all_day
-                    && if e.recurrence.is_recurring() {
-                        e.recurrence.matches_day(e.start_date, day)
-                    } else {
-                        day >= e.start_date && day <= e.end_date.max(e.start_date)
-                    }
-            })
+            .filter(|e| e.all_day && e.matches_occurrence(day))
             .collect();
 
         let mut timed_blocks: Vec<(CalendarEvent, u16, u16)> = layout_day_timed_ext(
@@ -286,9 +277,15 @@ impl Day0App {
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            this.cycle_event_card_visual(&id_rc, cx);
+                            this.handle_event_right_click(
+                                &id_rc,
+                                Some(day),
+                                ev.position,
+                                window,
+                                cx,
+                            );
                         }),
                     )
                     .child(
@@ -573,9 +570,9 @@ impl Day0App {
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.cycle_event_card_visual(&id_rc, cx);
+                    this.handle_event_right_click(&id_rc, Some(day), ev.position, window, cx);
                 }),
             )
             // 左侧竖排起止时间（52px，上方可挂 Up Next 珊瑚红小标）
@@ -727,6 +724,7 @@ impl Day0App {
             .border_color(if is_glass { g.border } else { pal.border })
             .when_some(peeked, |el, (event, day)| {
                 let cc = pal.card(event.color, dark);
+                let occ_day = *day;
                 let id_edit = event.id.clone();
                 let id_del = event.id.clone();
                 let eff_end = event.effective_end_min();
@@ -1039,7 +1037,8 @@ impl Day0App {
                                                 .text_xs()
                                                 .font_semibold()
                                                 .text_color(pal.text_primary)
-                                                .child(event.recurrence.label_for(lang)),
+                                                .truncate()
+                                                .child(event.recurrence_summary(lang)),
                                         ),
                                 ),
                         )
@@ -1078,8 +1077,9 @@ impl Day0App {
                                         .justify_center()
                                         .on_click(cx.listener(
                                             move |this, ev: &ClickEvent, window, cx| {
-                                                this.open_edit_event(
+                                                this.open_edit_event_on(
                                                     &id_edit,
+                                                    Some(occ_day),
                                                     Some(ev.position()),
                                                     window,
                                                     cx,
@@ -1106,8 +1106,8 @@ impl Day0App {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_event_by_id(&id_del, cx);
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_event_on(&id_del, Some(occ_day), window, cx);
                                         }))
                                         .child(
                                             Icon::new(IconName::Trash)

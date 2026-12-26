@@ -3,9 +3,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::layout::layout_day_timed;
 use crate::model::{
-    AppLang, CalendarColor, CalendarEvent, PrepKind, Recurrence, format_duration_short,
-    format_minutes, weekday_short,
+    AppLang, CalendarColor, CalendarEvent, MonthlyRuleMode, PrepKind, Recurrence, RecurrenceEnd,
+    RecurrenceRule, format_duration_short, format_minutes, weekday_short,
 };
+use crate::recurrence::nth_weekday_in_month;
 
 /// 时间约束：精确时刻 或 模糊时段窗口（如上午 8–12 点）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +104,8 @@ pub struct ParsedSchedule {
     pub prep_kind: PrepKind,
     pub followup_mins: Option<u16>,
     pub recurrence: Recurrence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrence_rule: Option<RecurrenceRule>,
     pub color: CalendarColor,
     pub tokens: Vec<NlToken>,
     #[serde(default)]
@@ -275,8 +278,8 @@ pub fn parse_nl_schedule_at(
     // 3. 显式全天标记（全天 / 整天 / all day / 終日）
     let explicit_all_day = extract_all_day_cue(&mut work, &mut tokens);
 
-    // 4. 重复规则（优先识别复合「每周一」「每星期三」「每月15日」「every monday」，保留对应基准日期）
-    let (recurrence, rec_date) = extract_recurrence(&mut work, today, &mut tokens);
+    // 4. 重复规则（支持每年 / 间隔 / 多选星期 / 月度第 N 个周几 / 结束条件，保留对应基准日期）
+    let (recurrence, recurrence_rule, rec_date) = extract_recurrence(&mut work, today, &mut tokens);
 
     // 5. 开始前行程/准备时间（支持驾车/骑行/步行/乘车/准备，先于相对时刻与主时长抽取）& 会后收尾缓冲
     let (prep_mins, prep_kind) = extract_prep_with_kind(&mut work, &mut tokens);
@@ -384,6 +387,7 @@ pub fn parse_nl_schedule_at(
         prep_kind,
         followup_mins,
         recurrence,
+        recurrence_rule,
         color,
         tokens,
         target,
@@ -1322,13 +1326,1027 @@ fn next_month_day(today: NaiveDate, day: u32) -> Option<NaiveDate> {
     None
 }
 
+fn next_weekday_from_mask(today: NaiveDate, mask: u8) -> Option<NaiveDate> {
+    let m = mask & 0x7F;
+    if m == 0 {
+        return None;
+    }
+    let cur_wd = today.weekday().num_days_from_monday();
+    for off in 0..7u32 {
+        let wd = (cur_wd + off) % 7;
+        if (m & (1u8 << wd)) != 0 {
+            return Some(today + Duration::days(i64::from(off)));
+        }
+    }
+    None
+}
+
+fn next_nth_weekday_date(today: NaiveDate, nth: i8, weekday: u8) -> Option<NaiveDate> {
+    let base_month_idx = today.year() * 12 + (today.month() as i32 - 1);
+    for offset in 0..=12 {
+        let total = base_month_idx + offset;
+        let y = total.div_euclid(12);
+        let m = (total.rem_euclid(12) + 1) as u32;
+        if let Some(d) = nth_weekday_in_month(y, m, nth, weekday)
+            && d >= today
+        {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn parse_small_zh_or_ascii_interval(s: &str) -> Option<(u16, usize)> {
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        let n = digits.parse::<u16>().ok()?;
+        if (2..=99).contains(&n) {
+            return Some((n, digits.len()));
+        }
+        return None;
+    }
+    for (kw, val) in [
+        ("两", 2u16),
+        ("兩", 2),
+        ("二", 2),
+        ("三", 3),
+        ("四", 4),
+        ("五", 5),
+        ("六", 6),
+        ("七", 7),
+        ("八", 8),
+        ("九", 9),
+        ("十", 10),
+    ] {
+        if s.starts_with(kw) {
+            return Some((val, kw.len()));
+        }
+    }
+    None
+}
+
+fn parse_en_weekday_prefix(s: &str) -> Option<(u8, usize)> {
+    const EN_WD: [(&str, u8); 14] = [
+        ("monday", 0),
+        ("tuesday", 1),
+        ("wednesday", 2),
+        ("thursday", 3),
+        ("friday", 4),
+        ("saturday", 5),
+        ("sunday", 6),
+        ("mon", 0),
+        ("tue", 1),
+        ("wed", 2),
+        ("thu", 3),
+        ("fri", 4),
+        ("sat", 5),
+        ("sun", 6),
+    ];
+    for (kw, wd) in EN_WD {
+        if starts_with_ascii_ci(s, kw) {
+            let len = kw.len();
+            if s.as_bytes()
+                .get(len)
+                .is_none_or(|b| !b.is_ascii_alphabetic())
+            {
+                return Some((wd, len));
+            }
+        }
+    }
+    None
+}
+
+fn parse_zh_weekday_char(ch: char, allow_tian: bool) -> Option<u8> {
+    match ch {
+        '一' => Some(0),
+        '二' => Some(1),
+        '三' => Some(2),
+        '四' => Some(3),
+        '五' => Some(4),
+        '六' => Some(5),
+        '日' => Some(6),
+        '天' if allow_tian => Some(6),
+        _ => None,
+    }
+}
+
+fn parse_ja_weekday_char(ch: char) -> Option<u8> {
+    match ch {
+        '月' => Some(0),
+        '火' => Some(1),
+        '水' => Some(2),
+        '木' => Some(3),
+        '金' => Some(4),
+        '土' => Some(5),
+        '日' => Some(6),
+        _ => None,
+    }
+}
+
+fn parse_iso_ymd_prefix(s: &str) -> Option<(NaiveDate, usize)> {
+    // Matches YYYY-MM-DD or YYYY/MM/DD
+    let bytes = s.as_bytes();
+    if bytes.len() < 8 {
+        return None;
+    }
+    let y_len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if y_len != 4 {
+        return None;
+    }
+    let sep = *bytes.get(4)?;
+    if sep != b'-' && sep != b'/' {
+        return None;
+    }
+    let after_y = &s[5..];
+    let m_len = after_y.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=2).contains(&m_len) || after_y.as_bytes().get(m_len) != Some(&sep) {
+        return None;
+    }
+    let after_m = &after_y[m_len + 1..];
+    let d_len = after_m.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=2).contains(&d_len) {
+        return None;
+    }
+    let total = 4 + 1 + m_len + 1 + d_len;
+    if s.as_bytes()
+        .get(total)
+        .is_some_and(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let y: i32 = s[..4].parse().ok()?;
+    let m: u32 = after_y[..m_len].parse().ok()?;
+    let d: u32 = after_m[..d_len].parse().ok()?;
+    let date = NaiveDate::from_ymd_opt(y, m, d)?;
+    Some((date, total))
+}
+
+fn parse_cjk_ymd_prefix(s: &str) -> Option<(NaiveDate, usize)> {
+    // Matches YYYY年M月D日
+    let y_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    if y_len != 4 {
+        return None;
+    }
+    let after_y = s[4..].strip_prefix('年')?;
+    let m_len = after_y.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=2).contains(&m_len) {
+        return None;
+    }
+    let after_m = after_y[m_len..].strip_prefix('月')?;
+    let d_len = after_m.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=2).contains(&d_len) {
+        return None;
+    }
+    let after_d = &after_m[d_len..];
+    let day_suf_len = if after_d.starts_with('日') {
+        '日'.len_utf8()
+    } else if after_d.starts_with('号') {
+        '号'.len_utf8()
+    } else {
+        return None;
+    };
+    let y: i32 = s[..4].parse().ok()?;
+    let m: u32 = after_y[..m_len].parse().ok()?;
+    let d: u32 = after_m[..d_len].parse().ok()?;
+    let date = NaiveDate::from_ymd_opt(y, m, d)?;
+    let consumed = 4 + '年'.len_utf8() + m_len + '月'.len_utf8() + d_len + day_suf_len;
+    Some((date, consumed))
+}
+
+fn extract_recurrence_end(work: &mut String, tokens: &mut Vec<NlToken>) -> RecurrenceEnd {
+    // 1. Zh / Ja Until: `直到YYYY-MM-DD` / `至YYYY-MM-DD` / `直到YYYY年M月D日`
+    for pref in ["直到", "截止至", "截止到", "至"] {
+        if let Some(pos) = work.find(pref) {
+            let after_pref = &work[pos + pref.len()..];
+            let ws = after_pref.len() - after_pref.trim_start().len();
+            let cand = &after_pref[ws..];
+            if let Some((d, d_len)) =
+                parse_iso_ymd_prefix(cand).or_else(|| parse_cjk_ymd_prefix(cand))
+            {
+                let end = pos + pref.len() + ws + d_len;
+                let matched = work[pos..end].to_string();
+                work.replace_range(pos..end, TOKEN_SEP);
+                tokens.push(NlToken {
+                    kind: NlTokenKind::Recurrence,
+                    text: matched,
+                });
+                return RecurrenceEnd::Until(d);
+            }
+        }
+    }
+
+    // 2. Ja Until: `YYYY-MM-DDまで` / `YYYY/MM/DDまで` / `YYYY年M月D日まで`
+    if let Some(made_pos) = work.find("まで") {
+        let before = work[..made_pos].trim_end();
+        // Scan backwards for start of 4-digit year
+        let mut best: Option<(usize, NaiveDate)> = None;
+        for (idx, _) in before.char_indices() {
+            let slice = &before[idx..];
+            if let Some((d, len)) =
+                parse_iso_ymd_prefix(slice).or_else(|| parse_cjk_ymd_prefix(slice))
+                && idx + len == before.len()
+            {
+                best = Some((idx, d));
+                break;
+            }
+        }
+        if let Some((start, d)) = best {
+            let end = made_pos + "まで".len();
+            let matched = work[start..end].to_string();
+            work.replace_range(start..end, TOKEN_SEP);
+            tokens.push(NlToken {
+                kind: NlTokenKind::Recurrence,
+                text: matched,
+            });
+            return RecurrenceEnd::Until(d);
+        }
+    }
+
+    // 3. En Until: `until YYYY-MM-DD` / `until YYYY/MM/DD`
+    if has_ascii_alpha(work) {
+        let mut from = 0usize;
+        while let Some(pos) = find_ascii_ci_from(work, "until", from) {
+            let after_kw = pos + 5;
+            if is_ascii_word_boundary(work, pos, after_kw) {
+                let rest = &work[after_kw..];
+                let ws = rest.len() - rest.trim_start().len();
+                if ws > 0
+                    && let Some((d, d_len)) = parse_iso_ymd_prefix(&rest[ws..])
+                {
+                    let end = after_kw + ws + d_len;
+                    let matched = work[pos..end].to_string();
+                    work.replace_range(pos..end, TOKEN_SEP);
+                    tokens.push(NlToken {
+                        kind: NlTokenKind::Recurrence,
+                        text: matched,
+                    });
+                    return RecurrenceEnd::Until(d);
+                }
+            }
+            from = after_kw;
+        }
+    }
+
+    // 4. Zh Count: `共N次` / `一共N次` / `重复N次`
+    for pref in ["一共", "重复", "共"] {
+        if let Some(pos) = work.find(pref) {
+            let rest = &work[pos + pref.len()..];
+            let ws1 = rest.len() - rest.trim_start().len();
+            let num_slice = &rest[ws1..];
+            let n_len = num_slice.bytes().take_while(u8::is_ascii_digit).count();
+            if n_len > 0
+                && let Ok(n) = num_slice[..n_len].parse::<u32>()
+                && (1..=999).contains(&n)
+            {
+                let after_n = &num_slice[n_len..];
+                let ws2 = after_n.len() - after_n.trim_start().len();
+                if after_n[ws2..].starts_with('次') {
+                    let end = pos + pref.len() + ws1 + n_len + ws2 + '次'.len_utf8();
+                    let matched = work[pos..end].to_string();
+                    work.replace_range(pos..end, TOKEN_SEP);
+                    tokens.push(NlToken {
+                        kind: NlTokenKind::Recurrence,
+                        text: matched,
+                    });
+                    return RecurrenceEnd::Count(n);
+                }
+            }
+        }
+    }
+
+    // 5. Ja Count: `計N回` / `合計N回` / `N回繰り返す` / `N回繰り返し`
+    for pref in ["合計", "計"] {
+        if let Some(pos) = work.find(pref) {
+            let rest = &work[pos + pref.len()..];
+            let n_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if n_len > 0
+                && let Ok(n) = rest[..n_len].parse::<u32>()
+                && (1..=999).contains(&n)
+                && rest[n_len..].starts_with('回')
+            {
+                let end = pos + pref.len() + n_len + '回'.len_utf8();
+                let matched = work[pos..end].to_string();
+                work.replace_range(pos..end, TOKEN_SEP);
+                tokens.push(NlToken {
+                    kind: NlTokenKind::Recurrence,
+                    text: matched,
+                });
+                return RecurrenceEnd::Count(n);
+            }
+        }
+    }
+    for suf in ["回繰り返す", "回繰り返し"] {
+        if let Some(pos) = work.find(suf) {
+            let before = &work[..pos];
+            let digits: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if !digits.is_empty()
+                && let Ok(n) = digits.parse::<u32>()
+                && (1..=999).contains(&n)
+            {
+                let start = pos - digits.len();
+                let end = pos + suf.len();
+                let matched = work[start..end].to_string();
+                work.replace_range(start..end, TOKEN_SEP);
+                tokens.push(NlToken {
+                    kind: NlTokenKind::Recurrence,
+                    text: matched,
+                });
+                return RecurrenceEnd::Count(n);
+            }
+        }
+    }
+
+    // 6. En Count: `for N times`
+    if has_ascii_alpha(work) {
+        let mut from = 0usize;
+        while let Some(pos) = find_ascii_ci_from(work, "for ", from) {
+            if is_ascii_word_boundary(work, pos, pos + 3) {
+                let after_for = &work[pos + 4..];
+                let ws1 = after_for.len() - after_for.trim_start().len();
+                let num_slice = &after_for[ws1..];
+                let n_len = num_slice.bytes().take_while(u8::is_ascii_digit).count();
+                if n_len > 0
+                    && let Ok(n) = num_slice[..n_len].parse::<u32>()
+                    && (1..=999).contains(&n)
+                {
+                    let after_n = &num_slice[n_len..];
+                    let ws2 = after_n.len() - after_n.trim_start().len();
+                    let kw_slice = &after_n[ws2..];
+                    for kw in ["times", "time"] {
+                        if starts_with_ascii_ci(kw_slice, kw) {
+                            let end = pos + 4 + ws1 + n_len + ws2 + kw.len();
+                            if is_ascii_word_boundary(work, end - kw.len(), end) {
+                                let matched = work[pos..end].to_string();
+                                work.replace_range(pos..end, TOKEN_SEP);
+                                tokens.push(NlToken {
+                                    kind: NlTokenKind::Recurrence,
+                                    text: matched,
+                                });
+                                return RecurrenceEnd::Count(n);
+                            }
+                        }
+                    }
+                }
+            }
+            from = pos + 4;
+        }
+    }
+
+    RecurrenceEnd::Never
+}
+
+fn extract_monthly_nth_weekday(
+    work: &mut String,
+    today: NaiveDate,
+    tokens: &mut Vec<NlToken>,
+) -> Option<(u16, MonthlyRuleMode, Option<NaiveDate>)> {
+    // 1. Zh: `每月最后一个周五` / `每月第2个周二` / `每2个月最后一个周五`
+    if work.contains('每') {
+        let mut candidates: Vec<(usize, usize, u16)> = Vec::new();
+        if let Some(pos) = work.find("每月") {
+            candidates.push((pos, pos + "每月".len(), 1));
+        }
+        for pref in ["每隔", "每"] {
+            let mut from = 0usize;
+            while let Some(rel) = work[from..].find(pref) {
+                let pos = from + rel;
+                let after = &work[pos + pref.len()..];
+                if let Some((n, n_len)) = parse_small_zh_or_ascii_interval(after) {
+                    let after_n = &after[n_len..];
+                    for unit in ["个月", "個月", "月"] {
+                        if after_n.starts_with(unit) {
+                            candidates.push((pos, pos + pref.len() + n_len + unit.len(), n));
+                            break;
+                        }
+                    }
+                }
+                from = pos + pref.len();
+            }
+        }
+        for (start, after_pref_pos, interval) in candidates {
+            let rest = &work[after_pref_pos..];
+            let (nth, ord_len) = if let Some(s) = rest
+                .strip_prefix("最后一个")
+                .map(|_| ("最后一个".len(), -1i8))
+                .or_else(|| rest.strip_prefix("最後一個").map(|_| ("最後一個".len(), -1i8)))
+                .or_else(|| rest.strip_prefix("最后").map(|_| ("最后".len(), -1i8)))
+            {
+                (s.1, s.0)
+            } else if let Some(after_di) = rest.strip_prefix('第') {
+                let (ord_opt, d_len) = match after_di.chars().next() {
+                    Some('1') | Some('一') => (Some(1i8), after_di.chars().next().unwrap().len_utf8()),
+                    Some('2') | Some('二') => (Some(2i8), after_di.chars().next().unwrap().len_utf8()),
+                    Some('3') | Some('三') => (Some(3i8), after_di.chars().next().unwrap().len_utf8()),
+                    Some('4') | Some('四') => (Some(4i8), after_di.chars().next().unwrap().len_utf8()),
+                    _ => (None, 0),
+                };
+                if let Some(ord) = ord_opt {
+                    let after_ord = &after_di[d_len..];
+                    let ge_len = if after_ord.starts_with('个') {
+                        '个'.len_utf8()
+                    } else if after_ord.starts_with('個') {
+                        '個'.len_utf8()
+                    } else {
+                        0
+                    };
+                    (ord, '第'.len_utf8() + d_len + ge_len)
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            let after_ord = &rest[ord_len..];
+            for wd_pref in ["星期", "礼拜", "周"] {
+                if let Some(after_wdp) = after_ord.strip_prefix(wd_pref)
+                    && let Some(ch) = after_wdp.chars().next()
+                    && let Some(wd) = parse_zh_weekday_char(ch, true)
+                {
+                    let end = after_pref_pos + ord_len + wd_pref.len() + ch.len_utf8();
+                    let matched = work[start..end].to_string();
+                    work.replace_range(start..end, TOKEN_SEP);
+                    tokens.push(NlToken {
+                        kind: NlTokenKind::Recurrence,
+                        text: matched,
+                    });
+                    return Some((
+                        interval,
+                        MonthlyRuleMode::NthWeekday { nth, weekday: wd },
+                        next_nth_weekday_date(today, nth, wd),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Ja: `毎月最終金曜` / `毎月最終金曜日` / `毎月最後の金曜` / `毎月第2火曜` / `毎月第2火曜日`
+    if let Some(pos) = work.find("毎月") {
+        let rest = &work[pos + "毎月".len()..];
+        let (nth_opt, ord_len) = if rest.starts_with("最後の") {
+            (Some(-1i8), "最後の".len())
+        } else if rest.starts_with("最終の") {
+            (Some(-1i8), "最終の".len())
+        } else if rest.starts_with("最終") {
+            (Some(-1i8), "最終".len())
+        } else if let Some(after_di) = rest.strip_prefix('第') {
+            match after_di.chars().next() {
+                Some('1') => (Some(1i8), '第'.len_utf8() + 1),
+                Some('2') => (Some(2i8), '第'.len_utf8() + 1),
+                Some('3') => (Some(3i8), '第'.len_utf8() + 1),
+                Some('4') => (Some(4i8), '第'.len_utf8() + 1),
+                _ => (None, 0),
+            }
+        } else {
+            (None, 0)
+        };
+        if let Some(nth) = nth_opt {
+            let after_ord = &rest[ord_len..];
+            if let Some(ch) = after_ord.chars().next()
+                && let Some(wd) = parse_ja_weekday_char(ch)
+            {
+                let after_ch = &after_ord[ch.len_utf8()..];
+                let suf_len = if after_ch.starts_with("曜日") {
+                    "曜日".len()
+                } else if after_ch.starts_with('曜') {
+                    '曜'.len_utf8()
+                } else {
+                    0
+                };
+                if suf_len > 0 {
+                    let mut end = pos + "毎月".len() + ord_len + ch.len_utf8() + suf_len;
+                    let matched = work[pos..end].to_string();
+                    if work[end..].starts_with('の') {
+                        end += 'の'.len_utf8();
+                    }
+                    work.replace_range(pos..end, TOKEN_SEP);
+                    tokens.push(NlToken {
+                        kind: NlTokenKind::Recurrence,
+                        text: matched,
+                    });
+                    return Some((
+                        1,
+                        MonthlyRuleMode::NthWeekday { nth, weekday: wd },
+                        next_nth_weekday_date(today, nth, wd),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. En: `(last|1st|2nd|3rd|4th|first|second|third|fourth) <weekday> of (every|each) month`
+    if has_ascii_alpha(work) {
+        const EN_ORDS: [(&str, i8); 9] = [
+            ("last ", -1),
+            ("1st ", 1),
+            ("2nd ", 2),
+            ("3rd ", 3),
+            ("4th ", 4),
+            ("first ", 1),
+            ("second ", 2),
+            ("third ", 3),
+            ("fourth ", 4),
+        ];
+        for (ord_kw, nth) in EN_ORDS {
+            let mut from = 0usize;
+            while let Some(pos) = find_ascii_ci_from(work, ord_kw, from) {
+                if is_ascii_word_boundary(work, pos, pos + ord_kw.len() - 1) {
+                    let after_ord = &work[pos + ord_kw.len()..];
+                    if let Some((wd, wd_len)) = parse_en_weekday_prefix(after_ord) {
+                        let after_wd = &after_ord[wd_len..];
+                        for tail in [" of every month", " of each month"] {
+                            if starts_with_ascii_ci(after_wd, tail) {
+                                let end = pos + ord_kw.len() + wd_len + tail.len();
+                                if is_ascii_word_boundary(work, pos, end) {
+                                    // Optionally absorb preceding "the " or "on the "
+                                    let mut start = pos;
+                                    let before_trim = work[..start].trim_end_matches(' ');
+                                    if ends_with_ascii_ci(before_trim, "on the")
+                                        && is_ascii_word_boundary(
+                                            before_trim,
+                                            before_trim.len() - 6,
+                                            before_trim.len(),
+                                        )
+                                    {
+                                        start = before_trim.len() - 6;
+                                    } else if ends_with_ascii_ci(before_trim, "the")
+                                        && is_ascii_word_boundary(
+                                            before_trim,
+                                            before_trim.len() - 3,
+                                            before_trim.len(),
+                                        )
+                                    {
+                                        start = before_trim.len() - 3;
+                                    }
+                                    let matched = work[start..end].to_string();
+                                    work.replace_range(start..end, TOKEN_SEP);
+                                    tokens.push(NlToken {
+                                        kind: NlTokenKind::Recurrence,
+                                        text: matched,
+                                    });
+                                    return Some((
+                                        1,
+                                        MonthlyRuleMode::NthWeekday { nth, weekday: wd },
+                                        next_nth_weekday_date(today, nth, wd),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                from = pos + ord_kw.len();
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_multi_weekday(
+    work: &mut String,
+    today: NaiveDate,
+    tokens: &mut Vec<NlToken>,
+) -> Option<(u16, u8, Option<NaiveDate>)> {
+    // 1. Zh: `每周二四` / `每周二、四` / `每周一三五` / `每周二和周四` / `每两周二、四` / `每隔2周一三五`
+    if work.contains('每') {
+        let mut starts: Vec<(usize, usize, u16)> = Vec::new();
+        for pref in ["每隔", "每"] {
+            let mut from = 0usize;
+            while let Some(rel) = work[from..].find(pref) {
+                let pos = from + rel;
+                let after = &work[pos + pref.len()..];
+                if let Some((n, n_len)) = parse_small_zh_or_ascii_interval(after) {
+                    let after_n = &after[n_len..];
+                    for unit in ["个星期", "个礼拜", "个周", "星期", "礼拜", "周"] {
+                        if after_n.starts_with(unit) {
+                            starts.push((pos, pos + pref.len() + n_len + unit.len(), n));
+                            break;
+                        }
+                    }
+                }
+                from = pos + pref.len();
+            }
+        }
+        for pref in ["每周", "每星期", "每礼拜"] {
+            if let Some(pos) = work.find(pref) {
+                starts.push((pos, pos + pref.len(), 1));
+            }
+        }
+
+        for (start, body_start, interval) in starts {
+            let mut idx = body_start;
+            let mut mask = 0u8;
+            let mut count = 0usize;
+            let mut last_good_end = body_start;
+            let mut first_had_wd_prefix = false;
+
+            loop {
+                let rest = &work[idx..];
+                // Skip optional separator between weekdays (only after first weekday)
+                let mut sep_len = 0usize;
+                if count > 0 {
+                    for sep in ["、", "，", ",", "/", "和", "与", "及", " "] {
+                        if rest.starts_with(sep) {
+                            sep_len = sep.len();
+                            break;
+                        }
+                    }
+                }
+                let after_sep = &rest[sep_len..];
+                // Optional repeated `周` / `星期` / `礼拜`
+                let mut wd_pref_len = 0usize;
+                for p in ["星期", "礼拜", "周"] {
+                    if after_sep.starts_with(p) {
+                        wd_pref_len = p.len();
+                        break;
+                    }
+                }
+                let after_pref = &after_sep[wd_pref_len..];
+                let allow_tian = wd_pref_len > 0 || count == 0;
+                let Some(ch) = after_pref.chars().next() else {
+                    break;
+                };
+                let Some(wd) = parse_zh_weekday_char(ch, allow_tian) else {
+                    break;
+                };
+                // Guard against `每周一天` / `每两周一次` being misread as weekday Mon
+                if count == 0 && wd_pref_len == 0 && ch == '一' {
+                    let after_ch = &after_pref[ch.len_utf8()..];
+                    if after_ch.starts_with('天')
+                        || after_ch.starts_with('次')
+                        || after_ch.starts_with('回')
+                        || after_ch.starts_with('个')
+                        || after_ch.starts_with('场')
+                    {
+                        break;
+                    }
+                }
+                if count == 0 && wd_pref_len > 0 {
+                    first_had_wd_prefix = true;
+                }
+                mask |= 1u8 << wd;
+                count += 1;
+                idx += sep_len + wd_pref_len + ch.len_utf8();
+                last_good_end = idx;
+            }
+
+            if count >= 2 || (interval > 1 && count == 1 && first_had_wd_prefix) {
+                let matched = work[start..last_good_end].to_string();
+                work.replace_range(start..last_good_end, TOKEN_SEP);
+                tokens.push(NlToken {
+                    kind: NlTokenKind::Recurrence,
+                    text: matched,
+                });
+                let by_weekdays = if count >= 2 { mask } else { 0 };
+                return Some((interval, by_weekdays, next_weekday_from_mask(today, mask)));
+            }
+        }
+    }
+
+    // 2. Ja: `毎週火木` / `毎週月水金` / `毎週火、木` / `毎週火曜と木曜` / `隔週月水金`
+    if work.contains("毎週") || work.contains("隔週") {
+        let mut starts: Vec<(usize, usize, u16)> = Vec::new();
+        for (pref, iv) in [("隔週の", 2u16), ("隔週", 2), ("毎週の", 1), ("毎週", 1)] {
+            if let Some(pos) = work.find(pref) {
+                starts.push((pos, pos + pref.len(), iv));
+            }
+        }
+        for (start, body_start, interval) in starts {
+            let mut idx = body_start;
+            let mut mask = 0u8;
+            let mut count = 0usize;
+            let mut last_good_end = body_start;
+            let mut first_had_youbi = false;
+
+            loop {
+                let rest = &work[idx..];
+                let mut sep_len = 0usize;
+                if count > 0 {
+                    for sep in ["、", "・", "と", ",", "/", " "] {
+                        if rest.starts_with(sep) {
+                            sep_len = sep.len();
+                            break;
+                        }
+                    }
+                }
+                let after_sep = &rest[sep_len..];
+                let Some(ch) = after_sep.chars().next() else {
+                    break;
+                };
+                let Some(wd) = parse_ja_weekday_char(ch) else {
+                    break;
+                };
+                let after_ch = &after_sep[ch.len_utf8()..];
+                // Greedily consume `曜日` / `曜` so `曜日`'s `日` is never misread as Sunday!
+                let suf_len = if after_ch.starts_with("曜日") {
+                    "曜日".len()
+                } else if after_ch.starts_with('曜') {
+                    '曜'.len_utf8()
+                } else {
+                    0
+                };
+                if count == 0 && suf_len > 0 {
+                    first_had_youbi = true;
+                }
+                mask |= 1u8 << wd;
+                count += 1;
+                idx += sep_len + ch.len_utf8() + suf_len;
+                last_good_end = idx;
+            }
+
+            if count >= 2 || (interval > 1 && count == 1 && first_had_youbi) {
+                let mut end = last_good_end;
+                let matched = work[start..end].to_string();
+                if work[end..].starts_with('の') {
+                    end += 'の'.len_utf8();
+                }
+                work.replace_range(start..end, TOKEN_SEP);
+                tokens.push(NlToken {
+                    kind: NlTokenKind::Recurrence,
+                    text: matched,
+                });
+                let by_weekdays = if count >= 2 { mask } else { 0 };
+                return Some((interval, by_weekdays, next_weekday_from_mask(today, mask)));
+            }
+        }
+    }
+
+    // 3. En: `every Tue and Thu` / `every Mon, Wed, Fri` / `every Mon, Wed and Fri`
+    if has_ascii_alpha(work) {
+        let mut from = 0usize;
+        while let Some(pos) = find_ascii_ci_from(work, "every ", from) {
+            if is_ascii_word_boundary(work, pos, pos + 5) {
+                let mut idx = pos + 6;
+                let mut mask = 0u8;
+                let mut count = 0usize;
+                let mut last_good_end = idx;
+
+                loop {
+                    let rest = &work[idx..];
+                    let mut sep_len = 0usize;
+                    if count > 0 {
+                        for sep in [", and ", " and ", ", ", " & ", "/"] {
+                            if starts_with_ascii_ci(rest, sep) {
+                                sep_len = sep.len();
+                                break;
+                            }
+                        }
+                        if sep_len == 0 {
+                            break;
+                        }
+                    }
+                    let after_sep = &rest[sep_len..];
+                    let Some((wd, wd_len)) = parse_en_weekday_prefix(after_sep) else {
+                        break;
+                    };
+                    mask |= 1u8 << wd;
+                    count += 1;
+                    idx += sep_len + wd_len;
+                    last_good_end = idx;
+                }
+
+                if count >= 2 {
+                    let matched = work[pos..last_good_end].to_string();
+                    work.replace_range(pos..last_good_end, TOKEN_SEP);
+                    tokens.push(NlToken {
+                        kind: NlTokenKind::Recurrence,
+                        text: matched,
+                    });
+                    return Some((1, mask, next_weekday_from_mask(today, mask)));
+                }
+            }
+            from = pos + 6;
+        }
+    }
+
+    None
+}
+
+fn extract_interval_recurrence(
+    work: &mut String,
+    tokens: &mut Vec<NlToken>,
+) -> Option<(Recurrence, u16)> {
+    // 1. Zh: `每两天`/`每隔2天`/`每2周`/`每两周`/`每隔2周`/`每3个月`/`每2年`
+    if work.contains('每') {
+        for pref in ["每隔", "每"] {
+            let mut from = 0usize;
+            while let Some(rel) = work[from..].find(pref) {
+                let pos = from + rel;
+                let after = &work[pos + pref.len()..];
+                if let Some((n, n_len)) = parse_small_zh_or_ascii_interval(after) {
+                    let after_n = &after[n_len..];
+                    let units: [(&str, Recurrence); 10] = [
+                        ("个星期", Recurrence::Weekly),
+                        ("个礼拜", Recurrence::Weekly),
+                        ("个月", Recurrence::Monthly),
+                        ("個月", Recurrence::Monthly),
+                        ("个周", Recurrence::Weekly),
+                        ("星期", Recurrence::Weekly),
+                        ("礼拜", Recurrence::Weekly),
+                        ("天", Recurrence::Daily),
+                        ("日", Recurrence::Daily),
+                        ("周", Recurrence::Weekly),
+                    ];
+                    let mut matched_unit: Option<(&str, Recurrence)> = None;
+                    for (u, rec) in units {
+                        if after_n.starts_with(u) {
+                            matched_unit = Some((u, rec));
+                            break;
+                        }
+                    }
+                    if matched_unit.is_none() {
+                        for (u, rec) in [("月", Recurrence::Monthly), ("年", Recurrence::Yearly)] {
+                            if after_n.starts_with(u) {
+                                matched_unit = Some((u, rec));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((u, rec)) = matched_unit {
+                        let end = pos + pref.len() + n_len + u.len();
+                        let matched = work[pos..end].to_string();
+                        work.replace_range(pos..end, TOKEN_SEP);
+                        tokens.push(NlToken {
+                            kind: NlTokenKind::Recurrence,
+                            text: matched,
+                        });
+                        return Some((rec, n));
+                    }
+                }
+                from = pos + pref.len();
+            }
+        }
+    }
+
+    // 2. Ja: `隔日` / `隔週` / `隔月` / `隔年` / `N日ごと` / `N週間ごと` / `Nか月ごと` / `N年ごと`
+    for (kw, rec, iv) in [
+        ("隔週", Recurrence::Weekly, 2u16),
+        ("隔日", Recurrence::Daily, 2),
+        ("隔月", Recurrence::Monthly, 2),
+        ("隔年", Recurrence::Yearly, 2),
+    ] {
+        if let Some(pos) = work.find(kw) {
+            let mut end = pos + kw.len();
+            let matched = work[pos..end].to_string();
+            if work[end..].starts_with('の') {
+                end += 'の'.len_utf8();
+            }
+            work.replace_range(pos..end, TOKEN_SEP);
+            tokens.push(NlToken {
+                kind: NlTokenKind::Recurrence,
+                text: matched,
+            });
+            return Some((rec, iv));
+        }
+    }
+    if work.contains("ごと") || work.contains("おき") {
+        let ja_units: [(&str, Recurrence); 12] = [
+            ("週間ごと", Recurrence::Weekly),
+            ("週間おき", Recurrence::Weekly),
+            ("週ごと", Recurrence::Weekly),
+            ("週おき", Recurrence::Weekly),
+            ("か月ごと", Recurrence::Monthly),
+            ("ヶ月ごと", Recurrence::Monthly),
+            ("カ月ごと", Recurrence::Monthly),
+            ("か月おき", Recurrence::Monthly),
+            ("日ごと", Recurrence::Daily),
+            ("日おき", Recurrence::Daily),
+            ("年ごと", Recurrence::Yearly),
+            ("年おき", Recurrence::Yearly),
+        ];
+        for (suf, rec) in ja_units {
+            if let Some(pos) = work.find(suf) {
+                let before = &work[..pos];
+                let digits: String = before
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                if !digits.is_empty()
+                    && let Ok(n) = digits.parse::<u16>()
+                    && (2..=99).contains(&n)
+                {
+                    let start = pos - digits.len();
+                    let mut end = pos + suf.len();
+                    let matched = work[start..end].to_string();
+                    if work[end..].starts_with('に') || work[end..].starts_with('の') {
+                        end += work[end..].chars().next().map_or(0, char::len_utf8);
+                    }
+                    work.replace_range(start..end, TOKEN_SEP);
+                    tokens.push(NlToken {
+                        kind: NlTokenKind::Recurrence,
+                        text: matched,
+                    });
+                    return Some((rec, n));
+                }
+            }
+        }
+    }
+
+    // 3. En: `biweekly` / `every other (day|week|month|year)` / `every N (days|weeks|months|years)`
+    if has_ascii_alpha(work) {
+        for (kw, rec, iv) in [
+            ("every other week", Recurrence::Weekly, 2u16),
+            ("every other day", Recurrence::Daily, 2),
+            ("every other month", Recurrence::Monthly, 2),
+            ("every other year", Recurrence::Yearly, 2),
+            ("bi-weekly", Recurrence::Weekly, 2),
+            ("biweekly", Recurrence::Weekly, 2),
+        ] {
+            if let Some(m) = replace_ci_word(work, kw) {
+                tokens.push(NlToken {
+                    kind: NlTokenKind::Recurrence,
+                    text: m,
+                });
+                return Some((rec, iv));
+            }
+        }
+        let mut from = 0usize;
+        while let Some(pos) = find_ascii_ci_from(work, "every ", from) {
+            if is_ascii_word_boundary(work, pos, pos + 5) {
+                let rest = &work[pos + 6..];
+                let n_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+                if n_len > 0
+                    && let Ok(n) = rest[..n_len].parse::<u16>()
+                    && (2..=99).contains(&n)
+                {
+                    let after_n = &rest[n_len..];
+                    let ws = after_n.len() - after_n.trim_start().len();
+                    if ws > 0 {
+                        let u_slice = &after_n[ws..];
+                        for (u, rec) in [
+                            ("days", Recurrence::Daily),
+                            ("day", Recurrence::Daily),
+                            ("weeks", Recurrence::Weekly),
+                            ("week", Recurrence::Weekly),
+                            ("months", Recurrence::Monthly),
+                            ("month", Recurrence::Monthly),
+                            ("years", Recurrence::Yearly),
+                            ("year", Recurrence::Yearly),
+                        ] {
+                            if starts_with_ascii_ci(u_slice, u) {
+                                let end = pos + 6 + n_len + ws + u.len();
+                                if is_ascii_word_boundary(work, end - u.len(), end) {
+                                    let matched = work[pos..end].to_string();
+                                    work.replace_range(pos..end, TOKEN_SEP);
+                                    tokens.push(NlToken {
+                                        kind: NlTokenKind::Recurrence,
+                                        text: matched,
+                                    });
+                                    return Some((rec, n));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            from = pos + 6;
+        }
+    }
+
+    None
+}
+
 fn extract_recurrence(
     work: &mut String,
     today: NaiveDate,
     tokens: &mut Vec<NlToken>,
-) -> (Recurrence, Option<NaiveDate>) {
-    // 1. 复合每周+星期：`每周一` / `每星期三` / `每礼拜五`（同时保留周重复和对应目标周几！）
-    if work.contains('每') {
+) -> (Recurrence, Option<RecurrenceRule>, Option<NaiveDate>) {
+    let mut base_rec = Recurrence::None;
+    let mut rule = RecurrenceRule::default();
+    let mut rec_date: Option<NaiveDate> = None;
+
+    // 0a. 月度第 N 个/最后一个周几（优先于简单「每月」匹配）
+    if let Some((iv, mode, d)) = extract_monthly_nth_weekday(work, today, tokens) {
+        base_rec = Recurrence::Monthly;
+        rule.interval = iv;
+        rule.monthly_mode = mode;
+        rec_date = d;
+    }
+    // 0b. 每周多选星期 / 带间隔单星期（优先于单周几「每周一」匹配）
+    else if let Some((iv, mask, d)) = extract_multi_weekday(work, today, tokens) {
+        base_rec = Recurrence::Weekly;
+        rule.interval = iv;
+        rule.by_weekdays = mask;
+        rec_date = d;
+    }
+    // 0c. 自定义间隔（每两周 / 每隔2天 / 2週間ごと / every 2 weeks / biweekly 等）
+    else if let Some((rec, iv)) = extract_interval_recurrence(work, tokens) {
+        base_rec = rec;
+        rule.interval = iv;
+    }
+
+    // 1. 复合每周+单星期：`每周一` / `每星期三` / `每礼拜五`（同时保留周重复和对应目标周几！）
+    if base_rec == Recurrence::None && work.contains('每') {
         let zh_days: [(&str, Weekday); 8] = [
             ("一", Weekday::Mon),
             ("二", Weekday::Tue),
@@ -1339,7 +2357,7 @@ fn extract_recurrence(
             ("日", Weekday::Sun),
             ("天", Weekday::Sun),
         ];
-        for prefix in ["每周", "每星期", "每礼拜"] {
+        'zh_wk: for prefix in ["每周", "每星期", "每礼拜"] {
             if !work.contains(prefix) {
                 continue;
             }
@@ -1352,14 +2370,16 @@ fn extract_recurrence(
                         kind: NlTokenKind::Recurrence,
                         text: matched,
                     });
-                    return (Recurrence::Weekly, Some(next_weekday(today, wd, false)));
+                    base_rec = Recurrence::Weekly;
+                    rec_date = Some(next_weekday(today, wd, false));
+                    break 'zh_wk;
                 }
             }
         }
     }
 
     // 2. 日语复合毎週+曜日：`毎週月曜日` / `毎週月曜` / `毎週の月曜日`
-    if work.contains("毎週") {
+    if base_rec == Recurrence::None && work.contains("毎週") {
         let ja_days: [(&str, Weekday); 7] = [
             ("月", Weekday::Mon),
             ("火", Weekday::Tue),
@@ -1369,7 +2389,7 @@ fn extract_recurrence(
             ("土", Weekday::Sat),
             ("日", Weekday::Sun),
         ];
-        for pref in ["毎週の", "毎週"] {
+        'ja_wk: for pref in ["毎週の", "毎週"] {
             if !work.contains(pref) {
                 continue;
             }
@@ -1390,7 +2410,9 @@ fn extract_recurrence(
                             kind: NlTokenKind::Recurrence,
                             text: matched,
                         });
-                        return (Recurrence::Weekly, Some(next_weekday(today, wd, false)));
+                        base_rec = Recurrence::Weekly;
+                        rec_date = Some(next_weekday(today, wd, false));
+                        break 'ja_wk;
                     }
                 }
             }
@@ -1399,7 +2421,7 @@ fn extract_recurrence(
 
     // 3. 英文复合 `every monday` .. `every sun`
     let ascii = has_ascii_alpha(work);
-    if ascii && find_ascii_ci_from(work, "every ", 0).is_some() {
+    if base_rec == Recurrence::None && ascii && find_ascii_ci_from(work, "every ", 0).is_some() {
         let en_days: [(&str, Weekday); 14] = [
             ("every monday", Weekday::Mon),
             ("every tuesday", Weekday::Tue),
@@ -1422,13 +2444,15 @@ fn extract_recurrence(
                     kind: NlTokenKind::Recurrence,
                     text: m,
                 });
-                return (Recurrence::Weekly, Some(next_weekday(today, wd, false)));
+                base_rec = Recurrence::Weekly;
+                rec_date = Some(next_weekday(today, wd, false));
+                break;
             }
         }
     }
 
     // 4. 复合每月几号：`每月15日` / `每月15号` / `毎月15日`
-    if work.contains('每') || work.contains('毎') {
+    if base_rec == Recurrence::None && (work.contains('每') || work.contains('毎')) {
         for m_pref in ["每月", "毎月"] {
             if let Some(pos) = work.find(m_pref) {
                 let after = &work[pos + m_pref.len()..];
@@ -1444,58 +2468,75 @@ fn extract_recurrence(
                     };
                     if !suffix.is_empty()
                         && let Ok(day_num) = digits.parse::<u32>()
-                            && let Some(d) = next_month_day(today, day_num) {
-                                let matched = format!("{m_pref}{digits}{suffix}");
-                                replace_once(work, &matched);
-                                tokens.push(NlToken {
-                                    kind: NlTokenKind::Recurrence,
-                                    text: matched,
-                                });
-                                return (Recurrence::Monthly, Some(d));
-                            }
+                        && let Some(d) = next_month_day(today, day_num)
+                    {
+                        let matched = format!("{m_pref}{digits}{suffix}");
+                        replace_once(work, &matched);
+                        tokens.push(NlToken {
+                            kind: NlTokenKind::Recurrence,
+                            text: matched,
+                        });
+                        base_rec = Recurrence::Monthly;
+                        rec_date = Some(d);
+                        break;
+                    }
                 }
             }
         }
     }
 
-    // 5. 常规重复关键词
-    let rules: [(&str, Recurrence, bool); 17] = [
-        ("每个工作日", Recurrence::Weekdays, false),
-        ("每工作日", Recurrence::Weekdays, false),
-        ("工作日", Recurrence::Weekdays, false),
-        ("每天", Recurrence::Daily, false),
-        ("每日", Recurrence::Daily, false),
-        ("每周", Recurrence::Weekly, false),
-        ("每月", Recurrence::Monthly, false),
-        ("平日", Recurrence::Weekdays, false),
-        ("毎日", Recurrence::Daily, false),
-        ("毎週", Recurrence::Weekly, false),
-        ("毎月", Recurrence::Monthly, false),
-        ("every weekday", Recurrence::Weekdays, true),
-        ("every day", Recurrence::Daily, true),
-        ("weekdays", Recurrence::Weekdays, true),
-        ("daily", Recurrence::Daily, true),
-        ("weekly", Recurrence::Weekly, true),
-        ("monthly", Recurrence::Monthly, true),
-    ];
-    for (kw, rec, word_bound) in rules {
-        if word_bound && !ascii {
-            continue;
-        }
-        let matched = if word_bound {
-            replace_ci_word(work, kw)
-        } else {
-            replace_ci(work, kw)
-        };
-        if let Some(m) = matched {
-            tokens.push(NlToken {
-                kind: NlTokenKind::Recurrence,
-                text: m,
-            });
-            return (rec, None);
+    // 5. 常规重复关键词（含 Yearly）
+    if base_rec == Recurrence::None {
+        let rules: [(&str, Recurrence, bool); 22] = [
+            ("每个工作日", Recurrence::Weekdays, false),
+            ("每工作日", Recurrence::Weekdays, false),
+            ("工作日", Recurrence::Weekdays, false),
+            ("每天", Recurrence::Daily, false),
+            ("每日", Recurrence::Daily, false),
+            ("每周", Recurrence::Weekly, false),
+            ("每月", Recurrence::Monthly, false),
+            ("每年", Recurrence::Yearly, false),
+            ("平日", Recurrence::Weekdays, false),
+            ("毎日", Recurrence::Daily, false),
+            ("毎週", Recurrence::Weekly, false),
+            ("毎月", Recurrence::Monthly, false),
+            ("毎年", Recurrence::Yearly, false),
+            ("every weekday", Recurrence::Weekdays, true),
+            ("every day", Recurrence::Daily, true),
+            ("every year", Recurrence::Yearly, true),
+            ("weekdays", Recurrence::Weekdays, true),
+            ("daily", Recurrence::Daily, true),
+            ("weekly", Recurrence::Weekly, true),
+            ("monthly", Recurrence::Monthly, true),
+            ("yearly", Recurrence::Yearly, true),
+            ("annually", Recurrence::Yearly, true),
+        ];
+        for (kw, rec, word_bound) in rules {
+            if word_bound && !ascii {
+                continue;
+            }
+            let matched = if word_bound {
+                replace_ci_word(work, kw)
+            } else {
+                replace_ci(work, kw)
+            };
+            if let Some(m) = matched {
+                tokens.push(NlToken {
+                    kind: NlTokenKind::Recurrence,
+                    text: m,
+                });
+                base_rec = rec;
+                break;
+            }
         }
     }
-    (Recurrence::None, None)
+
+    if base_rec.is_recurring() {
+        rule.end = extract_recurrence_end(work, tokens);
+        (base_rec, rule.normalized(), rec_date)
+    } else {
+        (Recurrence::None, None, None)
+    }
 }
 
 /// 抽取相对当前时刻的偏移表达（如 `30分钟后` / `半小时后` / `2小时后` / `in 30 minutes` / `30分後`）。
@@ -3873,6 +4914,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         }
     }
 
@@ -4360,5 +5404,214 @@ mod tests {
         let overnight_prev = mk_ev("late-prev", thu, 23 * 60, 26 * 60);
         let busy_fri = day_busy_intervals(&[overnight_prev], fri);
         assert_eq!(busy_fri, vec![(0, 2 * 60)]);
+    }
+
+    #[test]
+    fn parses_advanced_recurrence_in_zh_ja_en() {
+        let thu = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let now = 9 * 60;
+
+        // 1. Yearly (Zh / Ja / En)
+        let y_zh = parse_nl_schedule_at("每年10月1日 国庆假期", thu, now, AppLang::Zh);
+        assert_eq!(y_zh.recurrence, Recurrence::Yearly);
+        assert!(y_zh.recurrence_rule.is_none());
+        assert_eq!(y_zh.date, Some(NaiveDate::from_ymd_opt(2027, 10, 1).unwrap()));
+        assert_eq!(y_zh.title, "国庆假期");
+
+        let y_ja = parse_nl_schedule_at("毎年3月15日 確定申告", thu, now, AppLang::Ja);
+        assert_eq!(y_ja.recurrence, Recurrence::Yearly);
+        assert_eq!(y_ja.title, "確定申告");
+
+        let y_en = parse_nl_schedule_at("Passport check every year on Dec 25", thu, now, AppLang::Zh);
+        assert_eq!(y_en.recurrence, Recurrence::Yearly);
+
+        // 2. Interval > 1 (Zh / Ja / En)
+        let i_zh1 = parse_nl_schedule_at("每两周下午2点 架构评审 共5次", thu, now, AppLang::Zh);
+        assert_eq!(i_zh1.recurrence, Recurrence::Weekly);
+        assert_eq!(
+            i_zh1.recurrence_rule,
+            Some(RecurrenceRule {
+                interval: 2,
+                end: RecurrenceEnd::Count(5),
+                ..Default::default()
+            })
+        );
+        assert_eq!(i_zh1.title, "架构评审");
+
+        let i_zh2 = parse_nl_schedule_at("每两天 19:00 跑步 直到2027-01-31", thu, now, AppLang::Zh);
+        assert_eq!(i_zh2.recurrence, Recurrence::Daily);
+        assert_eq!(
+            i_zh2.recurrence_rule,
+            Some(RecurrenceRule {
+                interval: 2,
+                end: RecurrenceEnd::Until(NaiveDate::from_ymd_opt(2027, 1, 31).unwrap()),
+                ..Default::default()
+            })
+        );
+
+        let i_zh3 = parse_nl_schedule_at("每3个月 10:00 季度复盘", thu, now, AppLang::Zh);
+        assert_eq!(i_zh3.recurrence, Recurrence::Monthly);
+        assert_eq!(i_zh3.recurrence_rule.as_ref().unwrap().interval, 3);
+
+        let i_ja = parse_nl_schedule_at("2週間ごと 14:00 定例 計6回", thu, now, AppLang::Ja);
+        assert_eq!(i_ja.recurrence, Recurrence::Weekly);
+        assert_eq!(
+            i_ja.recurrence_rule,
+            Some(RecurrenceRule {
+                interval: 2,
+                end: RecurrenceEnd::Count(6),
+                ..Default::default()
+            })
+        );
+
+        let i_en = parse_nl_schedule_at(
+            "Sprint retro every 2 weeks at 10am for 4 times",
+            thu,
+            now,
+            AppLang::Zh,
+        );
+        assert_eq!(i_en.recurrence, Recurrence::Weekly);
+        assert_eq!(
+            i_en.recurrence_rule,
+            Some(RecurrenceRule {
+                interval: 2,
+                end: RecurrenceEnd::Count(4),
+                ..Default::default()
+            })
+        );
+
+        // 3. Multi-weekday (Zh / Ja / En)
+        let mw_zh = parse_nl_schedule_at("每周二、四 10:00 英语课", thu, now, AppLang::Zh);
+        assert_eq!(mw_zh.recurrence, Recurrence::Weekly);
+        assert_eq!(
+            mw_zh.recurrence_rule.as_ref().unwrap().by_weekdays,
+            (1 << 1) | (1 << 3)
+        );
+        assert_eq!(mw_zh.title, "英语课");
+
+        let mw_zh2 = parse_nl_schedule_at("每周一三五 07:00 晨跑", thu, now, AppLang::Zh);
+        assert_eq!(
+            mw_zh2.recurrence_rule.as_ref().unwrap().by_weekdays,
+            (1 << 0) | (1 << 2) | (1 << 4)
+        );
+
+        let mw_ja = parse_nl_schedule_at("毎週火木 18:00 ジム", thu, now, AppLang::Ja);
+        assert_eq!(mw_ja.recurrence, Recurrence::Weekly);
+        assert_eq!(
+            mw_ja.recurrence_rule.as_ref().unwrap().by_weekdays,
+            (1 << 1) | (1 << 3)
+        );
+
+        let mw_en = parse_nl_schedule_at(
+            "Standup every Mon, Wed, Fri at 9am until 2027-03-01",
+            thu,
+            now,
+            AppLang::Zh,
+        );
+        assert_eq!(mw_en.recurrence, Recurrence::Weekly);
+        assert_eq!(
+            mw_en.recurrence_rule,
+            Some(RecurrenceRule {
+                by_weekdays: (1 << 0) | (1 << 2) | (1 << 4),
+                end: RecurrenceEnd::Until(NaiveDate::from_ymd_opt(2027, 3, 1).unwrap()),
+                ..Default::default()
+            })
+        );
+
+        // 4. Monthly NthWeekday (Zh / Ja / En)
+        let nth_zh1 = parse_nl_schedule_at("每月最后一个周五 16:00 月度总结", thu, now, AppLang::Zh);
+        assert_eq!(nth_zh1.recurrence, Recurrence::Monthly);
+        assert_eq!(
+            nth_zh1.recurrence_rule.as_ref().unwrap().monthly_mode,
+            MonthlyRuleMode::NthWeekday {
+                nth: -1,
+                weekday: 4
+            }
+        );
+        assert_eq!(nth_zh1.date, Some(NaiveDate::from_ymd_opt(2026, 12, 25).unwrap()));
+        assert_eq!(nth_zh1.title, "月度总结");
+
+        let nth_zh2 = parse_nl_schedule_at("每月第2个周二 14:00 账单对账", thu, now, AppLang::Zh);
+        assert_eq!(
+            nth_zh2.recurrence_rule.as_ref().unwrap().monthly_mode,
+            MonthlyRuleMode::NthWeekday { nth: 2, weekday: 1 }
+        );
+
+        let nth_ja = parse_nl_schedule_at("毎月第2火曜 15:00 全体会議", thu, now, AppLang::Ja);
+        assert_eq!(nth_ja.recurrence, Recurrence::Monthly);
+        assert_eq!(
+            nth_ja.recurrence_rule.as_ref().unwrap().monthly_mode,
+            MonthlyRuleMode::NthWeekday { nth: 2, weekday: 1 }
+        );
+
+        let nth_en = parse_nl_schedule_at(
+            "All hands last friday of every month at 4pm",
+            thu,
+            now,
+            AppLang::Zh,
+        );
+        assert_eq!(nth_en.recurrence, Recurrence::Monthly);
+        assert_eq!(
+            nth_en.recurrence_rule.as_ref().unwrap().monthly_mode,
+            MonthlyRuleMode::NthWeekday {
+                nth: -1,
+                weekday: 4
+            }
+        );
+
+        // 5. Additional required variants & false-positive guards
+        let biw = parse_nl_schedule_at("biweekly design sync at 10am", thu, now, AppLang::Zh);
+        assert_eq!(biw.recurrence, Recurrence::Weekly);
+        assert_eq!(biw.recurrence_rule.as_ref().unwrap().interval, 2);
+
+        let eow = parse_nl_schedule_at("every other week 1:1 at 3pm", thu, now, AppLang::Zh);
+        assert_eq!(eow.recurrence, Recurrence::Weekly);
+        assert_eq!(eow.recurrence_rule.as_ref().unwrap().interval, 2);
+
+        let e2d = parse_nl_schedule_at("Water plants every 2 days at 8am", thu, now, AppLang::Zh);
+        assert_eq!(e2d.recurrence, Recurrence::Daily);
+        assert_eq!(e2d.recurrence_rule.as_ref().unwrap().interval, 2);
+
+        let e3m = parse_nl_schedule_at("Filter replace every 3 months at 9am", thu, now, AppLang::Zh);
+        assert_eq!(e3m.recurrence, Recurrence::Monthly);
+        assert_eq!(e3m.recurrence_rule.as_ref().unwrap().interval, 3);
+
+        let tuth_en = parse_nl_schedule_at("Yoga every Tue and Thu at 7am", thu, now, AppLang::Zh);
+        assert_eq!(tuth_en.recurrence, Recurrence::Weekly);
+        assert_eq!(
+            tuth_en.recurrence_rule.as_ref().unwrap().by_weekdays,
+            (1 << 1) | (1 << 3)
+        );
+
+        let nth2_en = parse_nl_schedule_at(
+            "Board sync 2nd tuesday of every month at 10am",
+            thu,
+            now,
+            AppLang::Zh,
+        );
+        assert_eq!(nth2_en.recurrence, Recurrence::Monthly);
+        assert_eq!(
+            nth2_en.recurrence_rule.as_ref().unwrap().monthly_mode,
+            MonthlyRuleMode::NthWeekday { nth: 2, weekday: 1 }
+        );
+
+        let g_zh = parse_nl_schedule_at("每隔2周 14:00 复盘 重复5次", thu, now, AppLang::Zh);
+        assert_eq!(g_zh.recurrence, Recurrence::Weekly);
+        assert_eq!(g_zh.recurrence_rule.as_ref().unwrap().interval, 2);
+        assert_eq!(g_zh.recurrence_rule.as_ref().unwrap().end, RecurrenceEnd::Count(5));
+
+        let y2_zh = parse_nl_schedule_at("每2年 10:00 体检", thu, now, AppLang::Zh);
+        assert_eq!(y2_zh.recurrence, Recurrence::Yearly);
+        assert_eq!(y2_zh.recurrence_rule.as_ref().unwrap().interval, 2);
+
+        let ja_biw = parse_nl_schedule_at("隔週 10:00 ミーティング", thu, now, AppLang::Ja);
+        assert_eq!(ja_biw.recurrence, Recurrence::Weekly);
+        assert_eq!(ja_biw.recurrence_rule.as_ref().unwrap().interval, 2);
+
+        // Guard: "每两周一次复盘" must NOT swallow "一" as Monday
+        let once_guard = parse_nl_schedule_at("每两周一次复盘 15:00", thu, now, AppLang::Zh);
+        assert_eq!(once_guard.recurrence, Recurrence::Weekly);
+        assert_eq!(once_guard.recurrence_rule.as_ref().unwrap().interval, 2);
+        assert_eq!(once_guard.title, "一次复盘");
     }
 }

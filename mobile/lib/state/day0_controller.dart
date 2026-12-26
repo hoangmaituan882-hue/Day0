@@ -406,6 +406,15 @@ class Day0Controller extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setFocusedMonth(DateTime month) {
+    final next = DateTime(month.year, month.month);
+    if (focusedMonth.year == next.year && focusedMonth.month == next.month) {
+      return;
+    }
+    focusedMonth = next;
+    notifyListeners();
+  }
+
   void jumpToday() {
     final now = DateTime.now();
     today = dateOnly(now);
@@ -566,16 +575,7 @@ class Day0Controller extends ChangeNotifier {
         '$eventsRev|${formatIsoDate(d)}|${effectiveSort.name}|$_hiddenColorsKey';
     var res = _eventsForDayCache[key];
     if (res == null) {
-      res = visibleEvents.where((ev) {
-        if (ev.recurrence.isRecurring) {
-          return ev.recurrence.matchesDay(ev.startDate, d);
-        }
-        final sd = dateOnly(ev.startDate);
-        final ed = dateOnly(ev.endDate).isBefore(sd)
-            ? sd
-            : dateOnly(ev.endDate);
-        return !d.isBefore(sd) && !d.isAfter(ed);
-      }).toList();
+      res = visibleEvents.where((ev) => ev.matchesOccurrence(d)).toList();
       res.sort((a, b) {
         if (a.allDay != b.allDay) return a.allDay ? -1 : 1;
         if (a.allDay && b.allDay) {
@@ -852,6 +852,417 @@ class Day0Controller extends ChangeNotifier {
       _syncMeta(nextEventsRev: eventsRev + 1, forceInvalidateLayout: true);
     }
     notifyListeners();
+  }
+
+  static int _offlineMutSeq = 0;
+
+  String _nextOfflineEventId() {
+    while (true) {
+      _offlineMutSeq += 1;
+      final candidate =
+          'ev-rec-${DateTime.now().microsecondsSinceEpoch}-$_offlineMutSeq';
+      if (!events.any((e) => e.id == candidate)) return candidate;
+    }
+  }
+
+  static CalendarEvent _withAddedExdate(CalendarEvent ev, DateTime date) {
+    final base = ev.recurrenceRule ?? const RecurrenceRule();
+    final nextRule = base
+        .copyWith(exdates: [...base.exdates, formatIsoDate(dateOnly(date))])
+        .normalized();
+    return ev.copyWith(
+      recurrenceRule: nextRule,
+      clearRecurrenceRule: nextRule == null,
+    );
+  }
+
+  static CalendarEvent _withRemovedExdate(CalendarEvent ev, String isoDate) {
+    final base = ev.recurrenceRule;
+    if (base == null) return ev;
+    final nextRule = base
+        .copyWith(exdates: base.exdates.where((d) => d != isoDate).toList())
+        .normalized();
+    return ev.copyWith(
+      recurrenceRule: nextRule,
+      clearRecurrenceRule: nextRule == null,
+    );
+  }
+
+  void _reconcilePeekAfterRecurringMutation({
+    required String masterId,
+    required DateTime occ,
+    required RecurringScope scope,
+    required RecurringMutationOp op,
+    required String? primaryEventId,
+    CalendarEvent? updatedEvent,
+  }) {
+    final active = peekEvent;
+    if (active == null) return;
+    if (active.id == masterId) {
+      if (op == RecurringMutationOp.delete) {
+        final peekDay = peekEventDate != null ? dateOnly(peekEventDate!) : null;
+        final removedViewed =
+            scope == RecurringScope.all ||
+            (scope == RecurringScope.thisOnly && peekDay == occ) ||
+            (scope == RecurringScope.following &&
+                peekDay != null &&
+                !peekDay.isBefore(occ));
+        if (removedViewed) {
+          peekEvent = null;
+          peekEventDate = null;
+          peekExpanded = false;
+          return;
+        }
+      } else if (primaryEventId != null) {
+        final idx = events.indexWhere((e) => e.id == primaryEventId);
+        if (idx >= 0) {
+          peekEvent = events[idx];
+          if (op == RecurringMutationOp.update &&
+              scope == RecurringScope.thisOnly) {
+            peekEventDate = dateOnly(events[idx].startDate);
+          } else if (op == RecurringMutationOp.update &&
+              updatedEvent != null &&
+              (scope == RecurringScope.following ||
+                  scope == RecurringScope.all)) {
+            peekEventDate = dateOnly(updatedEvent.startDate);
+          } else if (op == RecurringMutationOp.resetException) {
+            peekEventDate = occ;
+          }
+          return;
+        }
+      }
+    }
+    _reconcilePeekEvent();
+  }
+
+  /// 原子变更重复日程（支持 `this` / `following` / `all` × `update` / `delete` 与 `reset_exception`）。
+  String? mutateRecurringEvent({
+    required String masterId,
+    required DateTime occurrenceDate,
+    RecurringScope scope = RecurringScope.thisOnly,
+    required RecurringMutationOp op,
+    CalendarEvent? event,
+    String? label,
+    bool recordUndo = true,
+  }) {
+    final occ = dateOnly(occurrenceDate);
+    if (_bridge != null) {
+      final res = _bridge!.mutateRecurringEvent(
+        masterId: masterId,
+        occurrenceDate: occ,
+        scope: scope,
+        op: op,
+        event: event,
+        label: label,
+        recordUndo: recordUndo,
+      );
+      events = res.events;
+      _syncMeta(
+        nextEventsRev: res.eventsRev,
+        nextCanUndo: res.canUndo,
+        nextCanRedo: res.canRedo,
+        forceInvalidateLayout: true,
+      );
+      _reconcilePeekAfterRecurringMutation(
+        masterId: masterId,
+        occ: occ,
+        scope: scope,
+        op: op,
+        primaryEventId: res.primaryEventId,
+        updatedEvent: event,
+      );
+      notifyListeners();
+      return res.primaryEventId;
+    }
+
+    // 纯 Dart 离线回退实现（与 `day0-core::recurrence::plan_recurring_mutation` 语义 1:1 对齐）
+    final targetIdx = events.indexWhere((e) => e.id == masterId);
+    if (targetIdx < 0) return null;
+    final target = events[targetIdx];
+    final occIso = formatIsoDate(occ);
+    String? primaryId;
+
+    void applyUpdateAll(CalendarEvent updated) {
+      final deltaDays = calendarDaysBetween(occ, dateOnly(updated.startDate));
+      final spanDays = calendarDaysBetween(
+        dateOnly(updated.startDate),
+        dateOnly(updated.endDate),
+      );
+      final clampedSpan = spanDays < 0 ? 0 : spanDays;
+      final shiftedStart = DateTime(
+        target.startDate.year,
+        target.startDate.month,
+        target.startDate.day + deltaDays,
+      );
+      final shiftedEnd = DateTime(
+        shiftedStart.year,
+        shiftedStart.month,
+        shiftedStart.day + clampedSpan,
+      );
+
+      RecurrenceRule? nextRule;
+      if (updated.recurrence.isRecurring) {
+        final masterEnd = target.recurrenceRule?.end ?? const RecurrenceEnd.never();
+        var rule = updated.recurrenceRule ?? const RecurrenceRule();
+        if (rule.exdates.isEmpty &&
+            target.recurrenceRule != null &&
+            target.recurrenceRule!.exdates.isNotEmpty) {
+          rule = rule.copyWith(exdates: target.recurrenceRule!.exdates);
+        }
+        if (deltaDays != 0) {
+          final shiftedEx = [
+            for (final iso in rule.exdates)
+              formatIsoDate(
+                DateTime(
+                  parseIsoDate(iso).year,
+                  parseIsoDate(iso).month,
+                  parseIsoDate(iso).day + deltaDays,
+                ),
+              ),
+          ];
+          var nextEnd = rule.end;
+          if (rule.end.isUntil && rule.end == masterEnd) {
+            final u = rule.end.untilDate!;
+            nextEnd = RecurrenceEnd.until(
+              DateTime(u.year, u.month, u.day + deltaDays),
+            );
+          }
+          rule = rule.copyWith(exdates: shiftedEx, end: nextEnd);
+        }
+        nextRule = rule.normalized();
+      }
+
+      final newMaster = updated.copyWith(
+        id: target.id,
+        startDate: shiftedStart,
+        endDate: shiftedEnd,
+        recurrenceRule: nextRule,
+        clearRecurrenceRule: nextRule == null,
+        clearRecurrenceParent: true,
+      );
+      _replaceOrAddEventInMemory(newMaster);
+
+      if (!newMaster.recurrence.isRecurring) {
+        for (var i = 0; i < events.length; i++) {
+          if (events[i].recurrenceParentId == target.id) {
+            events[i] = events[i].copyWith(clearRecurrenceParent: true);
+          }
+        }
+      } else if (deltaDays != 0) {
+        for (var i = 0; i < events.length; i++) {
+          final ch = events[i];
+          if (ch.recurrenceParentId == target.id &&
+              ch.originalStartDate != null &&
+              ch.originalStartDate!.isNotEmpty) {
+            final origD = parseIsoDate(ch.originalStartDate!);
+            events[i] = ch.copyWith(
+              originalStartDate: formatIsoDate(
+                DateTime(origD.year, origD.month, origD.day + deltaDays),
+              ),
+            );
+          }
+        }
+      }
+      primaryId = target.id;
+    }
+
+    void applyDeleteAll() {
+      events.removeWhere(
+        (e) => e.id == target.id || e.recurrenceParentId == target.id,
+      );
+      primaryId = null;
+    }
+
+    if (op == RecurringMutationOp.resetException) {
+      final parentId = target.recurrenceParentId;
+      final origIso = target.originalStartDate;
+      if (parentId == null || parentId.isEmpty || origIso == null) return null;
+      final pIdx = events.indexWhere((e) => e.id == parentId);
+      if (pIdx < 0) return null;
+      events[pIdx] = _withRemovedExdate(events[pIdx], origIso);
+      events.removeWhere((e) => e.id == target.id);
+      primaryId = parentId;
+    } else if (!target.recurrence.isRecurring) {
+      if (op == RecurringMutationOp.delete) {
+        events.removeWhere((e) => e.id == target.id);
+        primaryId = null;
+      } else if (op == RecurringMutationOp.update && event != null) {
+        final sd = dateOnly(event.startDate);
+        final ed = dateOnly(event.endDate).isBefore(sd)
+            ? sd
+            : dateOnly(event.endDate);
+        final normRule = event.recurrence.isRecurring
+            ? event.recurrenceRule?.normalized()
+            : null;
+        _replaceOrAddEventInMemory(
+          event.copyWith(
+            id: target.id,
+            startDate: sd,
+            endDate: ed,
+            recurrenceRule: normRule,
+            clearRecurrenceRule: normRule == null,
+          ),
+        );
+        primaryId = target.id;
+      }
+    } else if (op == RecurringMutationOp.update && event != null) {
+      switch (scope) {
+        case RecurringScope.thisOnly:
+          final updatedMaster = _withAddedExdate(target, occ);
+          final sd = dateOnly(event.startDate);
+          final ed = dateOnly(event.endDate).isBefore(sd)
+              ? sd
+              : dateOnly(event.endDate);
+          final newId = _nextOfflineEventId();
+          final exception = event.copyWith(
+            id: newId,
+            startDate: sd,
+            endDate: ed,
+            recurrence: Recurrence.none,
+            clearRecurrenceRule: true,
+            recurrenceParentId: target.id,
+            originalStartDate: occIso,
+            clearExternal: true,
+          );
+          _replaceOrAddEventInMemory(updatedMaster);
+          _replaceOrAddEventInMemory(exception);
+          primaryId = newId;
+        case RecurringScope.following:
+          if (isFirstOccurrenceOf(target, occ)) {
+            applyUpdateAll(event);
+          } else {
+            final priorCount = countOccurrencesStrictlyBefore(target, occ);
+            final oldCount = target.recurrenceRule?.end.isCount == true
+                ? target.recurrenceRule!.end.countValue
+                : null;
+            final prevDay = DateTime(occ.year, occ.month, occ.day - 1);
+            final oldBase = target.recurrenceRule ?? const RecurrenceRule();
+            final truncatedRule = oldBase
+                .copyWith(
+                  end: RecurrenceEnd.until(prevDay),
+                  exdates: oldBase.exdates
+                      .where((iso) => parseIsoDate(iso).isBefore(occ))
+                      .toList(),
+                )
+                .normalized();
+            final truncatedMaster = target.copyWith(
+              recurrenceRule: truncatedRule,
+              clearRecurrenceRule: truncatedRule == null,
+            );
+
+            final newId = _nextOfflineEventId();
+            final newStart = dateOnly(event.startDate);
+            final rawEnd = dateOnly(event.endDate);
+            final newEnd = rawEnd.isBefore(newStart) ? newStart : rawEnd;
+
+            RecurrenceRule? newRule;
+            if (event.recurrence.isRecurring) {
+              var nr = event.recurrenceRule ?? const RecurrenceRule();
+              if (nr.exdates.isEmpty && target.recurrenceRule != null) {
+                nr = nr.copyWith(
+                  exdates: target.recurrenceRule!.exdates
+                      .where((iso) => !parseIsoDate(iso).isBefore(newStart))
+                      .toList(),
+                );
+              } else {
+                nr = nr.copyWith(
+                  exdates: nr.exdates
+                      .where((iso) => !parseIsoDate(iso).isBefore(newStart))
+                      .toList(),
+                );
+              }
+              if (oldCount != null &&
+                  nr.end.isCount &&
+                  nr.end.countValue == oldCount) {
+                final rem = oldCount - priorCount;
+                nr = nr.copyWith(end: RecurrenceEnd.count(rem < 1 ? 1 : rem));
+              }
+              newRule = nr.normalized();
+            }
+
+            var newMaster = event.copyWith(
+              id: newId,
+              startDate: newStart,
+              endDate: newEnd,
+              recurrenceRule: newRule,
+              clearRecurrenceRule: newRule == null,
+              clearRecurrenceParent: true,
+              clearExternal: true,
+            );
+
+            for (var i = 0; i < events.length; i++) {
+              final ch = events[i];
+              if (ch.recurrenceParentId == target.id &&
+                  ch.originalStartDate != null &&
+                  !parseIsoDate(ch.originalStartDate!).isBefore(occ)) {
+                if (newMaster.recurrence.isRecurring) {
+                  events[i] = ch.copyWith(recurrenceParentId: newId);
+                  final origD = parseIsoDate(ch.originalStartDate!);
+                  if (newMaster.matchesOccurrence(origD)) {
+                    newMaster = _withAddedExdate(newMaster, origD);
+                  }
+                } else {
+                  events[i] = ch.copyWith(clearRecurrenceParent: true);
+                }
+              }
+            }
+
+            _replaceOrAddEventInMemory(truncatedMaster);
+            _replaceOrAddEventInMemory(newMaster);
+            primaryId = newId;
+          }
+        case RecurringScope.all:
+          applyUpdateAll(event);
+      }
+    } else if (op == RecurringMutationOp.delete) {
+      switch (scope) {
+        case RecurringScope.thisOnly:
+          _replaceOrAddEventInMemory(_withAddedExdate(target, occ));
+          primaryId = target.id;
+        case RecurringScope.following:
+          if (isFirstOccurrenceOf(target, occ)) {
+            applyDeleteAll();
+          } else {
+            final prevDay = DateTime(occ.year, occ.month, occ.day - 1);
+            final oldBase = target.recurrenceRule ?? const RecurrenceRule();
+            final truncatedRule = oldBase
+                .copyWith(
+                  end: RecurrenceEnd.until(prevDay),
+                  exdates: oldBase.exdates
+                      .where((iso) => parseIsoDate(iso).isBefore(occ))
+                      .toList(),
+                )
+                .normalized();
+            _replaceOrAddEventInMemory(
+              target.copyWith(
+                recurrenceRule: truncatedRule,
+                clearRecurrenceRule: truncatedRule == null,
+              ),
+            );
+            events.removeWhere(
+              (e) =>
+                  e.recurrenceParentId == target.id &&
+                  e.originalStartDate != null &&
+                  !parseIsoDate(e.originalStartDate!).isBefore(occ),
+            );
+            primaryId = target.id;
+          }
+        case RecurringScope.all:
+          applyDeleteAll();
+      }
+    }
+
+    _syncMeta(nextEventsRev: eventsRev + 1, forceInvalidateLayout: true);
+    _reconcilePeekAfterRecurringMutation(
+      masterId: masterId,
+      occ: occ,
+      scope: scope,
+      op: op,
+      primaryEventId: primaryId,
+      updatedEvent: event,
+    );
+    notifyListeners();
+    return primaryId;
   }
 
   void toggleEventSolidAccent(String eventId) {
@@ -1407,6 +1818,9 @@ class Day0Controller extends ChangeNotifier {
     CalendarColor? color,
     NlTargetKind? target,
     bool? allDay,
+    Recurrence? recurrence,
+    RecurrenceRule? recurrenceRule,
+    bool hasRecurrenceRuleOverride = false,
   }) {
     return _bridge!.parseAndSolveNl(
       input: input,
@@ -1425,6 +1839,9 @@ class Day0Controller extends ChangeNotifier {
       color: color,
       target: target,
       allDay: allDay,
+      recurrence: recurrence,
+      recurrenceRule: recurrenceRule,
+      hasRecurrenceRuleOverride: hasRecurrenceRuleOverride,
       hiddenColors: hiddenColors,
     );
   }

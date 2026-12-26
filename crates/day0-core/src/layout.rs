@@ -1,7 +1,7 @@
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{CalendarColor, CalendarEvent, MAX_DAY_END_MINS, MonthSortOrder, Recurrence};
+use crate::model::{CalendarColor, CalendarEvent, MAX_DAY_END_MINS, MonthSortOrder};
 
 /// 跨天全天通栏条目的布局几何。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +25,7 @@ pub struct AllDaySpan {
 
 /// 单日时间网格中的放置块（支持真实日程卡，也支持折叠忙碌汇总块）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum GridBlockKind {
     Event {
         event: CalendarEvent,
@@ -46,6 +47,7 @@ pub struct PlacedGridBlock {
 /// 移动端/自适应缩放专用时间块：携带完整被聚合事件列表，便于点击灰卡一键展开或详情速览。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum AdaptiveBlockKind {
     Event {
         event: CalendarEvent,
@@ -80,7 +82,7 @@ pub fn layout_all_day(events: &[CalendarEvent], days: &[NaiveDate]) -> (Vec<AllD
         }
         if ev.recurrence.is_recurring() {
             for (idx, &day) in days.iter().enumerate() {
-                if ev.recurrence.matches_day(ev.start_date, day) {
+                if ev.matches_occurrence(day) {
                     raw.push(AllDaySpan {
                         event_id: ev.id.clone(),
                         title: ev.title.clone(),
@@ -181,7 +183,12 @@ pub fn layout_day_timed_ext(
             continue;
         }
         let eff_end = ev.effective_end_min();
-        if ev.recurrence.matches_day(ev.start_date, day) {
+        let starts_today = if ev.recurrence.is_recurring() {
+            ev.matches_occurrence(day)
+        } else {
+            day == ev.start_date
+        };
+        if starts_today {
             let disp_end = if eff_end <= limit {
                 eff_end.min(limit)
             } else {
@@ -190,7 +197,12 @@ pub fn layout_day_timed_ext(
             day_events.push((ev.clone(), ev.start_min, disp_end));
         }
         // 前一日跨午夜且超出单日结束上限的事件：在当日 0:00 起渲染剩余尾段
-        if eff_end > limit && ev.recurrence.matches_day(ev.start_date, prev_day) {
+        let starts_prev = if ev.recurrence.is_recurring() {
+            ev.matches_occurrence(prev_day)
+        } else {
+            prev_day == ev.start_date
+        };
+        if eff_end > limit && starts_prev {
             let tail_end = eff_end.saturating_sub(DAY_MINUTES).clamp(15, DAY_MINUTES);
             day_events.push((ev.clone(), 0, tail_end));
         }
@@ -255,12 +267,22 @@ pub fn layout_days_timed_batch(
                 continue;
             }
             for (idx, &day) in days.iter().enumerate() {
-                if ev.recurrence.matches_day(ev.start_date, day) {
+                let starts_today = if ev.recurrence.is_recurring() {
+                    ev.matches_occurrence(day)
+                } else {
+                    day == ev.start_date
+                };
+                if starts_today {
                     per_day[idx].push((ev.clone(), ev.start_min, disp_end));
                 }
                 if has_tail {
                     let prev_day = day - Duration::days(1);
-                    if ev.recurrence.matches_day(ev.start_date, prev_day) {
+                    let starts_prev = if ev.recurrence.is_recurring() {
+                        ev.matches_occurrence(prev_day)
+                    } else {
+                        prev_day == ev.start_date
+                    };
+                    if starts_prev {
                         per_day[idx].push((ev.clone(), 0, tail_end));
                     }
                 }
@@ -453,7 +475,7 @@ pub fn layout_days_timed_adaptive_batch(
             0
         };
 
-        if ev.recurrence == Recurrence::None && is_contiguous {
+        if !ev.recurrence.is_recurring() && is_contiguous {
             let offset = (ev.start_date - first_day).num_days();
             if offset >= 0 && (offset as usize) < days.len() {
                 per_day[offset as usize].push((ev.clone(), ev.start_min, disp_end));
@@ -469,12 +491,22 @@ pub fn layout_days_timed_adaptive_batch(
                 continue;
             }
             for (idx, &day) in days.iter().enumerate() {
-                if ev.recurrence.matches_day(ev.start_date, day) {
+                let starts_today = if ev.recurrence.is_recurring() {
+                    ev.matches_occurrence(day)
+                } else {
+                    day == ev.start_date
+                };
+                if starts_today {
                     per_day[idx].push((ev.clone(), ev.start_min, disp_end));
                 }
                 if has_tail {
                     let prev_day = day - Duration::days(1);
-                    if ev.recurrence.matches_day(ev.start_date, prev_day) {
+                    let starts_prev = if ev.recurrence.is_recurring() {
+                        ev.matches_occurrence(prev_day)
+                    } else {
+                        prev_day == ev.start_date
+                    };
+                    if starts_prev {
                         per_day[idx].push((ev.clone(), 0, tail_end));
                     }
                 }
@@ -984,6 +1016,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         }
     }
 
@@ -1377,12 +1412,114 @@ mod tests {
             .expect("secondary cluster present");
         assert_eq!(cluster, (2, 22 * 60, 25 * 60));
     }
+
+    #[test]
+    fn layout_and_year_index_support_advanced_recurrence_rules() {
+        use crate::model::{MonthlyRuleMode, RecurrenceEnd, RecurrenceRule};
+
+        let mut biweekly_tuth = sample_event(
+            "tuth",
+            NaiveDate::from_ymd_opt(2026, 1, 6).unwrap(), // Tue
+            NaiveDate::from_ymd_opt(2026, 1, 6).unwrap(),
+            false,
+            10 * 60,
+            11 * 60,
+            Recurrence::Weekly,
+        );
+        biweekly_tuth.color = CalendarColor::Sky;
+        biweekly_tuth.recurrence_rule = Some(RecurrenceRule {
+            interval: 2,
+            by_weekdays: (1 << 1) | (1 << 3), // Tue + Thu
+            exdates: vec![NaiveDate::from_ymd_opt(2026, 1, 8).unwrap()],
+            ..Default::default()
+        });
+
+        let mut last_fri = sample_event(
+            "last-fri",
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            true,
+            0,
+            0,
+            Recurrence::Monthly,
+        );
+        last_fri.color = CalendarColor::Amber;
+        last_fri.recurrence_rule = Some(RecurrenceRule {
+            monthly_mode: MonthlyRuleMode::NthWeekday {
+                nth: -1,
+                weekday: 4,
+            },
+            ..Default::default()
+        });
+
+        let mut yearly_leap = sample_event(
+            "leap-anniv",
+            NaiveDate::from_ymd_opt(2024, 2, 29).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 2, 29).unwrap(),
+            false,
+            18 * 60,
+            19 * 60,
+            Recurrence::Yearly,
+        );
+        yearly_leap.color = CalendarColor::Rose;
+        yearly_leap.recurrence_rule = Some(RecurrenceRule {
+            end: RecurrenceEnd::Until(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()),
+            ..Default::default()
+        });
+
+        let events = vec![biweekly_tuth, last_fri, yearly_leap];
+
+        let days = vec![
+            NaiveDate::from_ymd_opt(2026, 1, 6).unwrap(),  // Tue wk0 -> hit
+            NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(),  // Thu wk0 -> exdate!
+            NaiveDate::from_ymd_opt(2026, 1, 13).unwrap(), // Tue wk1 -> skipped (interval=2)
+            NaiveDate::from_ymd_opt(2026, 1, 20).unwrap(), // Tue wk2 -> hit
+            NaiveDate::from_ymd_opt(2026, 1, 22).unwrap(), // Thu wk2 -> hit
+        ];
+        let timed = layout_days_timed_batch(&events, &days, false, DAY_MINUTES);
+        assert_eq!(timed[0].len(), 1);
+        assert!(timed[1].is_empty());
+        assert!(timed[2].is_empty());
+        assert_eq!(timed[3].len(), 1);
+        assert_eq!(timed[4].len(), 1);
+
+        let adaptive =
+            layout_days_timed_adaptive_batch(&events, &days, false, 56.0, 200.0, DAY_MINUTES);
+        assert_eq!(adaptive[0].len(), 1);
+        assert!(adaptive[1].is_empty());
+        assert!(adaptive[2].is_empty());
+        assert_eq!(adaptive[3].len(), 1);
+
+        let jan_end_week = [
+            NaiveDate::from_ymd_opt(2026, 1, 26).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 1, 27).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 1, 28).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 1, 29).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 1, 30).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 1, 31).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 2, 1).unwrap(),
+        ];
+        let (ad_spans, _) = layout_all_day(&events, &jan_end_week);
+        assert_eq!(ad_spans.len(), 1);
+        assert_eq!(ad_spans[0].col_start, 4);
+
+        let feb28 = NaiveDate::from_ymd_opt(2026, 2, 28).unwrap();
+        let day_list = events_for_day_sorted(&events, feb28, MonthSortOrder::Time);
+        assert!(day_list.iter().any(|e| e.id == "leap-anniv"));
+
+        let year_idx = build_year_index(2026, &events, false);
+        assert!(year_idx.months[0].days[5].dots.contains(&CalendarColor::Sky));
+        assert!(!year_idx.months[0].days[7].dots.contains(&CalendarColor::Sky));
+        assert!(year_idx.months[0].days[29].dots.contains(&CalendarColor::Amber));
+        assert!(year_idx.months[1].days[27].dots.contains(&CalendarColor::Rose));
+    }
 }
 
 // ───────────────────────── 月视图与年视图核心布局与预聚合 ─────────────────────────
 
 /// 月视图单元格内的定时条目（单条日程或隐私模式下折叠后的次要簇）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum MonthTimedItem {
     Event(CalendarEvent),
     SecondaryCluster {
@@ -1480,14 +1617,7 @@ pub fn events_for_day_sorted(
 ) -> Vec<CalendarEvent> {
     let mut out: Vec<CalendarEvent> = events
         .iter()
-        .filter(|ev| {
-            if ev.recurrence.is_recurring() {
-                ev.recurrence.matches_day(ev.start_date, day)
-            } else {
-                let end = ev.end_date.max(ev.start_date);
-                day >= ev.start_date && day <= end
-            }
-        })
+        .filter(|ev| ev.matches_occurrence(day))
         .cloned()
         .collect();
     out.sort_by(|a, b| {
@@ -1579,15 +1709,7 @@ pub fn layout_month_week_with_sort(
     for (col, &day) in days.iter().enumerate() {
         let mut timed: Vec<CalendarEvent> = events
             .iter()
-            .filter(|ev| {
-                !ev.all_day
-                    && if ev.recurrence.is_recurring() {
-                        ev.recurrence.matches_day(ev.start_date, day)
-                    } else {
-                        let end = ev.end_date.max(ev.start_date);
-                        day >= ev.start_date && day <= end
-                    }
-            })
+            .filter(|ev| !ev.all_day && ev.matches_occurrence(day))
             .cloned()
             .collect();
         timed.sort_by(|a, b| compare_month_timed_events(a, b, sort_order));
@@ -1695,55 +1817,12 @@ pub fn build_year_index(
         };
 
         if ev.recurrence.is_recurring() {
-            let start = ev.start_date.max(jan1);
-            if start > dec31 {
-                continue;
-            }
-            match ev.recurrence {
-                crate::model::Recurrence::Daily => {
-                    let mut d = start;
-                    while d <= dec31 {
-                        let idx = (d - jan1).num_days() as usize;
-                        cells[idx].event_count += 1;
-                        push_dot(&mut cells[idx].dots, dot_color);
-                        d += Duration::days(1);
-                    }
+            for d in crate::recurrence::occurrence_dates_in_range(ev, jan1, dec31) {
+                let idx = (d - jan1).num_days() as usize;
+                if idx < cells.len() {
+                    cells[idx].event_count += 1;
+                    push_dot(&mut cells[idx].dots, dot_color);
                 }
-                crate::model::Recurrence::Weekdays => {
-                    let mut d = start;
-                    while d <= dec31 {
-                        if d.weekday().num_days_from_monday() < 5 {
-                            let idx = (d - jan1).num_days() as usize;
-                            cells[idx].event_count += 1;
-                            push_dot(&mut cells[idx].dots, dot_color);
-                        }
-                        d += Duration::days(1);
-                    }
-                }
-                crate::model::Recurrence::Weekly => {
-                    let target_wd = ev.start_date.weekday().num_days_from_monday() as i64;
-                    let start_wd = start.weekday().num_days_from_monday() as i64;
-                    let diff = (target_wd - start_wd).rem_euclid(7);
-                    let mut d = start + Duration::days(diff);
-                    while d <= dec31 {
-                        let idx = (d - jan1).num_days() as usize;
-                        cells[idx].event_count += 1;
-                        push_dot(&mut cells[idx].dots, dot_color);
-                        d += Duration::days(7);
-                    }
-                }
-                crate::model::Recurrence::Monthly => {
-                    let target_day = ev.start_date.day();
-                    for m in 1..=12u32 {
-                        if let Some(d) = NaiveDate::from_ymd_opt(eff_year, m, target_day)
-                            && d >= start && d <= dec31 {
-                                let idx = (d - jan1).num_days() as usize;
-                                cells[idx].event_count += 1;
-                                push_dot(&mut cells[idx].dots, dot_color);
-                            }
-                    }
-                }
-                crate::model::Recurrence::None => {}
             }
             continue;
         }

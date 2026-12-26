@@ -488,6 +488,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         };
         let env = build_backup_envelope(&[ev], &[], &AppPrefs::default(), "TestPC").unwrap();
         serialize_backup_envelope(&env).unwrap()

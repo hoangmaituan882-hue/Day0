@@ -8,6 +8,8 @@ import 'package:day0_mobile/services/updater_service.dart';
 import 'package:day0_mobile/services/weather_service.dart';
 import 'package:day0_mobile/sheets/composer_sheet.dart';
 import 'package:day0_mobile/sheets/conflict_resolver_subpage.dart';
+import 'package:day0_mobile/sheets/peek_detail_sheet.dart';
+import 'package:day0_mobile/sheets/recurring_scope_sheet.dart';
 import 'package:day0_mobile/sheets/settings_sheet.dart';
 import 'package:day0_mobile/sheets/settings_sync_subpages.dart';
 import 'package:day0_mobile/sheets/st_inspector_sheet.dart';
@@ -22,6 +24,7 @@ import 'package:day0_mobile/views/screen_time_view.dart';
 import 'package:day0_mobile/views/timeline_view.dart';
 import 'package:day0_mobile/views/week_grid_view.dart';
 import 'package:day0_mobile/views/widgets/elastic_slider.dart';
+import 'package:day0_mobile/views/widgets/spatial_morph_stage.dart';
 import 'package:day0_mobile/views/year_view.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -533,6 +536,10 @@ class _OfflineScreenTimeController extends _OfflineTimelineController {
   final Map<String, StDaySummary> mockStSummaries = {};
   Day0Bridge? mockBridge;
   int nlSolveCalls = 0;
+  ({ParsedSchedule spec, List<SlotCandidate> candidates}) Function(
+    String input,
+  )?
+  mockSolveNl;
 
   @override
   Day0Bridge? get bridge => mockBridge;
@@ -601,8 +608,14 @@ class _OfflineScreenTimeController extends _OfflineTimelineController {
     CalendarColor? color,
     NlTargetKind? target,
     bool? allDay,
+    Recurrence? recurrence,
+    RecurrenceRule? recurrenceRule,
+    bool hasRecurrenceRuleOverride = false,
   }) {
     nlSolveCalls++;
+    if (mockSolveNl != null) {
+      return mockSolveNl!(input);
+    }
     final tomorrow = DateTime(today.year, today.month, today.day + 1);
     return (
       spec: ParsedSchedule(
@@ -5124,4 +5137,1850 @@ void main() {
       expect(dateOnly(savedDistant.endDate), distantDate);
     },
   );
+
+  // ───────────────────────── M3: Recurrence Evaluation, Wire Parity & Controller ─────────────────────────
+
+  test(
+    'CalendarEvent.matchesOccurrence mirrors Rust recurrence rules, clamping, Count before exdates, and wire JSON parity',
+    () {
+      CalendarEvent mkRec(
+        String id,
+        DateTime start,
+        Recurrence rec, {
+        RecurrenceRule? rule,
+      }) => CalendarEvent(
+        id: id,
+        title: id,
+        startDate: start,
+        endDate: start,
+        startMin: 9 * 60,
+        endMin: 10 * 60,
+        color: CalendarColor.sky,
+        recurrence: rec,
+        recurrenceRule: rule?.normalized(),
+      );
+
+      // 1. Smart end-of-month clamping (2026-01-31 -> Feb 28, Apr 30, 2028 Feb 29)
+      final m31 = mkRec('m31', DateTime(2026, 1, 31), Recurrence.monthly);
+      expect(m31.matchesOccurrence(DateTime(2026, 1, 31)), isTrue);
+      expect(m31.matchesOccurrence(DateTime(2026, 2, 28)), isTrue);
+      expect(m31.matchesOccurrence(DateTime(2026, 2, 27)), isFalse);
+      expect(m31.matchesOccurrence(DateTime(2026, 3, 31)), isTrue);
+      expect(m31.matchesOccurrence(DateTime(2026, 4, 30)), isTrue);
+      expect(m31.matchesOccurrence(DateTime(2028, 2, 29)), isTrue);
+      expect(m31.matchesOccurrence(DateTime(2028, 2, 28)), isFalse);
+
+      // 2. Yearly leap day clamping (2024-02-29 -> 2025/2026 Feb 28, 2028 Feb 29)
+      final leap = mkRec('leap', DateTime(2024, 2, 29), Recurrence.yearly);
+      expect(leap.matchesOccurrence(DateTime(2024, 2, 29)), isTrue);
+      expect(leap.matchesOccurrence(DateTime(2025, 2, 28)), isTrue);
+      expect(leap.matchesOccurrence(DateTime(2026, 2, 28)), isTrue);
+      expect(leap.matchesOccurrence(DateTime(2028, 2, 29)), isTrue);
+      expect(leap.matchesOccurrence(DateTime(2028, 2, 28)), isFalse);
+
+      // 3. Weekly interval = 2 + multi-weekday (Tue + Thu) with mid-week origin
+      final biweekTuTh = mkRec(
+        'wk-tuth',
+        DateTime(2026, 1, 7), // Wed -> Thu Jan 8 is idx 0, then 2 weeks later Tue/Thu
+        Recurrence.weekly,
+        rule: const RecurrenceRule(
+          interval: 2,
+          byWeekdays: (1 << 1) | (1 << 3),
+          end: RecurrenceEnd.count(5),
+          exdates: ['2026-01-20'],
+        ),
+      );
+      expect(biweekTuTh.matchesOccurrence(DateTime(2026, 1, 7)), isFalse);
+      expect(biweekTuTh.matchesOccurrence(DateTime(2026, 1, 8)), isTrue); // idx 0
+      expect(biweekTuTh.matchesOccurrence(DateTime(2026, 1, 13)), isFalse); // off week
+      expect(biweekTuTh.matchesOccurrence(DateTime(2026, 1, 20)), isFalse); // idx 1 exdate!
+      expect(biweekTuTh.matchesOccurrence(DateTime(2026, 1, 22)), isTrue); // idx 2
+      expect(biweekTuTh.matchesOccurrence(DateTime(2026, 2, 3)), isTrue); // idx 3
+      expect(biweekTuTh.matchesOccurrence(DateTime(2026, 2, 5)), isTrue); // idx 4
+      expect(biweekTuTh.matchesOccurrence(DateTime(2026, 2, 17)), isFalse); // idx 5 >= count(5)
+
+      // 4. Monthly NthWeekday (last Friday: nth = -1, weekday = 4) + Until
+      final lastFri = mkRec(
+        'last-fri',
+        DateTime(2026, 1, 1),
+        Recurrence.monthly,
+        rule: RecurrenceRule(
+          interval: 2,
+          monthlyMode: const MonthlyRuleMode.nthWeekday(nth: -1, weekday: 4),
+          end: RecurrenceEnd.until(DateTime(2026, 5, 31)),
+        ),
+      );
+      expect(lastFri.matchesOccurrence(DateTime(2026, 1, 30)), isTrue);
+      expect(lastFri.matchesOccurrence(DateTime(2026, 2, 27)), isFalse); // interval = 2
+      expect(lastFri.matchesOccurrence(DateTime(2026, 3, 27)), isTrue);
+      expect(lastFri.matchesOccurrence(DateTime(2026, 5, 29)), isTrue);
+      expect(lastFri.matchesOccurrence(DateTime(2026, 7, 31)), isFalse); // past until
+
+      // 5. RFC 5545 Count evaluated BEFORE exdates subtraction
+      final dailyCnt = mkRec(
+        'daily-cnt',
+        DateTime(2026, 1, 1),
+        Recurrence.daily,
+        rule: const RecurrenceRule(
+          interval: 3,
+          end: RecurrenceEnd.count(4),
+          exdates: ['2026-01-04'],
+        ),
+      );
+      expect(dailyCnt.matchesOccurrence(DateTime(2026, 1, 1)), isTrue); // idx 0
+      expect(dailyCnt.matchesOccurrence(DateTime(2026, 1, 4)), isFalse); // idx 1 exdate
+      expect(dailyCnt.matchesOccurrence(DateTime(2026, 1, 7)), isTrue); // idx 2
+      expect(dailyCnt.matchesOccurrence(DateTime(2026, 1, 10)), isTrue); // idx 3
+      expect(dailyCnt.matchesOccurrence(DateTime(2026, 1, 13)), isFalse); // idx 4 >= 4!
+
+      // 6. Wire JSON omission (zero v1 fingerprint churn) & round-trip + summary (zero middots)
+      final plainJson = m31.toJson();
+      expect(plainJson.containsKey('recurrence_rule'), isFalse);
+      expect(plainJson.containsKey('recurrence_parent_id'), isFalse);
+      expect(plainJson.containsKey('original_start_date'), isFalse);
+
+      final rt = CalendarEvent.fromJson(biweekTuTh.toJson());
+      expect(rt.recurrence, Recurrence.weekly);
+      expect(rt.recurrenceRule, biweekTuTh.recurrenceRule);
+      final zhSum = biweekTuTh.recurrenceSummary(AppLang.zh);
+      final jaSum = biweekTuTh.recurrenceSummary(AppLang.ja);
+      expect(zhSum, '每 2 周 周二、周四，共 5 次');
+      expect(jaSum, '2週間ごと 火、木、計5回');
+      expect(zhSum.contains(' · '), isFalse);
+      expect(jaSum.contains(' · '), isFalse);
+      expect(
+        lastFri.recurrenceSummary(AppLang.zh),
+        '每 2 个月最后一个周五，至 2026/5/31',
+      );
+      expect(
+        lastFri.recurrenceSummary(AppLang.ja),
+        '2か月ごと最終金曜、2026/5/31まで',
+      );
+
+      // 7. Offline controller mutateRecurringEvent across update/delete/resetException
+      final ctrl = Day0Controller();
+      final series = mkRec(
+        'm1',
+        DateTime(2026, 12, 1),
+        Recurrence.daily,
+        rule: const RecurrenceRule(end: RecurrenceEnd.count(5)),
+      );
+      ctrl.upsertEvent(series);
+
+      // Update + This creates standalone exception & adds exdate
+      final exId = ctrl.mutateRecurringEvent(
+        masterId: 'm1',
+        occurrenceDate: DateTime(2026, 12, 2),
+        scope: RecurringScope.thisOnly,
+        op: RecurringMutationOp.update,
+        event: series.copyWith(
+          title: '单次修改会议',
+          startDate: DateTime(2026, 12, 2),
+          endDate: DateTime(2026, 12, 2),
+        ),
+      );
+      expect(exId, isNotNull);
+      final exEv = ctrl.events.firstWhere((e) => e.id == exId);
+      expect(exEv.isRecurringException, isTrue);
+      expect(exEv.recurrenceParentId, 'm1');
+      expect(exEv.originalStartDate, '2026-12-02');
+      final mAfterThis = ctrl.events.firstWhere((e) => e.id == 'm1');
+      expect(mAfterThis.matchesOccurrence(DateTime(2026, 12, 2)), isFalse);
+
+      // ResetException deletes exception & restores parent occurrence
+      ctrl.mutateRecurringEvent(
+        masterId: exId!,
+        occurrenceDate: DateTime(2026, 12, 2),
+        op: RecurringMutationOp.resetException,
+      );
+      expect(ctrl.events.any((e) => e.id == exId), isFalse);
+      expect(
+        ctrl.events
+            .firstWhere((e) => e.id == 'm1')
+            .matchesOccurrence(DateTime(2026, 12, 2)),
+        isTrue,
+      );
+
+      // Update + Following splits Count(5) into Until(Dec 2) + new Count(3)
+      final folId = ctrl.mutateRecurringEvent(
+        masterId: 'm1',
+        occurrenceDate: DateTime(2026, 12, 3),
+        scope: RecurringScope.following,
+        op: RecurringMutationOp.update,
+        event: series.copyWith(
+          title: '后半段系列',
+          startDate: DateTime(2026, 12, 3),
+          endDate: DateTime(2026, 12, 3),
+        ),
+      );
+      expect(folId, isNotNull);
+      final oldSeries = ctrl.events.firstWhere((e) => e.id == 'm1');
+      final newSeries = ctrl.events.firstWhere((e) => e.id == folId);
+      expect(oldSeries.recurrenceRule?.end, RecurrenceEnd.until(DateTime(2026, 12, 2)));
+      expect(newSeries.recurrenceRule?.end, const RecurrenceEnd.count(3));
+      expect(newSeries.matchesOccurrence(DateTime(2026, 12, 5)), isTrue);
+      expect(newSeries.matchesOccurrence(DateTime(2026, 12, 6)), isFalse);
+      ctrl.dispose();
+    },
+  );
+
+  testWidgets(
+    'showRecurringScopeSheet shows 2 options on first occurrence vs 3 on middle occurrence with zero overflow at 360x640 x 1.3x',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(360, 640));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final overflowErrors = <FlutterErrorDetails>[];
+      final prevOnError = FlutterError.onError;
+      FlutterError.onError = (details) {
+        if (details.exceptionAsString().contains('overflowed')) {
+          overflowErrors.add(details);
+        } else {
+          prevOnError?.call(details);
+        }
+      };
+      addTearDown(() => FlutterError.onError = prevOnError);
+
+      for (final lang in AppLang.values) {
+        for (final dark in [false, true]) {
+          final pal = Day0Palette.forTheme(dark, Day0ColorScheme.day0);
+          final txt = UiText(lang);
+          late BuildContext hostCtx;
+
+          await tester.pumpWidget(
+            MediaQuery(
+              data: const MediaQueryData(
+                size: Size(360, 640),
+                textScaler: TextScaler.linear(1.3),
+              ),
+              child: MaterialApp(
+                home: Scaffold(
+                  body: Builder(
+                    builder: (ctx) {
+                      hostCtx = ctx;
+                      return const SizedBox.shrink();
+                    },
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          // 1. First occurrence edit: 2 options (no following) + cancel
+          final firstFuture = showRecurringScopeSheet(
+            hostCtx,
+            pal: pal,
+            txt: txt,
+            isDelete: false,
+            isFirstOccurrence: true,
+          );
+          await tester.pumpAndSettle();
+          expect(find.text(txt.recurringChangeTitle), findsOneWidget);
+          expect(find.byKey(const ValueKey('recurring-scope-this')), findsOneWidget);
+          expect(find.byKey(const ValueKey('recurring-scope-following')), findsNothing);
+          expect(find.byKey(const ValueKey('recurring-scope-all')), findsOneWidget);
+          expect(find.byKey(const ValueKey('recurring-scope-cancel')), findsOneWidget);
+
+          await tester.tap(find.byKey(const ValueKey('recurring-scope-this')));
+          await tester.pumpAndSettle();
+          expect(await firstFuture, RecurringScope.thisOnly);
+
+          // 2. Middle occurrence delete: 3 options + cancel
+          final midDeleteFuture = showRecurringScopeSheet(
+            hostCtx,
+            pal: pal,
+            txt: txt,
+            isDelete: true,
+            isFirstOccurrence: false,
+          );
+          await tester.pumpAndSettle();
+          expect(find.text(txt.recurringDeleteTitle), findsOneWidget);
+          expect(find.byKey(const ValueKey('recurring-scope-this')), findsOneWidget);
+          expect(find.byKey(const ValueKey('recurring-scope-following')), findsOneWidget);
+          expect(find.byKey(const ValueKey('recurring-scope-all')), findsOneWidget);
+          expect(find.byKey(const ValueKey('recurring-scope-cancel')), findsOneWidget);
+
+          await tester.tap(find.byKey(const ValueKey('recurring-scope-following')));
+          await tester.pumpAndSettle();
+          expect(await midDeleteFuture, RecurringScope.following);
+
+          // 3. Cancel returns null
+          final cancelFuture = showRecurringScopeSheet(
+            hostCtx,
+            pal: pal,
+            txt: txt,
+            isDelete: false,
+            isFirstOccurrence: false,
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const ValueKey('recurring-scope-cancel')));
+          await tester.pumpAndSettle();
+          expect(await cancelFuture, isNull);
+        }
+      }
+
+      expect(overflowErrors, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'ComposerSheet embedded recurrence subpage (presets + custom controls + scope sheet on edit) has zero nested routes and zero overflow at 360x640 x 1.3x',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(360, 640));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final overflowErrors = <FlutterErrorDetails>[];
+      final prevOnError = FlutterError.onError;
+      FlutterError.onError = (details) {
+        if (details.exceptionAsString().contains('overflowed')) {
+          overflowErrors.add(details);
+        } else {
+          prevOnError?.call(details);
+        }
+      };
+      addTearDown(() => FlutterError.onError = prevOnError);
+
+      final anchorDay = DateTime(2026, 12, 19); // 3rd Saturday of Dec 2026
+
+      for (final lang in AppLang.values) {
+        for (final dark in [false, true]) {
+          final ctrl = Day0Controller()
+            ..initialized = true
+            ..today = anchorDay
+            ..selectedDate = anchorDay
+            ..prefs = AppPrefs(lang: lang, darkMode: dark);
+          addTearDown(ctrl.dispose);
+
+          final pal = Day0Palette.forTheme(dark, Day0ColorScheme.day0);
+          final txt = UiText(lang);
+          var pushedRouteCount = 0;
+          final observer = _RouteCountObserver(onPush: () => pushedRouteCount++);
+          late BuildContext hostCtx;
+
+          await tester.pumpWidget(
+            MediaQuery(
+              data: const MediaQueryData(
+                size: Size(360, 640),
+                textScaler: TextScaler.linear(1.3),
+              ),
+              child: MaterialApp(
+                navigatorObservers: [observer],
+                home: Scaffold(
+                  body: Builder(
+                    builder: (ctx) {
+                      hostCtx = ctx;
+                      return const SizedBox.shrink();
+                    },
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          pushedRouteCount = 0;
+
+          showModalBottomSheet<void>(
+            context: hostCtx,
+            isScrollControlled: true,
+            backgroundColor: Colors.transparent,
+            builder: (_) => Day0ComposerSheet(
+              controller: ctrl,
+              pal: pal,
+              txt: txt,
+              initialDate: anchorDay,
+              initialStartMin: 10 * 60,
+              initialEndMin: 11 * 60,
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(pushedRouteCount, 1); // Only the single Composer bottom sheet!
+
+          // Open embedded recurrence subpage -> MUST NOT push another modal route!
+          final recRow = find.byKey(const ValueKey('composer-rec-row'));
+          await tester.ensureVisible(recRow);
+          await tester.pumpAndSettle();
+          await tester.tap(recRow);
+          await tester.pumpAndSettle();
+          expect(pushedRouteCount, 1);
+          expect(find.byKey(const ValueKey('composer-rec-back')), findsOneWidget);
+
+          // Select quick preset "每两周" / "隔週" -> returns smoothly to main page
+          await tester.tap(find.byKey(const ValueKey('composer-rec-preset-biweekly')));
+          await tester.pumpAndSettle();
+          expect(find.byKey(const ValueKey('composer-page-main')), findsOneWidget);
+          expect(
+            find.text(lang == AppLang.zh ? '每 2 周' : '2週間ごと'),
+            findsOneWidget,
+          );
+
+          // Re-open recurrence subpage -> expand Custom controls
+          await tester.ensureVisible(find.byKey(const ValueKey('composer-rec-row')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const ValueKey('composer-rec-row')));
+          await tester.pumpAndSettle();
+          final customBtn = find.byKey(const ValueKey('composer-rec-preset-custom'));
+          await tester.ensureVisible(customBtn);
+          await tester.pumpAndSettle();
+          await tester.tap(customBtn);
+          await tester.pumpAndSettle();
+          expect(find.byKey(const ValueKey('composer-rec-custom-card')), findsOneWidget);
+
+          // Exercise Weekly: add Tuesday (bit 1), increment interval (2 -> 3), pick Count end
+          final wdTue = find.byKey(const ValueKey('composer-rec-wd-1'));
+          await tester.ensureVisible(wdTue);
+          await tester.pumpAndSettle();
+          await tester.tap(wdTue);
+          await tester.pumpAndSettle();
+
+          final incInterval = find.byKey(const ValueKey('composer-rec-interval-inc'));
+          await tester.ensureVisible(incInterval);
+          await tester.pumpAndSettle();
+          await tester.tap(incInterval);
+          await tester.pumpAndSettle();
+
+          // Switch End to Count (index 2) and decrement once (10 -> 9)
+          final endCountTxt = find.descendant(
+            of: find.byKey(const ValueKey('composer-rec-end-seg')),
+            matching: find.text(txt.repeatEndCount),
+          );
+          await tester.ensureVisible(endCountTxt);
+          await tester.pumpAndSettle();
+          await tester.tap(endCountTxt);
+          await tester.pumpAndSettle();
+          await tester.ensureVisible(find.byKey(const ValueKey('composer-rec-count-dec')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const ValueKey('composer-rec-count-dec')));
+          await tester.pumpAndSettle();
+
+          // Verify live summary has zero middots
+          final liveText = tester.widget<Text>(
+            find.byKey(const ValueKey('composer-rec-live-summary')),
+          );
+          expect(liveText.data!.contains(' · '), isFalse);
+
+          // Switch Frequency to Monthly and exercise 2-option radio + Until end (zero overflow)
+          final freqMonth = find.descendant(
+            of: find.byKey(const ValueKey('composer-rec-freq')),
+            matching: find.text(txt.repeatUnitMonth),
+          );
+          await tester.ensureVisible(freqMonth);
+          await tester.pumpAndSettle();
+          await tester.tap(freqMonth);
+          await tester.pumpAndSettle();
+          await tester.ensureVisible(find.byKey(const ValueKey('composer-rec-monthly-nth')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const ValueKey('composer-rec-monthly-nth')));
+          await tester.pumpAndSettle();
+
+          final endDateTxt = find.descendant(
+            of: find.byKey(const ValueKey('composer-rec-end-seg')),
+            matching: find.text(txt.repeatEndDate),
+          );
+          await tester.ensureVisible(endDateTxt);
+          await tester.pumpAndSettle();
+          await tester.tap(endDateTxt);
+          await tester.pumpAndSettle();
+
+          // Tap Done in pinned subpage header (zero nested modal routes!)
+          await tester.tap(find.byKey(const ValueKey('composer-rec-done')));
+          await tester.pumpAndSettle();
+          expect(pushedRouteCount, 1);
+          expect(find.byKey(const ValueKey('composer-page-main')), findsOneWidget);
+
+          // Save the newly created custom recurring event
+          await tester.tap(find.byKey(const ValueKey('composer-submit-btn')));
+          await tester.pumpAndSettle();
+          expect(ctrl.events.length, 1);
+          final created = ctrl.events.first;
+          expect(created.recurrence, Recurrence.monthly);
+          expect(created.recurrenceRule?.interval, 3);
+          expect(created.recurrenceRule?.monthlyMode.isNthWeekday, isTrue);
+          expect(created.recurrenceRule?.end.isUntil, isTrue);
+        }
+      }
+
+      // Verify editing a recurring master occurrenceDate triggers scope sheet & standalone exception shows reset row
+      final ctrl = Day0Controller()
+        ..initialized = true
+        ..today = DateTime(2026, 12, 1)
+        ..selectedDate = DateTime(2026, 12, 1);
+      addTearDown(ctrl.dispose);
+
+      final master = CalendarEvent(
+        id: 'm-edit',
+        title: '每日站会',
+        startDate: DateTime(2026, 12, 1),
+        endDate: DateTime(2026, 12, 1),
+        startMin: 9 * 60,
+        endMin: 9 * 60 + 30,
+        recurrence: Recurrence.daily,
+      );
+      ctrl.upsertEvent(master);
+
+      final pal = Day0Palette.forTheme(false, Day0ColorScheme.day0);
+      final txt = const UiText(AppLang.zh);
+      late BuildContext hostCtx;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) {
+                hostCtx = ctx;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open Composer editing Dec 3 occurrence -> should initialize to 12月3日 & trigger 3-option scope sheet
+      showModalBottomSheet<void>(
+        context: hostCtx,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (_) => Day0ComposerSheet(
+          controller: ctrl,
+          pal: pal,
+          txt: txt,
+          editing: master,
+          occurrenceDate: DateTime(2026, 12, 3),
+          initialDate: DateTime(2026, 12, 3),
+          initialStartMin: master.startMin,
+          initialEndMin: master.endMin,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('12月3日'), findsAtLeastNWidgets(1));
+
+      await tester.tap(find.byKey(const ValueKey('composer-submit-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('recurring-scope-following')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('recurring-scope-this')));
+      await tester.pumpAndSettle();
+
+      // Exception created! Verify Composer on standalone exception shows reset row & bypasses scope sheet on save.
+      final ex = ctrl.events.firstWhere((e) => e.isRecurringException);
+      showModalBottomSheet<void>(
+        context: hostCtx,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (_) => Day0ComposerSheet(
+          controller: ctrl,
+          pal: pal,
+          txt: txt,
+          editing: ex,
+          occurrenceDate: DateTime(2026, 12, 3),
+          initialDate: DateTime(2026, 12, 3),
+          initialStartMin: ex.startMin,
+          initialEndMin: ex.endMin,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('composer-reset-exception-row')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('composer-submit-btn')));
+      await tester.pumpAndSettle();
+      // Scope sheet was bypassed and Composer dismissed cleanly
+      expect(find.byKey(const ValueKey('recurring-scope-this')), findsNothing);
+      expect(find.byType(Day0ComposerSheet), findsNothing);
+
+      // PeekDetailSheet on recurring master: toggling striped opens scope sheet; Cancel leaves event unchanged
+      final currentMaster = ctrl.events.firstWhere((e) => e.id == 'm-edit');
+      ctrl.openPeek(currentMaster, DateTime(2026, 12, 4), expanded: true);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimatedBuilder(
+              animation: ctrl,
+              builder: (_, _) => Day0PeekDetailSheet(
+                controller: ctrl,
+                pal: pal,
+                txt: txt,
+                onEdit: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(txt.striped));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('recurring-scope-following')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('recurring-scope-cancel')));
+      await tester.pumpAndSettle();
+      expect(
+        ctrl.events.firstWhere((e) => e.id == 'm-edit').striped,
+        isFalse,
+      );
+
+      // PeekDetailSheet on exception -> reset action restores parent occurrence!
+      ctrl.openPeek(ex, DateTime(2026, 12, 3), expanded: true);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('peek-reset-exception')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('peek-reset-exception')));
+      await tester.pumpAndSettle();
+      expect(ctrl.events.any((e) => e.isRecurringException), isFalse);
+      expect(
+        ctrl.events
+            .firstWhere((e) => e.id == 'm-edit')
+            .matchesOccurrence(DateTime(2026, 12, 3)),
+        isTrue,
+      );
+
+      expect(overflowErrors, isEmpty);
+    },
+  );
+
+  test(
+    'computeMonthFocalRect, projectMorphTarget, and morphSmoothstep handle day/week, Mon/Sun, split/full, and edge bounds',
+    () {
+      // 1. morphSmoothstep sanity
+      expect(morphSmoothstep(0.15, 0.80, 0.0), 0.0);
+      expect(morphSmoothstep(0.15, 0.80, 0.15), 0.0);
+      expect(morphSmoothstep(0.15, 0.80, 0.80), 1.0);
+      expect(morphSmoothstep(0.15, 0.80, 1.0), 1.0);
+      expect(morphSmoothstep(0.15, 0.80, 0.475), closeTo(0.5, 1e-6));
+
+      // 2. projectMorphTarget Apple momentum projection (t + v * 0.14 >= 0.5)
+      expect(projectMorphTarget(0.35, 1.5), 1.0); // 0.35 + 0.21 = 0.56 -> Month
+      expect(projectMorphTarget(0.35, 0.0), 0.0); // 0.35 -> Timeline
+      expect(projectMorphTarget(0.62, -1.2), 0.0); // 0.62 - 0.168 = 0.452 -> Timeline
+      expect(projectMorphTarget(0.62, 0.0), 1.0); // 0.62 -> Month
+
+      // 3. computeMonthFocalRect: Dec 2026 (Dec 1 is Tuesday -> Mon-start col=1, Sun-start col=2)
+      final visMonth = DateTime(2026, 12, 1);
+      final dec1 = DateTime(2026, 12, 1);
+      final dec15 = DateTime(2026, 12, 15); // Tuesday, row 2
+      const stage = Size(390.0, 700.0);
+
+      // Full grid, Monday start, 1-day cell vs 3-day/7-day full week row
+      final mon1dFull = computeMonthFocalRect(
+        focalDate: dec1,
+        visibleMonth: visMonth,
+        weekStart: DateTime.monday,
+        stageSize: stage,
+        weekdayHeaderHeight: 24.0,
+        daysCount: 1,
+        splitMode: false,
+      );
+      final mon3dFull = computeMonthFocalRect(
+        focalDate: dec1,
+        visibleMonth: visMonth,
+        weekStart: DateTime.monday,
+        stageSize: stage,
+        weekdayHeaderHeight: 24.0,
+        daysCount: 3,
+        splitMode: false,
+      );
+      final mon7dFull = computeMonthFocalRect(
+        focalDate: dec1,
+        visibleMonth: visMonth,
+        weekStart: DateTime.monday,
+        stageSize: stage,
+        weekdayHeaderHeight: 24.0,
+        daysCount: 7,
+        splitMode: false,
+      );
+      // Dec 2026 with Monday start has lead=1 + 31 days = 32 -> 5 weeks
+      final expectedFullRowH = (700.0 - 24.0) / 5.0;
+      expect(mon1dFull.top, closeTo(24.0, 1e-4));
+      expect(mon1dFull.height, closeTo(expectedFullRowH, 1e-4));
+      expect(mon1dFull.width, closeTo(390.0 / 7.0, 1e-4));
+      expect(mon1dFull.left, closeTo(390.0 / 7.0, 1e-4)); // col 1 (Tue)
+      expect(mon3dFull.left, closeTo(0.0, 1e-4));
+      expect(mon3dFull.width, closeTo(390.0, 1e-4));
+      expect(mon3dFull.top, closeTo(mon1dFull.top, 1e-4));
+      expect(mon7dFull, mon3dFull);
+
+      // Sunday start (both 7 and 0): Dec 1 (Tue) shifts from col 1 to col 2
+      final sun7 = computeMonthFocalRect(
+        focalDate: dec1,
+        visibleMonth: visMonth,
+        weekStart: DateTime.sunday,
+        stageSize: stage,
+        weekdayHeaderHeight: 24.0,
+        daysCount: 1,
+        splitMode: false,
+      );
+      final sun0 = computeMonthFocalRect(
+        focalDate: dec1,
+        visibleMonth: visMonth,
+        weekStart: 0,
+        stageSize: stage,
+        weekdayHeaderHeight: 24.0,
+        daysCount: 1,
+        splitMode: false,
+      );
+      expect(sun7, sun0);
+      expect(sun7.left, closeTo((390.0 / 7.0) * 2.0, 1e-4));
+
+      // Split mode: top 6 rows × 44px = 264px with 12px horizontal padding
+      final split1d = computeMonthFocalRect(
+        focalDate: dec15,
+        visibleMonth: visMonth,
+        weekStart: DateTime.monday,
+        stageSize: stage,
+        weekdayHeaderHeight: 27.0,
+        daysCount: 1,
+        splitMode: true,
+      );
+      final split7d = computeMonthFocalRect(
+        focalDate: dec15,
+        visibleMonth: visMonth,
+        weekStart: DateTime.monday,
+        stageSize: stage,
+        weekdayHeaderHeight: 27.0,
+        daysCount: 7,
+        splitMode: true,
+      );
+      expect(split1d.height, closeTo(44.0, 1e-4));
+      expect(split1d.top, closeTo(27.0 + 2 * 44.0, 1e-4));
+      expect(split1d.width, closeTo((390.0 - 24.0) / 7.0, 1e-4));
+      expect(split1d.bottom, lessThan(stage.height * 0.5));
+      expect(split7d.left, closeTo(12.0, 1e-4));
+      expect(split7d.width, closeTo(390.0 - 24.0, 1e-4));
+
+      // Out-of-grid focalDate falls back safely to center cell; tiny/zero stage stays finite
+      final fallback = computeMonthFocalRect(
+        focalDate: DateTime(2030, 5, 10),
+        visibleMonth: visMonth,
+        weekStart: DateTime.monday,
+        stageSize: stage,
+        weekdayHeaderHeight: 24.0,
+        daysCount: 1,
+        splitMode: false,
+      );
+      expect(fallback.width, greaterThan(0));
+      expect(fallback.height, greaterThan(0));
+      expect(fallback.center.dx, closeTo(stage.width / 2.0, 1e-3));
+
+      final tiny = computeMonthFocalRect(
+        focalDate: dec1,
+        visibleMonth: visMonth,
+        weekStart: DateTime.monday,
+        stageSize: Size.zero,
+        weekdayHeaderHeight: 24.0,
+        daysCount: 1,
+        splitMode: true,
+      );
+      expect(tiny.left.isFinite && tiny.top.isFinite, isTrue);
+      expect(tiny.width, greaterThan(0));
+      expect(tiny.height, greaterThan(0));
+    },
+  );
+
+  testWidgets(
+    'Day0SpatialMorphStage mounts single view at rest, dual-mounts without inner rebuilds on progress, interrupts mid-flight without jump, handles gesture commit/cancel, and honors disableAnimations',
+    (tester) async {
+      final anchor = DateTime(2026, 12, 15);
+      final morphCtrl = Day0SpatialMorphController(
+        initialIsMonth: false,
+        initialFocalDate: anchor,
+        initialFocalDaysCount: 1,
+        initialSplitMode: true,
+      );
+      addTearDown(morphCtrl.dispose);
+
+      var isMonth = false;
+      var timelineBuilds = 0;
+      var monthBuilds = 0;
+      late StateSetter hostSetState;
+
+      Widget buildHost({bool disableAnimations = false}) {
+        return MediaQuery(
+          data: MediaQueryData(
+            size: const Size(390, 760),
+            disableAnimations: disableAnimations,
+          ),
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: StatefulBuilder(
+              builder: (context, setState) {
+                hostSetState = setState;
+                return SizedBox(
+                  width: 390,
+                  height: 760,
+                  child: Day0SpatialMorphStage(
+                    controller: morphCtrl,
+                    isMonthAtRest: isMonth,
+                    visibleMonth: DateTime(2026, 12, 1),
+                    weekStart: DateTime.monday,
+                    splitMode: true,
+                    pal: Day0Palette.forMode(false),
+                    timelineBuilder: (_) {
+                      timelineBuilds++;
+                      return const ColoredBox(
+                        key: ValueKey('stub-timeline'),
+                        color: Color(0xFFFFFFFF),
+                      );
+                    },
+                    monthBuilder: (_) {
+                      monthBuilds++;
+                      return const ColoredBox(
+                        key: ValueKey('stub-month'),
+                        color: Color(0xFFF5F6F8),
+                      );
+                    },
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+      }
+
+      // 1. At rest: ONLY Timeline is mounted (zero dual-mount overhead)
+      await tester.pumpWidget(buildHost());
+      expect(find.byKey(const ValueKey('stub-timeline')), findsOneWidget);
+      expect(find.byKey(const ValueKey('stub-month')), findsNothing);
+      expect(morphCtrl.active.value, isFalse);
+
+      // 2. Trigger animateTo(1.0): dual-mounts during flight, settles to single Month + pulse
+      var sawPulse = false;
+      void pulseSpy() {
+        if (morphCtrl.focalPulseDate.value != null &&
+            morphCtrl.focalPulseProgress.value > 0.05) {
+          sawPulse = true;
+        }
+      }
+
+      morphCtrl.focalPulseProgress.addListener(pulseSpy);
+      addTearDown(() => morphCtrl.focalPulseProgress.removeListener(pulseSpy));
+
+      morphCtrl.animateTo(
+        1.0,
+        focalDate: anchor,
+        daysCount: 1,
+        reduceMotion: false,
+        onCommit: () => hostSetState(() => isMonth = true),
+      );
+      await tester.pump();
+      expect(morphCtrl.active.value, isTrue);
+      expect(find.byKey(const ValueKey('stub-timeline')), findsOneWidget);
+      expect(find.byKey(const ValueKey('stub-month')), findsOneWidget);
+
+      await tester.pumpAndSettle();
+      expect(morphCtrl.active.value, isFalse);
+      expect(morphCtrl.progress.value, closeTo(1.0, 1e-4));
+      expect(find.byKey(const ValueKey('stub-month')), findsOneWidget);
+      expect(find.byKey(const ValueKey('stub-timeline')), findsNothing);
+      expect(sawPulse, isTrue);
+      expect(morphCtrl.focalPulseProgress.value, 0.0);
+      expect(morphCtrl.focalPulseDate.value, isNull);
+
+      // 3. Interrupt mid-flight (~0.35 from Timeline -> Month): reverses continuously from live t
+      morphCtrl.animateTo(
+        0.0,
+        focalDate: anchor,
+        daysCount: 1,
+        reduceMotion: false,
+        onCommit: () => hostSetState(() => isMonth = false),
+      );
+      await tester.pumpAndSettle();
+
+      morphCtrl.animateTo(
+        1.0,
+        focalDate: anchor,
+        daysCount: 1,
+        reduceMotion: false,
+        onCommit: () => hostSetState(() => isMonth = true),
+      );
+      await tester.pump();
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        if (morphCtrl.progress.value >= 0.30) break;
+      }
+      final liveT = morphCtrl.progress.value;
+      expect(liveT, inInclusiveRange(0.25, 0.75));
+
+      morphCtrl.animateTo(
+        0.0,
+        focalDate: anchor,
+        daysCount: 1,
+        reduceMotion: false,
+        onCommit: () => hostSetState(() => isMonth = false),
+      );
+      // Immediately after interrupt: zero discontinuity!
+      expect(morphCtrl.progress.value, closeTo(liveT, 1e-6));
+      expect(morphCtrl.active.value, isTrue);
+      await tester.pump(const Duration(milliseconds: 16));
+      expect((morphCtrl.progress.value - liveT).abs(), lessThan(0.20));
+
+      await tester.pumpAndSettle();
+      expect(morphCtrl.progress.value, closeTo(0.0, 1e-4));
+      expect(morphCtrl.active.value, isFalse);
+      expect(find.byKey(const ValueKey('stub-timeline')), findsOneWidget);
+      expect(find.byKey(const ValueKey('stub-month')), findsNothing);
+
+      // 4. Gesture update does NOT rebuild inner Timeline/Month subtrees; commit & cancel work cleanly
+      morphCtrl.beginGesture(initialT: 0.0, focalDate: anchor, daysCount: 1);
+      await tester.pump();
+      final tlBefore = timelineBuilds;
+      final moBefore = monthBuilds;
+      morphCtrl.updateGesture(0.22);
+      await tester.pump();
+      morphCtrl.updateGesture(0.45);
+      await tester.pump();
+      morphCtrl.updateGesture(0.68);
+      await tester.pump();
+      expect(timelineBuilds, tlBefore);
+      expect(monthBuilds, moBefore);
+
+      // Commit via momentum
+      bool? committedToMonth;
+      morphCtrl.updateGesture(0.42);
+      morphCtrl.endGesture(
+        velocity: 1.2, // 0.42 + 0.168 = 0.588 -> commit Month
+        reduceMotion: false,
+        onCommitToMonth: (toMonth) {
+          committedToMonth = toMonth;
+          hostSetState(() => isMonth = toMonth);
+        },
+      );
+      expect(committedToMonth, isTrue);
+      await tester.pumpAndSettle();
+      expect(morphCtrl.progress.value, closeTo(1.0, 1e-4));
+      expect(find.byKey(const ValueKey('stub-month')), findsOneWidget);
+      expect(find.byKey(const ValueKey('stub-timeline')), findsNothing);
+
+      // Cancel gesture back to Month
+      morphCtrl.beginGesture(initialT: 1.0, focalDate: anchor, daysCount: 1);
+      await tester.pump();
+      morphCtrl.updateGesture(0.75);
+      await tester.pump();
+      morphCtrl.endGesture(
+        velocity: 0.0,
+        reduceMotion: false,
+        onCommitToMonth: (toMonth) {
+          committedToMonth = toMonth;
+          hostSetState(() => isMonth = toMonth);
+        },
+      );
+      expect(committedToMonth, isTrue);
+      await tester.pumpAndSettle();
+      expect(morphCtrl.progress.value, closeTo(1.0, 1e-4));
+      expect(morphCtrl.active.value, isFalse);
+
+      // 5. Reduced motion (disableAnimations: true): pure 160ms crossfade, zero BackdropFilter, no pulse
+      await tester.pumpWidget(buildHost(disableAnimations: true));
+      await tester.pump();
+      sawPulse = false;
+      morphCtrl.animateTo(
+        0.0,
+        focalDate: anchor,
+        daysCount: 1,
+        reduceMotion: true,
+        onCommit: () => hostSetState(() => isMonth = false),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(morphCtrl.active.value, isTrue);
+      expect(morphCtrl.progress.value, closeTo(0.5, 0.12));
+      expect(find.byType(BackdropFilter), findsNothing);
+      await tester.pumpAndSettle();
+      expect(morphCtrl.active.value, isFalse);
+      expect(morphCtrl.progress.value, closeTo(0.0, 1e-4));
+      expect(sawPulse, isFalse);
+      expect(find.byKey(const ValueKey('stub-timeline')), findsOneWidget);
+      expect(find.byKey(const ValueKey('stub-month')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Day0SpatialMorphStage mid-morph (t = 0.45) renders real Timeline + Month with zero RenderFlex overflow at 360x640 x 1.3x across Light & Dark',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(360, 640));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final overflowErrors = <FlutterErrorDetails>[];
+      final prevOnError = FlutterError.onError;
+      FlutterError.onError = (details) {
+        if (details.exceptionAsString().contains('overflowed')) {
+          overflowErrors.add(details);
+        } else {
+          prevOnError?.call(details);
+        }
+      };
+      addTearDown(() => FlutterError.onError = prevOnError);
+
+      final anchor = DateTime(2026, 12, 15);
+      for (final dark in [false, true]) {
+        for (final splitMode in [true, false]) {
+          final ctrl = _OfflineTimelineController()
+            ..initialized = true
+            ..today = anchor
+            ..selectedDate = anchor
+            ..focusedMonth = DateTime(2026, 12, 1)
+            ..timelineDays = splitMode ? 1 : 7
+            ..mobileUiState = MobileUiState(monthSplitMode: splitMode)
+            ..prefs = AppPrefs(lang: AppLang.zh, darkMode: dark);
+          ctrl.events = [
+            CalendarEvent(
+              id: 'm4-ev1',
+              title: '产品季度评审与空间动画验收',
+              startDate: anchor,
+              endDate: anchor,
+              startMin: 10 * 60,
+              endMin: 11 * 60 + 30,
+              color: CalendarColor.sky,
+            ),
+          ];
+          addTearDown(ctrl.dispose);
+
+          final morphCtrl = Day0SpatialMorphController(
+            initialIsMonth: false,
+            initialFocalDate: anchor,
+            initialFocalDaysCount: ctrl.timelineDays,
+            initialSplitMode: splitMode,
+          );
+          morphCtrl.beginGesture(
+            initialT: 0.0,
+            focalDate: anchor,
+            daysCount: ctrl.timelineDays,
+          );
+          morphCtrl.updateGesture(0.45);
+          addTearDown(morphCtrl.dispose);
+
+          final pal = Day0Palette.forTheme(dark, Day0ColorScheme.day0);
+          const txt = UiText(AppLang.zh);
+
+          await tester.pumpWidget(
+            MediaQuery(
+              data: const MediaQueryData(
+                size: Size(360, 640),
+                textScaler: TextScaler.linear(1.3),
+              ),
+              child: MaterialApp(
+                home: Scaffold(
+                  body: Day0SpatialMorphStage(
+                    controller: morphCtrl,
+                    isMonthAtRest: false,
+                    visibleMonth: ctrl.focusedMonth,
+                    weekStart: DateTime.monday,
+                    splitMode: splitMode,
+                    pal: pal,
+                    timelineBuilder: (_) => Day0TimelineView(
+                      controller: ctrl,
+                      pal: pal,
+                      txt: txt,
+                      onCreateAtSlot: (_, _, _) {},
+                      focalPulseDate: morphCtrl.focalPulseDate,
+                      focalPulseProgress: morphCtrl.focalPulseProgress,
+                    ),
+                    monthBuilder: (_) => Day0MonthView(
+                      controller: ctrl,
+                      pal: pal,
+                      txt: txt,
+                      onZoomOutToYear: () {},
+                      onOpenDayInTimeline: (_) {},
+                      onCreateEvent: (_) {},
+                      onEditEvent: (_) {},
+                      focalPulseDate: morphCtrl.focalPulseDate,
+                      focalPulseProgress: morphCtrl.focalPulseProgress,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(find.byType(Day0TimelineView), findsOneWidget);
+          expect(find.byType(Day0MonthView), findsOneWidget);
+          expect(find.byType(BackdropFilter), findsOneWidget);
+        }
+      }
+
+      expect(overflowErrors, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'Day0MobileApp live two-finger pinch morphs Timeline <-> Month (7d horizontal, 24px vertical, full-grid & split spread) and preserves Month pinch-out to YearView',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final anchor = DateTime(2026, 12, 15);
+      final ctrl = _OfflineTimelineController()
+        ..initialized = true
+        ..today = anchor
+        ..selectedDate = anchor
+        ..focusedMonth = DateTime(2026, 12, 1)
+        ..timelineDays = 7
+        ..timelineHourHeight = 62.0
+        ..viewMode = MobileViewMode.timeline
+        ..mobileUiState = const MobileUiState(monthSplitMode: false);
+      addTearDown(ctrl.dispose);
+
+      await tester.pumpWidget(
+        Day0MobileApp(enableBackgroundServices: false, controller: ctrl),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('view-spatial-pair')), findsOneWidget);
+      expect(find.byType(Day0TimelineView), findsOneWidget);
+      expect(find.byType(Day0MonthView), findsNothing);
+
+      // 1. Path A: Timeline (7 days) horizontal pinch inward -> morphs & commits to Month
+      final p1 = await tester.startGesture(const Offset(70, 380), pointer: 101);
+      final p2 = await tester.startGesture(const Offset(330, 385), pointer: 102);
+      await tester.pump();
+      for (var i = 0; i < 12; i++) {
+        await p1.moveBy(const Offset(10, 0));
+        await p2.moveBy(const Offset(-10, 0));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      // Mid-pinch should have dual-mounted both views via GlobalKey reparenting without dropping pointers!
+      expect(find.byType(Day0TimelineView), findsOneWidget);
+      expect(find.byType(Day0MonthView), findsOneWidget);
+      await p1.up();
+      await p2.up();
+      await tester.pumpAndSettle();
+      expect(ctrl.viewMode, MobileViewMode.split);
+      expect(find.byType(Day0MonthView), findsOneWidget);
+      expect(find.byType(Day0TimelineView), findsNothing);
+
+      // 2. Month Full-Grid two-finger spread -> morphs & commits back to Timeline
+      final p3 = await tester.startGesture(const Offset(165, 290), pointer: 103);
+      final p4 = await tester.startGesture(const Offset(225, 290), pointer: 104);
+      await tester.pump();
+      for (var i = 0; i < 10; i++) {
+        await p3.moveBy(const Offset(-8, 0));
+        await p4.moveBy(const Offset(8, 0));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(find.byType(Day0TimelineView), findsOneWidget);
+      expect(find.byType(Day0MonthView), findsOneWidget);
+      await p3.up();
+      await p4.up();
+      await tester.pumpAndSettle();
+      expect(ctrl.viewMode, MobileViewMode.timeline);
+      expect(find.byType(Day0TimelineView), findsOneWidget);
+      expect(find.byType(Day0MonthView), findsNothing);
+
+      // 3. Path B: Timeline at 24px vertical rubber-band pinch -> morphs & commits to Month
+      ctrl.setTimelineZoom(days: 1, hourHeight: 24.0);
+      await tester.pumpAndSettle();
+      final p5 = await tester.startGesture(const Offset(195, 220), pointer: 105);
+      final p6 = await tester.startGesture(const Offset(195, 560), pointer: 106);
+      await tester.pump();
+      for (var i = 0; i < 14; i++) {
+        await p5.moveBy(const Offset(0, 10));
+        await p6.moveBy(const Offset(0, -10));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(find.byType(Day0MonthView), findsOneWidget);
+      await p5.up();
+      await p6.up();
+      await tester.pumpAndSettle();
+      expect(ctrl.viewMode, MobileViewMode.split);
+
+      // 4. Month Split-Mode two-finger spread -> morphs & commits back to Timeline
+      ctrl.setMonthSplitMode(true);
+      await tester.pumpAndSettle();
+      final p7 = await tester.startGesture(const Offset(165, 210), pointer: 107);
+      final p8 = await tester.startGesture(const Offset(225, 210), pointer: 108);
+      await tester.pump();
+      for (var i = 0; i < 10; i++) {
+        await p7.moveBy(const Offset(-8, 0));
+        await p8.moveBy(const Offset(8, 0));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(find.byType(Day0TimelineView), findsOneWidget);
+      expect(find.byType(Day0MonthView), findsOneWidget);
+      await p7.up();
+      await p8.up();
+      await tester.pumpAndSettle();
+      expect(ctrl.viewMode, MobileViewMode.timeline);
+
+      // 5. Dock tap Timeline -> Month -> Month pinch-out (< 0.82) still opens YearView intact!
+      await tester.tap(find.text('月'));
+      await tester.pump();
+      expect(ctrl.viewMode, MobileViewMode.split);
+      await tester.pumpAndSettle();
+      expect(find.byType(Day0MonthView), findsOneWidget);
+      expect(find.byType(Day0TimelineView), findsNothing);
+
+      final p9 = await tester.startGesture(const Offset(90, 210), pointer: 109);
+      final p10 = await tester.startGesture(const Offset(300, 210), pointer: 110);
+      await tester.pump();
+      await p9.moveBy(const Offset(40, 0));
+      await p10.moveBy(const Offset(-40, 0));
+      await tester.pump();
+      await p9.up();
+      await p10.up();
+      await tester.pumpAndSettle();
+      expect(find.byType(Day0YearView), findsOneWidget);
+    },
+  );
+
+  // ── M5 Mobile Review Regression Tests ──
+
+  testWidgets(
+    'M5-P0: Dragging a daily recurring event horizontally onto an adjacent sibling day renders both blocks with zero duplicate ValueKey crash',
+    (tester) async {
+      final flutterErrors = <FlutterErrorDetails>[];
+      final prevOnError = FlutterError.onError;
+      FlutterError.onError = (details) {
+        flutterErrors.add(details);
+        prevOnError?.call(details);
+      };
+      addTearDown(() => FlutterError.onError = prevOnError);
+
+      await tester.binding.setSurfaceSize(const Size(390, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final dec1 = DateTime(2026, 12, 1);
+      final ctrl = _OfflineTimelineController()
+        ..initialized = true
+        ..today = dec1
+        ..selectedDate = dec1
+        ..focusedMonth = DateTime(2026, 12, 1)
+        ..timelineDays = 3
+        ..timelineHourHeight = 56.0;
+      addTearDown(ctrl.dispose);
+
+      ctrl.upsertEvent(
+        CalendarEvent(
+          id: 'rec-drag-daily',
+          title: '每日同步',
+          startDate: dec1,
+          endDate: dec1,
+          startMin: 9 * 60,
+          endMin: 10 * 60,
+          color: CalendarColor.sky,
+          recurrence: Recurrence.daily,
+        ),
+      );
+
+      final pal = Day0Palette.forTheme(false, Day0ColorScheme.day0);
+      const txt = UiText(AppLang.zh);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimatedBuilder(
+              animation: ctrl,
+              builder: (_, _) => Day0TimelineView(
+                controller: ctrl,
+                pal: pal,
+                txt: txt,
+                onCreateAtSlot: (_, _, _) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Initially 3 sibling cards on Dec 1, Dec 2, Dec 3
+      final allCards = find.byKey(const ValueKey('ev-rec-drag-daily'));
+      expect(allCards, findsNWidgets(3));
+
+      // Long-press Dec 1 card (leftmost) and drag horizontally onto Dec 2 (middle column)
+      final dec1Rect = tester.getRect(allCards.first);
+      final dec2Rect = tester.getRect(allCards.at(1));
+      final dxToDec2 = dec2Rect.center.dx - dec1Rect.center.dx;
+      expect(dxToDec2, greaterThan(40.0));
+
+      final gesture = await tester.startGesture(dec1Rect.center, pointer: 71);
+      await tester.pump(const Duration(milliseconds: 600));
+      await gesture.moveBy(Offset(dxToDec2, 0));
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Dragged clone has unique drag key; untouched siblings on Dec 2 & Dec 3 retain base key
+      final dragCardFinder = find.byKey(
+        const ValueKey('ev-drag-rec-drag-daily'),
+      );
+      expect(dragCardFinder, findsOneWidget);
+      expect(find.byKey(const ValueKey('ev-rec-drag-daily')), findsNWidgets(2));
+
+      // Dragged clone sits in Dec 2 column with drag elevation; untouched siblings have zero drag shadow
+      final draggedRect = tester.getRect(dragCardFinder);
+      expect(draggedRect.left, greaterThan(dec1Rect.right - 1.0));
+      final dragContainer = tester.widget<AnimatedContainer>(
+        find.descendant(
+          of: dragCardFinder,
+          matching: find.byType(AnimatedContainer),
+        ).first,
+      );
+      expect((dragContainer.decoration as BoxDecoration).boxShadow, isNotNull);
+
+      for (final siblingElem in tester.elementList(
+        find.byKey(const ValueKey('ev-rec-drag-daily')),
+      )) {
+        final sibContainer = tester.widget<AnimatedContainer>(
+          find.descendant(
+            of: find.byElementPredicate((e) => identical(e, siblingElem)),
+            matching: find.byType(AnimatedContainer),
+          ).first,
+        );
+        expect((sibContainer.decoration as BoxDecoration).boxShadow, isNull);
+      }
+
+      // Releasing drag cleanly invokes recurring scope sheet without throwing
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('recurring-scope-this')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('recurring-scope-cancel')));
+      await tester.pumpAndSettle();
+
+      expect(
+        flutterErrors,
+        isEmpty,
+        reason: flutterErrors.map((e) => e.exceptionAsString()).join('\n'),
+      );
+    },
+  );
+
+  testWidgets(
+    'M5-P1: NL Composer clears _recurrence and _recurrenceRule when recurrence phrase is deleted or input cleared',
+    (tester) async {
+      final baseDay = DateTime(2026, 12, 1);
+      final friday = DateTime(2026, 12, 4);
+      final ctrl = _OfflineScreenTimeController()
+        ..initialized = true
+        ..today = baseDay
+        ..selectedDate = baseDay
+        ..focusedMonth = DateTime(2026, 12, 1)
+        ..mockBridge = _FakeNlBridge()
+        ..mockSolveNl = (input) {
+          final isRecurring = input.contains('每周五');
+          return (
+            spec: ParsedSchedule(
+              title: '周会',
+              date: friday,
+              time: const {'type': 'exact', 'value': 10 * 60},
+              durationMins: 60,
+              recurrence: isRecurring ? Recurrence.weekly : Recurrence.none,
+              recurrenceRule: isRecurring
+                  ? const RecurrenceRule(byWeekdays: 1 << (DateTime.friday - 1))
+                  : null,
+              tokens: [
+                if (isRecurring)
+                  const NlToken(kind: 'recurrence', text: '每周五')
+                else
+                  const NlToken(kind: 'date', text: '周五'),
+                const NlToken(kind: 'time', text: '10点'),
+              ],
+            ),
+            candidates: const [],
+          );
+        };
+      addTearDown(ctrl.dispose);
+
+      final pal = Day0Palette.forTheme(false, Day0ColorScheme.day0);
+      const txt = UiText(AppLang.zh);
+      late BuildContext hostCtx;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) {
+                hostCtx = ctx;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      showModalBottomSheet<void>(
+        context: hostCtx,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (_) => Day0ComposerSheet(
+          controller: ctrl,
+          pal: pal,
+          txt: txt,
+          initialDate: baseDay,
+          initialStartMin: 10 * 60,
+          initialEndMin: 11 * 60,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final titleField = find
+          .descendant(
+            of: find.byType(Day0ComposerSheet),
+            matching: find.byType(TextField),
+          )
+          .first;
+      final recTrigger = find.byKey(const ValueKey('composer-rec-row'));
+      final noneLabel = Recurrence.none.labelFor(AppLang.zh);
+
+      // 1. Type recurring phrase -> recurrence row activates
+      await tester.enterText(titleField, '每周五 10点 周会');
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: recTrigger, matching: find.text(noneLabel)),
+        findsNothing,
+      );
+
+      // 2. Delete recurrence word -> recurrence resets back to Recurrence.none
+      await tester.enterText(titleField, '周五 10点 周会');
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: recTrigger, matching: find.text(noneLabel)),
+        findsOneWidget,
+      );
+
+      // 3. Re-enter recurring phrase, then clear entire input -> also resets to Recurrence.none
+      await tester.enterText(titleField, '每周五 10点 周会');
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: recTrigger, matching: find.text(noneLabel)),
+        findsNothing,
+      );
+      await tester.enterText(titleField, '');
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: recTrigger, matching: find.text(noneLabel)),
+        findsOneWidget,
+      );
+
+      // 4. Enter non-recurring text & submit -> saved event has Recurrence.none & null rule
+      await tester.enterText(titleField, '周五 10点 周会');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('composer-submit-btn')));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.events.length, 1);
+      expect(ctrl.events.single.recurrence, Recurrence.none);
+      expect(ctrl.events.single.recurrenceRule, isNull);
+    },
+  );
+
+  testWidgets(
+    'M5-P2: Orphan exception hides reset-to-series action cleanly in both Peek and Composer without crashing',
+    (tester) async {
+      final dec3 = DateTime(2026, 12, 3);
+      final ctrl = Day0Controller()
+        ..initialized = true
+        ..today = dec3
+        ..selectedDate = dec3
+        ..focusedMonth = DateTime(2026, 12, 1);
+      addTearDown(ctrl.dispose);
+
+      final orphan = CalendarEvent(
+        id: 'orphan-ex-1',
+        title: '孤立单次例外',
+        startDate: dec3,
+        endDate: dec3,
+        startMin: 14 * 60,
+        endMin: 15 * 60,
+        recurrenceParentId: 'missing-master',
+        originalStartDate: '2026-12-03',
+      );
+      ctrl.upsertEvent(orphan);
+      expect(orphan.isRecurringException, isTrue);
+
+      final pal = Day0Palette.forTheme(false, Day0ColorScheme.day0);
+      const txt = UiText(AppLang.zh);
+
+      // 1. PeekDetailSheet hides 'peek-reset-exception' when parent does not exist
+      ctrl.openPeek(orphan, dec3, expanded: true);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimatedBuilder(
+              animation: ctrl,
+              builder: (_, _) => Day0PeekDetailSheet(
+                controller: ctrl,
+                pal: pal,
+                txt: txt,
+                onEdit: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('peek-reset-exception')), findsNothing);
+      expect(find.text(txt.resetRecurringException), findsNothing);
+
+      // 2. ComposerSheet hides 'composer-reset-exception-row' & shows normal recurrence row cleanly
+      late BuildContext hostCtx;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) {
+                hostCtx = ctx;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      showModalBottomSheet<void>(
+        context: hostCtx,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (_) => Day0ComposerSheet(
+          controller: ctrl,
+          pal: pal,
+          txt: txt,
+          editing: orphan,
+          occurrenceDate: dec3,
+          initialDate: dec3,
+          initialStartMin: orphan.startMin,
+          initialEndMin: orphan.endMin,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('composer-reset-exception-row')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('composer-rec-row')),
+        findsOneWidget,
+      );
+
+      // Saving edits on the orphan exception succeeds cleanly
+      await tester.tap(find.byKey(const ValueKey('composer-submit-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byType(Day0ComposerSheet), findsNothing);
+      expect(ctrl.events.length, 1);
+    },
+  );
+
+  testWidgets(
+    'M5-P1: Month Full-Grid day-cell tap forwards occDay from Day Peek Sheet to onEditOccurrence',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final dec1 = DateTime(2026, 12, 1);
+      final dec5 = DateTime(2026, 12, 5);
+      final ctrl = Day0Controller()
+        ..initialized = true
+        ..today = dec1
+        ..selectedDate = dec1
+        ..focusedMonth = DateTime(2026, 12, 1)
+        ..mobileUiState = const MobileUiState(monthSplitMode: false);
+      addTearDown(ctrl.dispose);
+
+      ctrl.upsertEvent(
+        CalendarEvent(
+          id: 'm-full-grid-occ',
+          title: '晨间回顾',
+          startDate: dec1,
+          endDate: dec1,
+          startMin: 9 * 60,
+          endMin: 9 * 60 + 30,
+          recurrence: Recurrence.daily,
+        ),
+      );
+
+      CalendarEvent? editedEv;
+      DateTime? editedOccDay;
+      final pal = Day0Palette.forTheme(false, Day0ColorScheme.day0);
+      const txt = UiText(AppLang.zh);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Day0MonthView(
+              controller: ctrl,
+              pal: pal,
+              txt: txt,
+              onZoomOutToYear: () {},
+              onOpenDayInTimeline: (_) {},
+              onCreateEvent: (_) {},
+              onEditEvent: (ev) => editedEv = ev,
+              onEditOccurrence: (ev, occDay) {
+                editedEv = ev;
+                editedOccDay = occDay;
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('month-cell-2026-12-05')));
+      await tester.pumpAndSettle();
+
+      // Tap event row inside Day Peek Sheet (last matching text sits in modal sheet)
+      await tester.tap(find.text('晨间回顾').last);
+      await tester.pumpAndSettle();
+
+      expect(editedEv?.id, 'm-full-grid-occ');
+      expect(editedOccDay, dec5);
+    },
+  );
+
+  test(
+    'M5-P2 & Rust parity: peekEventDate tracks Following/All move, All shifts child originalStartDate, and Following on first actual occurrence promotes to All',
+    () {
+      final ctrl = Day0Controller()..initialized = true;
+      addTearDown(ctrl.dispose);
+
+      // 1. Peeked daily recurring event moved with All & Following updates peekEventDate
+      final dec1 = DateTime(2026, 12, 1);
+      final dec3 = DateTime(2026, 12, 3);
+      final dec5 = DateTime(2026, 12, 5);
+      final dec7 = DateTime(2026, 12, 7);
+      final master = CalendarEvent(
+        id: 'm-peek-sync',
+        title: '站会',
+        startDate: dec1,
+        endDate: dec1,
+        startMin: 9 * 60,
+        endMin: 9 * 60 + 30,
+        recurrence: Recurrence.daily,
+      );
+      ctrl.upsertEvent(master);
+
+      // Create an exception on Dec 2 so we also verify All shifts child originalStartDate
+      final exId = ctrl.mutateRecurringEvent(
+        masterId: master.id,
+        occurrenceDate: DateTime(2026, 12, 2),
+        scope: RecurringScope.thisOnly,
+        op: RecurringMutationOp.update,
+        event: master.copyWith(
+          title: '站会改期例外',
+          startDate: DateTime(2026, 12, 2),
+          endDate: DateTime(2026, 12, 2),
+          startMin: 11 * 60,
+          endMin: 11 * 60 + 30,
+        ),
+      );
+      expect(exId, isNotNull);
+
+      // Peek Dec 3, then move Dec 3 -> Dec 5 with scope: all (deltaDays = +2)
+      ctrl.openPeek(ctrl.events.firstWhere((e) => e.id == master.id), dec3);
+      ctrl.mutateRecurringEvent(
+        masterId: master.id,
+        occurrenceDate: dec3,
+        scope: RecurringScope.all,
+        op: RecurringMutationOp.update,
+        event: master.copyWith(startDate: dec5, endDate: dec5),
+      );
+      expect(ctrl.peekEventDate, dec5);
+      final shiftedChild = ctrl.events.firstWhere((e) => e.id == exId);
+      expect(shiftedChild.originalStartDate, '2026-12-04');
+      expect(shiftedChild.startDate, DateTime(2026, 12, 2));
+      expect(shiftedChild.title, '站会改期例外');
+
+      // Move Dec 5 -> Dec 7 with scope: following -> peekEventDate updates to Dec 7
+      ctrl.mutateRecurringEvent(
+        masterId: master.id,
+        occurrenceDate: dec5,
+        scope: RecurringScope.following,
+        op: RecurringMutationOp.update,
+        event: ctrl.peekEvent!.copyWith(startDate: dec7, endDate: dec7),
+      );
+      expect(ctrl.peekEventDate, dec7);
+
+      // 2. Rust parity: Weekdays starting Saturday (2026-12-05) -> first actual occurrence is Monday (2026-12-07)
+      final sat = DateTime(2026, 12, 5);
+      final mon = DateTime(2026, 12, 7);
+      final wdMaster = CalendarEvent(
+        id: 'm-weekdays-sat',
+        title: '工作日晨读',
+        startDate: sat,
+        endDate: sat,
+        startMin: 8 * 60,
+        endMin: 8 * 60 + 30,
+        recurrence: Recurrence.weekdays,
+      );
+      ctrl.upsertEvent(wdMaster);
+
+      final beforeCount = ctrl.events.length;
+      ctrl.mutateRecurringEvent(
+        masterId: wdMaster.id,
+        occurrenceDate: mon,
+        scope: RecurringScope.following,
+        op: RecurringMutationOp.update,
+        event: wdMaster.copyWith(title: '工作日晨读(更新)', startDate: mon, endDate: mon),
+      );
+      // Promoted to All: same event count (no 0-occurrence zombie master split!)
+      expect(ctrl.events.length, beforeCount);
+      expect(
+        ctrl.events.firstWhere((e) => e.id == wdMaster.id).title,
+        '工作日晨读(更新)',
+      );
+
+      // Delete Following on first actual occurrence (Monday) also promotes to Delete All
+      final wdDelMaster = CalendarEvent(
+        id: 'm-weekdays-sat-del',
+        title: '工作日待删',
+        startDate: sat,
+        endDate: sat,
+        startMin: 8 * 60,
+        endMin: 8 * 60 + 30,
+        recurrence: Recurrence.weekdays,
+      );
+      ctrl.upsertEvent(wdDelMaster);
+      ctrl.mutateRecurringEvent(
+        masterId: wdDelMaster.id,
+        occurrenceDate: mon,
+        scope: RecurringScope.following,
+        op: RecurringMutationOp.delete,
+      );
+      expect(ctrl.events.any((e) => e.id == wdDelMaster.id), isFalse);
+    },
+  );
+
+  testWidgets(
+    'M5-P2: computeMonthFocalRect supports splitCollapsed, morph stage keeps keyed layers across peak=0.04, and cross-month 7d pinch aligns focusedMonth from frame 0',
+    (tester) async {
+      // 1. Collapsed split strip focal rect targets single 44px week row at top
+      const stage = Size(390.0, 700.0);
+      final dec30 = DateTime(2026, 12, 30); // Wednesday (col 2 on Mon-start)
+      final collapsed1d = computeMonthFocalRect(
+        focalDate: dec30,
+        visibleMonth: DateTime(2026, 12, 1),
+        weekStart: DateTime.monday,
+        stageSize: stage,
+        weekdayHeaderHeight: 27.0,
+        daysCount: 1,
+        splitMode: true,
+        splitCollapsed: true,
+      );
+      final collapsed7d = computeMonthFocalRect(
+        focalDate: dec30,
+        visibleMonth: DateTime(2026, 12, 1),
+        weekStart: DateTime.monday,
+        stageSize: stage,
+        weekdayHeaderHeight: 27.0,
+        daysCount: 7,
+        splitMode: true,
+        splitCollapsed: true,
+      );
+      expect(collapsed1d.top, closeTo(27.0, 1e-4));
+      expect(collapsed1d.height, closeTo(44.0, 1e-4));
+      expect(
+        collapsed1d.left,
+        closeTo(12.0 + 2 * ((390.0 - 24.0) / 7.0), 1e-4),
+      );
+      expect(collapsed7d.top, closeTo(27.0, 1e-4));
+      expect(collapsed7d.height, closeTo(44.0, 1e-4));
+      expect(collapsed7d.left, closeTo(12.0, 1e-4));
+      expect(collapsed7d.width, closeTo(390.0 - 24.0, 1e-4));
+
+      // 2. Keyed Stack children preserve Timeline element across peak >= 0.04 boundary
+      final morphCtrl = Day0SpatialMorphController(
+        initialIsMonth: false,
+        initialFocalDate: dec30,
+        initialFocalDaysCount: 7,
+        initialSplitMode: true,
+      );
+      addTearDown(morphCtrl.dispose);
+      var tlBuilds = 0;
+      morphCtrl.beginGesture(initialT: 0.0, focalDate: dec30, daysCount: 7);
+      morphCtrl.updateGesture(0.005); // peak = 0.0199 < 0.04 (no veil)
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(size: Size(390, 760)),
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: SizedBox(
+              width: 390,
+              height: 760,
+              child: Day0SpatialMorphStage(
+                controller: morphCtrl,
+                isMonthAtRest: false,
+                visibleMonth: DateTime(2026, 12, 1),
+                weekStart: DateTime.monday,
+                splitMode: true,
+                splitCollapsed: true,
+                pal: Day0Palette.forMode(false),
+                timelineBuilder: (_) {
+                  tlBuilds++;
+                  return const ColoredBox(
+                    key: ValueKey('keyed-tl'),
+                    color: Color(0xFFFFFFFF),
+                  );
+                },
+                monthBuilder: (_) => const ColoredBox(
+                  key: ValueKey('keyed-mo'),
+                  color: Color(0xFFF5F6F8),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.byKey(const ValueKey('morph-layer-veil')), findsNothing);
+      expect(find.byKey(const ValueKey('morph-layer-timeline')), findsOneWidget);
+      final tlBuildsBefore = tlBuilds;
+      final tlWrapperBefore = tester.element(
+        find.byKey(const ValueKey('morph-layer-timeline')),
+      );
+
+      // Cross peak >= 0.04 -> veil mounts, timeline wrapper element stays identical!
+      morphCtrl.updateGesture(0.30);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('morph-layer-veil')), findsOneWidget);
+      expect(
+        identical(
+          tlWrapperBefore,
+          tester.element(find.byKey(const ValueKey('morph-layer-timeline'))),
+        ),
+        isTrue,
+      );
+      expect(tlBuilds, tlBuildsBefore);
+
+      // 3. Cross-month 7-day Timeline pinch (2026-12-28..2027-01-03) centered on Jan 2 aligns focusedMonth at frame 0
+      await tester.binding.setSurfaceSize(const Size(390, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final dec28 = DateTime(2026, 12, 28);
+      final appCtrl = _OfflineTimelineController()
+        ..initialized = true
+        ..today = dec28
+        ..selectedDate = dec28
+        ..focusedMonth = DateTime(2026, 12, 1)
+        ..timelineDays = 7
+        ..timelineHourHeight = 62.0
+        ..viewMode = MobileViewMode.timeline
+        ..mobileUiState = const MobileUiState(monthSplitMode: false);
+      addTearDown(appCtrl.dispose);
+
+      await tester.pumpWidget(
+        Day0MobileApp(enableBackgroundServices: false, controller: appCtrl),
+      );
+      await tester.pumpAndSettle();
+
+      // Pinch horizontally with midpoint near right side (Jan 2 = col 5 of Dec 28..Jan 3)
+      final q1 = await tester.startGesture(const Offset(240, 380), pointer: 81);
+      final q2 = await tester.startGesture(const Offset(380, 382), pointer: 82);
+      await tester.pump();
+      for (var i = 0; i < 6; i++) {
+        await q1.moveBy(const Offset(6, 0));
+        await q2.moveBy(const Offset(-6, 0));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      // Mid-pinch (before finger lift): focusedMonth already aligned to Jan 2027!
+      expect(appCtrl.focusedMonth, DateTime(2027, 1, 1));
+      await q1.up();
+      await q2.up();
+      await tester.pumpAndSettle();
+    },
+  );
+}
+
+class _RouteCountObserver extends NavigatorObserver {
+  final VoidCallback onPush;
+  _RouteCountObserver({required this.onPush});
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    super.didPush(route, previousRoute);
+    onPush();
+  }
 }

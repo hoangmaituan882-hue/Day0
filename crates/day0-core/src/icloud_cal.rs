@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
@@ -285,15 +287,37 @@ pub fn parse_caldav_report_events(
             ev.id = stable_external_event_id(&source_tag, &res_href);
             ev.external_source = Some(source_tag.clone());
             ev.external_id = Some(res_href);
+            // Single-VEVENT CalDAV resource cannot contain both an override and its master;
+            // clear any UID-based parent reference so it never dangles after href ID hashing.
+            ev.recurrence_parent_id = None;
+            ev.original_start_date = None;
             out.push(ev);
-        } else {
+        } else if parsed.len() > 1 {
+            let mut id_remap: HashMap<String, String> = HashMap::with_capacity(parsed.len());
+            let mut batch: Vec<CalendarEvent> = Vec::with_capacity(parsed.len());
             for (idx, mut ev) in parsed.into_iter().enumerate() {
+                let old_id = ev.id.clone();
                 let key = format!("{res_href}#{idx}");
-                ev.id = stable_external_event_id(&source_tag, &key);
+                let new_id = stable_external_event_id(&source_tag, &key);
+                id_remap.insert(old_id, new_id.clone());
+                ev.id = new_id;
                 ev.external_source = Some(source_tag.clone());
                 ev.external_id = Some(key);
-                out.push(ev);
+                batch.push(ev);
             }
+            for ev in &mut batch {
+                if let Some(pid) = ev.recurrence_parent_id.as_deref() {
+                    if let Some(mapped) = id_remap.get(pid)
+                        && mapped != &ev.id
+                    {
+                        ev.recurrence_parent_id = Some(mapped.clone());
+                    } else {
+                        ev.recurrence_parent_id = None;
+                        ev.original_start_date = None;
+                    }
+                }
+            }
+            out.extend(batch);
         }
     }
     out
@@ -691,6 +715,9 @@ END:VCALENDAR</C:calendar-data>
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         };
         let (new_href, new_ics) = build_icloud_put_payload("/123456/calendars/home/", &new_local);
         assert_eq!(new_href, "/123456/calendars/home/day0-ev-local-99.ics");
@@ -711,5 +738,63 @@ END:VCALENDAR</C:calendar-data>
         assert_eq!(icloud_hex_color_to_day0("#红色颜色"), CalendarColor::Sky);
         assert_eq!(icloud_hex_color_to_day0("#🌈🎨"), CalendarColor::Sky);
         assert_eq!(icloud_hex_color_to_day0("#FF3B30FF"), CalendarColor::Coral);
+    }
+
+    #[test]
+    fn caldav_multi_vevent_remaps_recurrence_parent_id_and_clears_unmapped() {
+        let report_xml = r#"
+        <multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+          <response>
+            <href>/123456/calendars/home/APPLE-SERIES.ics</href>
+            <propstat><prop>
+              <C:calendar-data>BEGIN:VCALENDAR&#13;
+VERSION:2.0&#13;
+BEGIN:VEVENT&#13;
+UID:APPLE-SERIES&#13;
+SUMMARY:Weekly Sync&#13;
+DTSTART:20261201T100000&#13;
+DTEND:20261201T110000&#13;
+RRULE:FREQ=WEEKLY&#13;
+END:VEVENT&#13;
+BEGIN:VEVENT&#13;
+UID:APPLE-SERIES&#13;
+RECURRENCE-ID;VALUE=DATE:20261208&#13;
+SUMMARY:Weekly Sync (Moved)&#13;
+DTSTART:20261209T150000&#13;
+DTEND:20261209T160000&#13;
+END:VEVENT&#13;
+BEGIN:VEVENT&#13;
+UID:ORPHAN-SERIES&#13;
+RECURRENCE-ID;VALUE=DATE:20261210&#13;
+SUMMARY:Orphan Override&#13;
+DTSTART:20261210T120000&#13;
+DTEND:20261210T130000&#13;
+END:VEVENT&#13;
+END:VCALENDAR</C:calendar-data>
+            </prop></propstat>
+          </response>
+        </multistatus>"#;
+
+        let events = parse_caldav_report_events(
+            report_xml,
+            "/123456/calendars/home/",
+            CalendarColor::Sky,
+        );
+        assert_eq!(events.len(), 3);
+        let master = &events[0];
+        let moved = &events[1];
+        let orphan = &events[2];
+
+        assert_eq!(master.title, "Weekly Sync");
+        assert_eq!(moved.recurrence_parent_id.as_deref(), Some(master.id.as_str()));
+        assert_eq!(
+            moved.original_start_date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 8).unwrap())
+        );
+        assert!(!master.matches_occurrence(NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()));
+
+        // Unmapped parent pointer is cleared cleanly instead of dangling
+        assert_eq!(orphan.recurrence_parent_id, None);
+        assert_eq!(orphan.original_start_date, None);
     }
 }

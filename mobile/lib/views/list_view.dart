@@ -844,6 +844,17 @@ class DayAgendaSection extends StatelessWidget {
                         ),
                       ),
                     ),
+                    if (ev.recurrence.isRecurring || ev.isRecurringException)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6),
+                        child: Icon(
+                          Icons.repeat_rounded,
+                          size: 13,
+                          color: metaColor.withValues(
+                            alpha: ev.isRecurringException ? 0.42 : 0.85,
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -1121,6 +1132,21 @@ class DayAgendaSection extends StatelessWidget {
                       ),
                     ],
                   ),
+                  if (ev.recurrence.isRecurring)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1.5),
+                      child: Text(
+                        ev.recurrenceSummary(prefs.lang),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                          color: pal.textMuted,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -1148,13 +1174,15 @@ class DayAgendaSection extends StatelessWidget {
                   ],
                 ),
               ),
-            if (ev.recurrence.isRecurring)
+            if (ev.recurrence.isRecurring || ev.isRecurringException)
               Padding(
                 padding: const EdgeInsets.only(left: 6),
                 child: Icon(
                   Icons.repeat_rounded,
                   size: 14,
-                  color: pal.textMuted,
+                  color: pal.textMuted.withValues(
+                    alpha: ev.isRecurringException ? 0.42 : 1.0,
+                  ),
                 ),
               ),
           ],

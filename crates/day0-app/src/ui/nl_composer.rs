@@ -18,6 +18,7 @@ use day0_core::nlp::{CandidateTier, NlTargetKind, NlTokenKind, SlotCandidate, Ti
 
 use crate::palette::Day0Palette;
 use crate::ui::app::Day0App;
+use crate::ui::editor::format_rule_summary;
 use crate::ui::glass::{
     glass_capsule_shadows, glass_panel_shadows, render_glass_ambient_layer, render_glass_top_rim,
 };
@@ -244,7 +245,7 @@ fn paint_mini_week_heatmap(
 
         // 1. 当天已有日程（零克隆直接扫描绘制中性淡灰圆角块，避免每帧重复排序与分列布局）
         for ev in events {
-            if ev.all_day || !ev.recurrence.matches_day(ev.start_date, day) {
+            if ev.all_day || !ev.matches_occurrence(day) {
                 continue;
             }
             let y0 = to_y(ev.start_min);
@@ -463,6 +464,14 @@ impl Day0App {
         let now_mins = self.now_mins;
         let location = self.nl_spec.location.clone();
         let recurrence = self.nl_spec.recurrence;
+        let rec_summary = recurrence.is_recurring().then(|| {
+            format_rule_summary(
+                target_day.unwrap_or(today),
+                recurrence,
+                self.nl_spec.recurrence_rule.as_ref(),
+                lang,
+            )
+        });
         let priority = self.nl_spec.priority.unwrap_or(0);
         let notes_preview = self.nl_spec.notes.trim().to_string();
         let relative_offset = self.nl_spec.relative_offset_mins;
@@ -819,9 +828,7 @@ impl Day0App {
                                                     self.nl_spec.title.clone()
                                                 };
                                                 let loc_chip = location.clone();
-                                                let rec_label = recurrence
-                                                    .is_recurring()
-                                                    .then(|| recurrence.label_for(lang));
+                                                let rec_label = rec_summary.clone();
                                                 let prio_chip: Option<(&'static str, Hsla)> =
                                                     if is_todo_mode && priority >= 2 {
                                                         Some((txt.nl_prio_urgent, pal.now_red))
@@ -1367,10 +1374,18 @@ impl Day0App {
                                                                             .text_color(
                                                                                 pal.text_primary,
                                                                             )
+                                                                            .truncate()
                                                                             .child(
-                                                                                recurrence
-                                                                                    .label_for(
-                                                                                        lang,
+                                                                                rec_summary
+                                                                                    .clone()
+                                                                                    .unwrap_or_else(
+                                                                                        || {
+                                                                                            recurrence
+                                                                                                .label_for(
+                                                                                                    lang,
+                                                                                                )
+                                                                                                .to_string()
+                                                                                        },
                                                                                     ),
                                                                             ),
                                                                     ),

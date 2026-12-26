@@ -92,6 +92,52 @@ class UiText {
   String get duration => _zh ? '时长' : '長さ';
   String get calendar => _zh ? '分类' : '分類';
   String get repeat => _zh ? '重复' : '繰り返し';
+  String get repeatEveryTwoWeeks => _zh ? '每两周' : '隔週';
+  String get repeatCustom => _zh ? '自定义' : 'カスタム';
+  String get repeatFrequency => _zh ? '频率' : '頻度';
+  String get repeatUnitDay => _zh ? '天' : '日';
+  String get repeatUnitWeek => _zh ? '周' : '週';
+  String get repeatUnitMonth => _zh ? '月' : '月';
+  String get repeatUnitYear => _zh ? '年' : '年';
+  String get repeatEndLabel => _zh ? '结束' : '終了';
+  String get repeatEndNever => _zh ? '永不' : 'なし';
+  String get repeatEndDate => _zh ? '日期' : '日付';
+  String get repeatEndCount => _zh ? '次数' : '回数';
+  String get repeatDone => _zh ? '完成' : '完了';
+  String get repeatEveryPrefix => _zh ? '每' : '間隔';
+  String repeatIntervalUnit(Recurrence rec) => switch ((lang, rec)) {
+    (AppLang.zh, Recurrence.daily) => '天',
+    (AppLang.zh, Recurrence.weekly) => '周',
+    (AppLang.zh, Recurrence.monthly) => '个月',
+    (AppLang.zh, Recurrence.yearly) => '年',
+    (AppLang.ja, Recurrence.daily) => '日ごと',
+    (AppLang.ja, Recurrence.weekly) => '週間ごと',
+    (AppLang.ja, Recurrence.monthly) => 'か月ごと',
+    (AppLang.ja, Recurrence.yearly) => '年ごと',
+    _ => _zh ? '周' : '週間ごと',
+  };
+  String repeatMonthlyOnDay(int day) => _zh ? '每月 $day 日' : '毎月$day日';
+  String repeatMonthlyNthWeekday(int nth, int weekday) {
+    final wd = weekday.clamp(0, 6);
+    if (_zh) {
+      const names = ['一', '二', '三', '四', '五', '六', '日'];
+      return nth == -1 ? '每月最后一个周${names[wd]}' : '每月第 $nth 个周${names[wd]}';
+    }
+    const names = ['月', '火', '水', '木', '金', '土', '日'];
+    return nth == -1 ? '毎月最終${names[wd]}曜' : '毎月第$nth${names[wd]}曜';
+  }
+  String repeatTimesUnit(int n) => _zh ? '$n 次' : '$n回';
+  String get repeatQuickWeek => _zh ? '+1周' : '+1週';
+  String get repeatQuickMonth => _zh ? '+1月' : '+1か月';
+  String get repeatQuickThreeMonths => _zh ? '+3月' : '+3か月';
+  String get repeatQuickYear => _zh ? '+1年' : '+1年';
+  String get recurringChangeTitle => _zh ? '更改重复日程' : '繰り返し予定を変更';
+  String get recurringDeleteTitle => _zh ? '删除重复日程' : '繰り返し予定を削除';
+  String get recurringScopeThis => _zh ? '仅此日程' : 'この予定のみ';
+  String get recurringScopeFollowing => _zh ? '此日程及之后' : 'これ以降の予定';
+  String get recurringScopeAll => _zh ? '所有日程' : 'すべての予定';
+  String get resetRecurringException => _zh ? '恢复为系列默认' : 'シリーズの初期設定に戻す';
+  String get recurringExceptionBadge => _zh ? '单次修改' : '個別変更';
   String get secondary => _zh ? '次要' : '副次';
   String get dayRow => _zh ? '日期' : '日付';
   String get timeRow => _zh ? '时段' : '時間';

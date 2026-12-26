@@ -10,26 +10,28 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::backup::{BackupConfig, BackupEnvelope, RestoreMode, compute_screen_time_checksum};
 use crate::google_cal::GoogleCalendarConfig;
 use crate::icloud_cal::ICloudCalendarConfig;
-use crate::model::{AppPrefs, CalendarColor, CalendarEvent, PrepKind, Recurrence, TodoItem};
+use crate::model::{
+    AppPrefs, CalendarColor, CalendarEvent, PrepKind, Recurrence, RecurrenceRule, TodoItem,
+};
 use crate::screen_time_sync::{
     ScreenTimeSyncSnapshot, StoredScreenTimeDay, StoredScreenTimeMeta, SyncBlock, SyncDayDetail,
     SyncDaySummary, SyncMoment, merge_screen_time_snapshots, validate_sync_snapshot,
 };
 use crate::sync_diff::SyncBaseSnapshot;
 
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 const MAX_WRITE_BATCH: usize = 64;
 
 const UPSERT_EVENT_SQL: &str = "INSERT OR REPLACE INTO events
-    (id, title, notes, start_date, end_date, all_day, start_min, end_min, color, recurrence, todo_id, completed, secondary, icon, solid_accent, prep_mins, prep_kind, striped, external_source, external_id)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)";
+    (id, title, notes, start_date, end_date, all_day, start_min, end_min, color, recurrence, todo_id, completed, secondary, icon, solid_accent, prep_mins, prep_kind, striped, external_source, external_id, recurrence_rule_json, recurrence_parent_id, original_start_date)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)";
 
 const UPSERT_TODO_SQL: &str = "INSERT OR REPLACE INTO todos
     (id, title, notes, due_date, priority, color, completed, scheduled_event_id, created_at_ms)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
 
 enum DbWrite {
-    UpsertEvent(CalendarEvent),
+    UpsertEvent(Box<CalendarEvent>),
     DeleteEvent(String),
     ApplyEventBatch {
         upserts: Vec<CalendarEvent>,
@@ -152,7 +154,10 @@ impl Day0Store {
                      prep_kind TEXT NOT NULL DEFAULT 'none',
                      striped INTEGER NOT NULL DEFAULT 0,
                      external_source TEXT,
-                     external_id TEXT
+                     external_id TEXT,
+                     recurrence_rule_json TEXT,
+                     recurrence_parent_id TEXT,
+                     original_start_date TEXT
                  );
                  CREATE TABLE IF NOT EXISTS todos (
                      id TEXT PRIMARY KEY,
@@ -192,6 +197,18 @@ impl Day0Store {
             )?;
             add_column_if_missing(&conn, "ALTER TABLE events ADD COLUMN external_source TEXT")?;
             add_column_if_missing(&conn, "ALTER TABLE events ADD COLUMN external_id TEXT")?;
+            add_column_if_missing(
+                &conn,
+                "ALTER TABLE events ADD COLUMN recurrence_rule_json TEXT",
+            )?;
+            add_column_if_missing(
+                &conn,
+                "ALTER TABLE events ADD COLUMN recurrence_parent_id TEXT",
+            )?;
+            add_column_if_missing(
+                &conn,
+                "ALTER TABLE events ADD COLUMN original_start_date TEXT",
+            )?;
 
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS screen_time_meta (
@@ -219,9 +236,10 @@ impl Day0Store {
                  CREATE INDEX IF NOT EXISTS idx_events_dates ON events(start_date, end_date);
                  CREATE INDEX IF NOT EXISTS idx_events_external ON events(external_source, external_id);
                  CREATE INDEX IF NOT EXISTS idx_events_todo ON events(todo_id);
+                 CREATE INDEX IF NOT EXISTS idx_events_rec_parent ON events(recurrence_parent_id);
                  CREATE INDEX IF NOT EXISTS idx_todos_order ON todos(completed, priority DESC, created_at_ms DESC);
                  CREATE INDEX IF NOT EXISTS idx_st_days_detail ON screen_time_days(has_detail, date);
-                 PRAGMA user_version = 9;",
+                 PRAGMA user_version = 10;",
             )
             .map_err(|e| format!("初始化索引与版本失败：{e}"))?;
         }
@@ -275,7 +293,7 @@ impl Day0Store {
     }
 
     pub fn upsert_event(&self, ev: &CalendarEvent) -> Result<(), String> {
-        self.send_write(DbWrite::UpsertEvent(ev.clone()))
+        self.send_write(DbWrite::UpsertEvent(Box::new(ev.clone())))
     }
 
     pub fn delete_event(&self, id: &str) -> Result<(), String> {
@@ -711,6 +729,9 @@ fn seed_if_first_run(conn: &mut Connection) -> Result<(), String> {
         striped: false,
         external_source: None,
         external_id: None,
+        recurrence_rule: None,
+        recurrence_parent_id: None,
+        original_start_date: None,
     };
 
     // 首次启动种入参考图同款清爽节奏的一周示例（用户可自由修改或删除）
@@ -769,6 +790,9 @@ fn seed_if_first_run(conn: &mut Connection) -> Result<(), String> {
                 i64::from(ev.striped),
                 ev.external_source,
                 ev.external_id,
+                Option::<String>::None,
+                Option::<String>::None,
+                Option::<String>::None,
             ])
             .map_err(|e| format!("初始化示例日程失败：{e}"))?;
         }
@@ -850,9 +874,30 @@ fn seed_if_first_run(conn: &mut Connection) -> Result<(), String> {
     Ok(())
 }
 
+fn encode_recurrence_rule_json(ev: &CalendarEvent) -> Option<String> {
+    if !ev.recurrence.is_recurring() {
+        return None;
+    }
+    ev.recurrence_rule
+        .as_ref()
+        .and_then(|r| r.clone().normalized())
+        .and_then(|r| serde_json::to_string(&r).ok())
+}
+
+fn encode_recurrence_parent_id(ev: &CalendarEvent) -> Option<&str> {
+    ev.recurrence_parent_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+}
+
+fn encode_original_start_date(ev: &CalendarEvent) -> Option<String> {
+    ev.original_start_date
+        .map(|d| d.format("%Y-%m-%d").to_string())
+}
+
 fn exec_load_events(conn: &Connection) -> Vec<CalendarEvent> {
     let mut stmt = match conn.prepare_cached(
-        "SELECT id, title, notes, start_date, end_date, all_day, start_min, end_min, color, recurrence, todo_id, completed, secondary, icon, solid_accent, prep_mins, prep_kind, striped, external_source, external_id
+        "SELECT id, title, notes, start_date, end_date, all_day, start_min, end_min, color, recurrence, todo_id, completed, secondary, icon, solid_accent, prep_mins, prep_kind, striped, external_source, external_id, recurrence_rule_json, recurrence_parent_id, original_start_date
          FROM events ORDER BY start_date ASC, start_min ASC, id ASC",
     ) {
         Ok(s) => s,
@@ -866,7 +911,25 @@ fn exec_load_events(conn: &Connection) -> Vec<CalendarEvent> {
         let end_date = NaiveDate::parse_from_str(&ed, "%Y-%m-%d").unwrap_or(start_date);
         let color_s: String = r.get(8)?;
         let rec_s: String = r.get(9)?;
+        let recurrence = Recurrence::from_str(&rec_s);
         let prep_s: String = r.get::<_, String>(16).unwrap_or_default();
+        let rec_rule_json: Option<String> = r.get::<_, Option<String>>(20).unwrap_or(None);
+        let recurrence_rule = if recurrence.is_recurring() {
+            rec_rule_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<RecurrenceRule>(s).ok())
+                .and_then(RecurrenceRule::normalized)
+        } else {
+            None
+        };
+        let recurrence_parent_id = r
+            .get::<_, Option<String>>(21)
+            .unwrap_or(None)
+            .filter(|s| !s.is_empty());
+        let orig_date_s: Option<String> = r.get::<_, Option<String>>(22).unwrap_or(None);
+        let original_start_date = orig_date_s
+            .as_deref()
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
         Ok(CalendarEvent {
             id: r.get(0)?,
             title: r.get(1)?,
@@ -877,7 +940,7 @@ fn exec_load_events(conn: &Connection) -> Vec<CalendarEvent> {
             start_min: r.get::<_, u16>(6)?,
             end_min: r.get::<_, u16>(7)?,
             color: CalendarColor::from_str(&color_s),
-            recurrence: Recurrence::from_str(&rec_s),
+            recurrence,
             todo_id: r.get(10)?,
             completed: r.get::<_, i64>(11)? != 0,
             secondary: r.get::<_, i64>(12)? != 0,
@@ -888,6 +951,9 @@ fn exec_load_events(conn: &Connection) -> Vec<CalendarEvent> {
             striped: r.get::<_, i64>(17).unwrap_or(0) != 0,
             external_source: r.get::<_, Option<String>>(18).unwrap_or(None),
             external_id: r.get::<_, Option<String>>(19).unwrap_or(None),
+            recurrence_rule,
+            recurrence_parent_id,
+            original_start_date,
         })
     }) {
         Ok(r) => r,
@@ -900,6 +966,9 @@ fn exec_upsert_event(conn: &Connection, ev: &CalendarEvent) -> Result<(), String
     let mut stmt = conn
         .prepare_cached(UPSERT_EVENT_SQL)
         .map_err(|e| format!("保存日程失败：{e}"))?;
+    let rec_rule_json = encode_recurrence_rule_json(ev);
+    let rec_parent_id = encode_recurrence_parent_id(ev);
+    let orig_start_date = encode_original_start_date(ev);
     stmt.execute(params![
         ev.id,
         ev.title,
@@ -921,6 +990,9 @@ fn exec_upsert_event(conn: &Connection, ev: &CalendarEvent) -> Result<(), String
         i64::from(ev.striped),
         ev.external_source,
         ev.external_id,
+        rec_rule_json,
+        rec_parent_id,
+        orig_start_date,
     ])
     .map_err(|e| format!("保存日程失败：{e}"))?;
     Ok(())
@@ -945,6 +1017,9 @@ fn exec_event_batch_ops(
             .prepare_cached(UPSERT_EVENT_SQL)
             .map_err(|e| format!("预编译批量保存日程失败：{e}"))?;
         for ev in upserts {
+            let rec_rule_json = encode_recurrence_rule_json(ev);
+            let rec_parent_id = encode_recurrence_parent_id(ev);
+            let orig_start_date = encode_original_start_date(ev);
             stmt.execute(params![
                 ev.id,
                 ev.title,
@@ -966,6 +1041,9 @@ fn exec_event_batch_ops(
                 i64::from(ev.striped),
                 ev.external_source,
                 ev.external_id,
+                rec_rule_json,
+                rec_parent_id,
+                orig_start_date,
             ])
             .map_err(|e| format!("批量保存日程失败：{e}"))?;
         }
@@ -1088,6 +1166,9 @@ fn exec_apply_backup_restore(
             .prepare_cached(UPSERT_EVENT_SQL)
             .map_err(|e| format!("预编译恢复日程失败：{e}"))?;
         for ev in &env.data.events {
+            let rec_rule_json = encode_recurrence_rule_json(ev);
+            let rec_parent_id = encode_recurrence_parent_id(ev);
+            let orig_start_date = encode_original_start_date(ev);
             stmt.execute(params![
                 ev.id,
                 ev.title,
@@ -1109,6 +1190,9 @@ fn exec_apply_backup_restore(
                 i64::from(ev.striped),
                 ev.external_source,
                 ev.external_id,
+                rec_rule_json,
+                rec_parent_id,
+                orig_start_date,
             ])
             .map_err(|e| format!("恢复日程失败：{e}"))?;
             ev_count += 1;
@@ -1817,6 +1901,9 @@ mod tests {
             striped: true,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         };
         store.upsert_event(&ev).expect("upsert");
         let loaded = store.load_events();
@@ -1936,6 +2023,7 @@ mod tests {
                 "idx_events_dates",
                 "idx_events_external",
                 "idx_events_todo",
+                "idx_events_rec_parent",
                 "idx_todos_order",
             ] {
                 let exists: i64 = inspect
@@ -1972,6 +2060,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         };
         store
             .apply_event_batch(&[mk("b-1", "A"), mk("b-2", "B")], &[])
@@ -2043,6 +2134,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         };
         store.upsert_event(&mk("fifo-1", "v1")).expect("u1");
         store.delete_event("fifo-1").expect("d1");
@@ -2119,7 +2213,10 @@ mod tests {
                      prep_kind TEXT NOT NULL DEFAULT 'none',
                      striped INTEGER NOT NULL DEFAULT 0,
                      external_source TEXT,
-                     external_id TEXT
+                     external_id TEXT,
+                     recurrence_rule_json TEXT,
+                     recurrence_parent_id TEXT,
+                     original_start_date TEXT
                  );
                  CREATE TABLE todos (
                      id TEXT PRIMARY KEY,
@@ -2148,7 +2245,7 @@ mod tests {
             let ver: i32 = inspect
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 9);
+            assert_eq!(ver, SCHEMA_VERSION);
             for tbl in ["screen_time_meta", "screen_time_days"] {
                 let exists: i64 = inspect
                     .query_row(
@@ -2617,6 +2714,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         };
         let good_todo = TodoItem {
             id: "td-ok".into(),
@@ -2631,9 +2731,9 @@ mod tests {
         };
 
         let mut batch = vec![
-            DbWrite::UpsertEvent(mk_ev("ok-before")),
-            DbWrite::UpsertEvent(mk_ev("poison")),
-            DbWrite::UpsertEvent(mk_ev("ok-after")),
+            DbWrite::UpsertEvent(Box::new(mk_ev("ok-before"))),
+            DbWrite::UpsertEvent(Box::new(mk_ev("poison"))),
+            DbWrite::UpsertEvent(Box::new(mk_ev("ok-after"))),
             DbWrite::UpsertTodo(good_todo),
         ];
         exec_write_batch(&mut conn, &mut batch);
@@ -2647,6 +2747,174 @@ mod tests {
         assert!(tds.iter().any(|t| t.id == "td-ok"));
 
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v9_to_v10_migration_and_recurrence_roundtrip() {
+        use crate::model::{MonthlyRuleMode, RecurrenceEnd};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|t| t.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "day0_test_v10_rec_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("day0.db");
+
+        // 1. Build a realistic schema v9 database without the 3 recurrence v10 columns
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE events (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     notes TEXT NOT NULL DEFAULT '',
+                     start_date TEXT NOT NULL,
+                     end_date TEXT NOT NULL,
+                     all_day INTEGER NOT NULL DEFAULT 0,
+                     start_min INTEGER NOT NULL DEFAULT 540,
+                     end_min INTEGER NOT NULL DEFAULT 600,
+                     color TEXT NOT NULL DEFAULT 'mint',
+                     recurrence TEXT NOT NULL DEFAULT 'none',
+                     todo_id TEXT,
+                     completed INTEGER NOT NULL DEFAULT 0,
+                     secondary INTEGER NOT NULL DEFAULT 0,
+                     icon TEXT,
+                     solid_accent INTEGER NOT NULL DEFAULT 0,
+                     prep_mins INTEGER NOT NULL DEFAULT 0,
+                     prep_kind TEXT NOT NULL DEFAULT 'none',
+                     striped INTEGER NOT NULL DEFAULT 0,
+                     external_source TEXT,
+                     external_id TEXT
+                 );
+                 CREATE TABLE todos (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     notes TEXT NOT NULL DEFAULT '',
+                     due_date TEXT,
+                     priority INTEGER NOT NULL DEFAULT 0,
+                     color TEXT NOT NULL DEFAULT 'amber',
+                     completed INTEGER NOT NULL DEFAULT 0,
+                     scheduled_event_id TEXT,
+                     created_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                 INSERT INTO kv (k, v) VALUES ('seeded_v1', '1');
+                 INSERT INTO events (id, title, start_date, end_date, recurrence)
+                 VALUES ('legacy-1', 'Legacy Weekly', '2026-12-01', '2026-12-01', 'weekly');
+                 PRAGMA user_version = 9;",
+            )
+            .unwrap();
+        }
+
+        // 2. Open with Day0Store: migrates v9 -> v10, creates idx_events_rec_parent, preserves legacy row
+        let store = Day0Store::open_at(&db).expect("migrate v9->v10");
+        {
+            let inspect = Connection::open(&db).unwrap();
+            let ver: i32 = inspect
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 10);
+            let idx_exists: i64 = inspect
+                .query_row(
+                    "SELECT COUNT(1) FROM sqlite_master WHERE type='index' AND name='idx_events_rec_parent'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx_exists, 1);
+        }
+
+        let initial = store.load_events();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].id, "legacy-1");
+        assert_eq!(initial[0].recurrence, Recurrence::Weekly);
+        assert!(initial[0].recurrence_rule.is_none());
+        assert!(initial[0].recurrence_parent_id.is_none());
+        assert!(initial[0].original_start_date.is_none());
+
+        // 3. Persist advanced recurring master + linked single-occurrence exception and reload across reopen
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2027, 1, 29).unwrap();
+        let master = CalendarEvent {
+            id: "rec-master".into(),
+            title: "Month-End Review".into(),
+            notes: String::new(),
+            start_date: d1,
+            end_date: d1,
+            all_day: false,
+            start_min: 15 * 60,
+            end_min: 16 * 60,
+            color: CalendarColor::Amber,
+            recurrence: Recurrence::Monthly,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+            recurrence_rule: Some(RecurrenceRule {
+                interval: 2,
+                by_weekdays: 0,
+                monthly_mode: MonthlyRuleMode::NthWeekday {
+                    nth: -1,
+                    weekday: 4,
+                },
+                end: RecurrenceEnd::Count(6),
+                exdates: vec![d2],
+            }),
+            recurrence_parent_id: None,
+            original_start_date: None,
+        };
+        let exception = CalendarEvent {
+            id: "rec-ex-1".into(),
+            title: "Rescheduled Review".into(),
+            notes: String::new(),
+            start_date: d2 + Duration::days(1),
+            end_date: d2 + Duration::days(1),
+            all_day: false,
+            start_min: 11 * 60,
+            end_min: 12 * 60,
+            color: CalendarColor::Amber,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: Some("rec-master".into()),
+            original_start_date: Some(d2),
+        };
+        store
+            .apply_event_batch(&[master.clone(), exception.clone()], &[])
+            .expect("batch upsert");
+        drop(store);
+
+        let reopened = Day0Store::open_at(&db).expect("reopen v10");
+        let reloaded = reopened.load_events();
+        let rm = reloaded.iter().find(|e| e.id == "rec-master").expect("master");
+        let re = reloaded.iter().find(|e| e.id == "rec-ex-1").expect("exception");
+        assert_eq!(rm.recurrence, Recurrence::Monthly);
+        assert_eq!(rm.recurrence_rule, master.recurrence_rule);
+        assert!(re.is_recurring_exception());
+        assert_eq!(re.recurrence_parent_id.as_deref(), Some("rec-master"));
+        assert_eq!(re.original_start_date, Some(d2));
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

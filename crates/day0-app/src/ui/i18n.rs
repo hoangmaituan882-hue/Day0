@@ -31,6 +31,36 @@ pub struct UiText {
     pub duration_label: &'static str,
     pub prep_label: &'static str,
     pub color_label: &'static str,
+    pub rec_label: &'static str,
+    pub rec_biweekly: &'static str,
+    pub rec_custom: &'static str,
+    pub rec_freq_day: &'static str,
+    pub rec_freq_week: &'static str,
+    pub rec_freq_month: &'static str,
+    pub rec_freq_year: &'static str,
+    pub rec_every_prefix: &'static str,
+    pub rec_unit_day: &'static str,
+    pub rec_unit_week: &'static str,
+    pub rec_unit_month: &'static str,
+    pub rec_unit_year: &'static str,
+    pub rec_end_label: &'static str,
+    pub rec_end_never: &'static str,
+    pub rec_end_until: &'static str,
+    pub rec_end_count: &'static str,
+    pub rec_count_prefix: &'static str,
+    pub rec_count_suffix: &'static str,
+    pub rec_minus_month: &'static str,
+    pub rec_minus_week: &'static str,
+    pub rec_plus_week: &'static str,
+    pub rec_plus_month: &'static str,
+    pub rec_reset_exception: &'static str,
+    pub rec_sheet_edit_title: &'static str,
+    pub rec_sheet_delete_title: &'static str,
+    pub rec_scope_this: &'static str,
+    pub rec_scope_following: &'static str,
+    pub rec_scope_all: &'static str,
+    pub rec_ctx_style: &'static str,
+    pub rec_ctx_delete: &'static str,
     pub icon_auto: &'static str,
     pub icon_none: &'static str,
     pub fold_in_focus: &'static str,
@@ -344,6 +374,36 @@ impl UiText {
                 duration_label: "时长",
                 prep_label: "提前准备",
                 color_label: "颜色",
+                rec_label: "重复",
+                rec_biweekly: "每两周",
+                rec_custom: "自定义…",
+                rec_freq_day: "天",
+                rec_freq_week: "周",
+                rec_freq_month: "月",
+                rec_freq_year: "年",
+                rec_every_prefix: "每",
+                rec_unit_day: "天",
+                rec_unit_week: "周",
+                rec_unit_month: "个月",
+                rec_unit_year: "年",
+                rec_end_label: "结束",
+                rec_end_never: "永不",
+                rec_end_until: "日期",
+                rec_end_count: "次数",
+                rec_count_prefix: "共",
+                rec_count_suffix: "次",
+                rec_minus_month: "−1月",
+                rec_minus_week: "−1周",
+                rec_plus_week: "+1周",
+                rec_plus_month: "+1月",
+                rec_reset_exception: "恢复为系列默认",
+                rec_sheet_edit_title: "更改重复日程",
+                rec_sheet_delete_title: "删除重复日程",
+                rec_scope_this: "仅此日程",
+                rec_scope_following: "此日程及之后",
+                rec_scope_all: "所有日程",
+                rec_ctx_style: "切换样式",
+                rec_ctx_delete: "删除",
                 icon_auto: "自动",
                 icon_none: "无",
                 fold_in_focus: "次要",
@@ -662,6 +722,36 @@ impl UiText {
                 duration_label: "長さ",
                 prep_label: "移動・準備",
                 color_label: "カラー",
+                rec_label: "繰り返し",
+                rec_biweekly: "隔週",
+                rec_custom: "カスタム…",
+                rec_freq_day: "日",
+                rec_freq_week: "週",
+                rec_freq_month: "月",
+                rec_freq_year: "年",
+                rec_every_prefix: "",
+                rec_unit_day: "日ごと",
+                rec_unit_week: "週間ごと",
+                rec_unit_month: "か月ごと",
+                rec_unit_year: "年ごと",
+                rec_end_label: "終了",
+                rec_end_never: "なし",
+                rec_end_until: "日付",
+                rec_end_count: "回数",
+                rec_count_prefix: "計",
+                rec_count_suffix: "回",
+                rec_minus_month: "−1月",
+                rec_minus_week: "−1週",
+                rec_plus_week: "+1週",
+                rec_plus_month: "+1月",
+                rec_reset_exception: "シリーズに戻す",
+                rec_sheet_edit_title: "繰り返し予定を変更",
+                rec_sheet_delete_title: "繰り返し予定を削除",
+                rec_scope_this: "この予定のみ",
+                rec_scope_following: "この予定以降",
+                rec_scope_all: "すべての予定",
+                rec_ctx_style: "表示を切替",
+                rec_ctx_delete: "削除",
                 icon_auto: "自動",
                 icon_none: "なし",
                 fold_in_focus: "副次",
@@ -1068,8 +1158,37 @@ impl UiText {
         }
     }
 
+    pub fn rec_monthly_day_label(lang: AppLang, day: u32) -> String {
+        match lang {
+            AppLang::Zh => format!("每月 {day} 日"),
+            AppLang::Ja => format!("毎月{day}日"),
+        }
+    }
+
+    pub fn rec_monthly_nth_label(lang: AppLang, nth: i8, weekday: u8) -> String {
+        let wd_idx = weekday.min(6) as usize;
+        match lang {
+            AppLang::Zh => {
+                let wds = ["一", "二", "三", "四", "五", "六", "日"];
+                if nth == -1 {
+                    format!("每月最后一个周{}", wds[wd_idx])
+                } else {
+                    format!("每月第 {nth} 个周{}", wds[wd_idx])
+                }
+            }
+            AppLang::Ja => {
+                let wds = ["月", "火", "水", "木", "金", "土", "日"];
+                if nth == -1 {
+                    format!("毎月最終{}曜", wds[wd_idx])
+                } else {
+                    format!("毎月第{nth}{}曜", wds[wd_idx])
+                }
+            }
+        }
+    }
+
     /// 将内部动作标签本地化（供编辑、拖拽、撤销/重做轻提示复用，避免日语模式残留中文）。
-    pub fn localize_action(lang: AppLang, label: &'static str) -> &'static str {
+    pub fn localize_action<'a>(lang: AppLang, label: &'a str) -> &'a str {
         if lang == AppLang::Zh {
             return label;
         }
@@ -1077,14 +1196,17 @@ impl UiText {
             "移动日程" => "予定を移動",
             "调整开始时间" => "開始時刻を調整",
             "调整结束时间" => "終了時刻を調整",
-            "调整准备时间" => "移動・準備を調整",
+            "调整准备时间" | "调整提前准备" => "移動・準備を調整",
             "调整时长" => "長さを調整",
             "切换卡片样式" => "カード表示を切替",
             "保存日程" | "更新日程" => "予定を保存",
+            "更新重复日程" => "繰り返し予定を更新",
+            "删除重复日程" => "繰り返し予定を削除",
+            "恢复为系列默认" => "シリーズに戻す",
             "新建日程" | "拖拽新建" => "予定を作成",
             "删除日程" => "予定を削除",
             "改期全天日程" | "移动全天日程" => "終日予定を移動",
-            "调整跨天日程" => "終日予定の日数を調整",
+            "调整跨天日程" | "调整跨天长度" => "終日予定の日数を調整",
             "重排待办" => "タスクを再配置",
             "排入日程" => "タスクを予定に配置",
             "退回待办" => "タスクに戻す",
@@ -1093,12 +1215,12 @@ impl UiText {
             "删除待办" => "タスクを削除",
             "自然语言新建待办" => "自然言語でタスク作成",
             "自然语言创建并排期待办" => "自然言語でタスク予定化",
-            "自然语言安排日程" => "自然言語で予定作成",
+            "自然语言安排日程" | "自然语言新建" => "自然言語で予定作成",
             other => other,
         }
     }
 
-    pub fn action_done_hint(lang: AppLang, label: &'static str) -> String {
+    pub fn action_done_hint(lang: AppLang, label: &str) -> String {
         match lang {
             AppLang::Zh => format!("已{label}"),
             AppLang::Ja => format!("{}しました", Self::localize_action(lang, label)),

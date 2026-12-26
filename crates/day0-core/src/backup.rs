@@ -650,6 +650,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         };
         let prefs = AppPrefs {
             clipflow_data_dir: Some("C:\\secret\\local".to_string()),
@@ -864,6 +867,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         };
         let env = build_backup_envelope(&[ev], &[], &AppPrefs::default(), "OldPC").unwrap();
         let pretty = serde_json::to_string_pretty(&env).unwrap();
@@ -924,6 +930,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         };
         let mk_td = |id: &str, title: &str| TodoItem {
             id: id.to_string(),
@@ -947,5 +956,11 @@ mod tests {
             compute_data_fingerprint(&evs, &tds),
             compute_data_fingerprint(&evs_rev, &tds_rev)
         );
+
+        // Existing events without advanced recurrence omit all 3 new fields (zero v1 fingerprint churn)
+        let ev_json = serde_json::to_string(&evs[0]).unwrap();
+        assert!(!ev_json.contains("recurrence_rule"));
+        assert!(!ev_json.contains("recurrence_parent_id"));
+        assert!(!ev_json.contains("original_start_date"));
     }
 }

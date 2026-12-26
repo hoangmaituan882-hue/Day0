@@ -27,6 +27,7 @@ import 'views/month_view.dart';
 import 'views/screen_time_view.dart';
 import 'views/timeline_view.dart';
 import 'views/week_grid_view.dart';
+import 'views/widgets/spatial_morph_stage.dart';
 import 'views/year_view.dart';
 
 void main() {
@@ -465,15 +466,47 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
             ];
 
   bool _yearViewOpen = false;
+  bool _monthSplitCollapsed = false;
   late int _focusedYear;
+  late final Day0SpatialMorphController _spatialMorphCtrl;
+  double _gestureBaseT = 0.0;
 
   Day0Controller get controller => widget.controller;
   Day0Palette get pal => widget.pal;
   bool get _showYearView => _yearViewOpen && !controller.nlPicking;
+  bool get _isSpatialPairMode =>
+      !_showYearView &&
+      (controller.viewMode == MobileViewMode.timeline ||
+          controller.viewMode == MobileViewMode.split);
 
   void _onControllerChanged() {
     if (controller.nlPicking && _yearViewOpen && mounted) {
       setState(() => _yearViewOpen = false);
+    }
+    _spatialMorphCtrl.splitMode = controller.mobileUiState.monthSplitMode;
+    if ((!_isSpatialPairMode || !controller.mobileUiState.monthSplitMode) &&
+        _monthSplitCollapsed) {
+      _monthSplitCollapsed = false;
+    }
+    if (!_isSpatialPairMode && _spatialMorphCtrl.active.value) {
+      _spatialMorphCtrl.syncRestMode(isMonth: false);
+    }
+  }
+
+  void _onSpatialMorphActiveChanged() {
+    if (!_spatialMorphCtrl.active.value &&
+        controller.viewMode == MobileViewMode.timeline) {
+      final selMonth = DateTime(
+        controller.selectedDate.year,
+        controller.selectedDate.month,
+      );
+      if (controller.focusedMonth.year != selMonth.year ||
+          controller.focusedMonth.month != selMonth.month) {
+        controller.setFocusedMonth(selMonth);
+      }
+      if (_monthSplitCollapsed && mounted) {
+        setState(() => _monthSplitCollapsed = false);
+      }
     }
   }
 
@@ -481,6 +514,13 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
   void initState() {
     super.initState();
     _focusedYear = controller.selectedDate.year;
+    _spatialMorphCtrl = Day0SpatialMorphController(
+      initialIsMonth: controller.viewMode == MobileViewMode.split,
+      initialFocalDate: controller.selectedDate,
+      initialFocalDaysCount: controller.timelineDays,
+      initialSplitMode: controller.mobileUiState.monthSplitMode,
+    );
+    _spatialMorphCtrl.active.addListener(_onSpatialMorphActiveChanged);
     controller.addListener(_onControllerChanged);
   }
 
@@ -496,6 +536,8 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
   @override
   void dispose() {
     controller.removeListener(_onControllerChanged);
+    _spatialMorphCtrl.active.removeListener(_onSpatialMorphActiveChanged);
+    _spatialMorphCtrl.dispose();
     super.dispose();
   }
 
@@ -503,7 +545,9 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
     HapticFeedback.selectionClick();
     controller.closePeek();
     controller.closeStPeek();
+    _spatialMorphCtrl.syncRestMode(isMonth: true);
     setState(() {
+      _monthSplitCollapsed = false;
       _focusedYear = controller.focusedMonth.year;
       _yearViewOpen = true;
     });
@@ -511,6 +555,7 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
 
   void _openMonthFromYear(int year, int month) {
     HapticFeedback.selectionClick();
+    _spatialMorphCtrl.syncRestMode(isMonth: true);
     controller.selectDate(DateTime(year, month, 1));
     controller.setViewMode(MobileViewMode.split);
     setState(() {
@@ -520,6 +565,25 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
   }
 
   void _openDayInTimeline(DateTime day) {
+    final fromMonth =
+        !_yearViewOpen && controller.viewMode == MobileViewMode.split;
+    if (fromMonth) {
+      final reduce = day0ReduceMotion(context);
+      _spatialMorphCtrl.splitMode = controller.mobileUiState.monthSplitMode;
+      _spatialMorphCtrl.animateTo(
+        0.0,
+        focalDate: day,
+        daysCount: 1,
+        reduceMotion: reduce,
+        onCommit: () {
+          controller.selectDate(day);
+          controller.setTimelineZoom(days: 1);
+          controller.setViewMode(MobileViewMode.timeline);
+        },
+      );
+      return;
+    }
+    _spatialMorphCtrl.syncRestMode(isMonth: false);
     controller.selectDate(day);
     controller.setTimelineZoom(days: 1);
     controller.setViewMode(MobileViewMode.timeline);
@@ -528,9 +592,44 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
     }
   }
 
+  void _switchDockMode(MobileViewMode nextMode) {
+    final wasYear = _yearViewOpen;
+    if (wasYear) {
+      setState(() => _yearViewOpen = false);
+    }
+    final prevMode = controller.viewMode;
+    final isPairSwitch =
+        !wasYear &&
+        ((prevMode == MobileViewMode.timeline &&
+                nextMode == MobileViewMode.split) ||
+            (prevMode == MobileViewMode.split &&
+                nextMode == MobileViewMode.timeline));
+    if (isPairSwitch) {
+      final toMonth = nextMode == MobileViewMode.split;
+      if (toMonth) {
+        controller.setFocusedMonth(controller.selectedDate);
+        if (!_spatialMorphCtrl.active.value && _monthSplitCollapsed) {
+          setState(() => _monthSplitCollapsed = false);
+        }
+      }
+      _spatialMorphCtrl.splitMode = controller.mobileUiState.monthSplitMode;
+      _spatialMorphCtrl.animateTo(
+        toMonth ? 1.0 : 0.0,
+        focalDate: controller.selectedDate,
+        daysCount: controller.timelineDays,
+        reduceMotion: day0ReduceMotion(context),
+        onCommit: () => controller.setViewMode(nextMode),
+      );
+      return;
+    }
+    _spatialMorphCtrl.syncRestMode(isMonth: nextMode == MobileViewMode.split);
+    controller.setViewMode(nextMode);
+  }
+
   void _openComposer(
     BuildContext context, {
     CalendarEvent? editing,
+    DateTime? occurrenceDate,
     DateTime? date,
     int? startMin,
     int? endMin,
@@ -541,7 +640,7 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
     CalendarColor? initialColor,
   }) {
     final defStart = (((controller.nowMins ~/ 60) + 1).clamp(8, 22)) * 60;
-    final resolvedDate = date ?? controller.selectedDate;
+    final resolvedDate = date ?? occurrenceDate ?? controller.selectedDate;
     final resolvedStart = startMin ?? defStart;
     final resolvedEnd = endMin ?? (defStart + 60).clamp(15, 24 * 60);
     showModalBottomSheet<void>(
@@ -558,6 +657,7 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
           ),
           txt: UiText(controller.prefs.lang),
           editing: editing,
+          occurrenceDate: occurrenceDate,
           initialDate: resolvedDate,
           initialStartMin: resolvedStart,
           initialEndMin: resolvedEnd,
@@ -611,6 +711,7 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
           ),
           txt: UiText(controller.prefs.lang),
           onJumpToEvent: (ev, day) {
+            _spatialMorphCtrl.syncRestMode(isMonth: false);
             controller.selectDate(day);
             if (_yearViewOpen) {
               setState(() => _yearViewOpen = false);
@@ -638,6 +739,7 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
           ),
           txt: UiText(controller.prefs.lang),
           onJumpToEvent: (ev, day) {
+            _spatialMorphCtrl.syncRestMode(isMonth: false);
             controller.selectDate(day);
             if (_yearViewOpen) {
               setState(() => _yearViewOpen = false);
@@ -769,6 +871,12 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
                                       _openComposer(context, date: d),
                                   onEditEvent: (ev) =>
                                       _openComposer(context, editing: ev),
+                                  onEditOccurrence: (ev, occDay) =>
+                                      _openComposer(
+                                        context,
+                                        editing: ev,
+                                        occurrenceDate: occDay,
+                                      ),
                                 )
                               : switch (controller.viewMode) {
                                   MobileViewMode.list => Day0ListView(
@@ -778,45 +886,182 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
                                     txt: txt,
                                     weatherByDate: weatherByDate,
                                   ),
-                                  MobileViewMode.split => Day0MonthView(
-                                    key: const ValueKey('view-month'),
-                                    controller: controller,
-                                    pal: pal,
-                                    txt: txt,
-                                    weatherByDate: weatherByDate,
-                                    onZoomOutToYear: _openYearView,
-                                    onOpenDayInTimeline: _openDayInTimeline,
-                                    onCreateEvent: (d) =>
-                                        _openComposer(context, date: d),
-                                    onEditEvent: (ev) =>
-                                        _openComposer(context, editing: ev),
-                                  ),
-                                  MobileViewMode.timeline => Day0TimelineView(
-                                    key: const ValueKey('view-timeline'),
-                                    controller: controller,
-                                    pal: pal,
-                                    txt: txt,
-                                    weatherByDate: weatherByDate,
-                                    onCreateAtSlot: (d, s, e) => _openComposer(
-                                      context,
-                                      date: d,
-                                      startMin: s,
-                                      endMin: e,
-                                    ),
-                                    onDayHeaderLongPress: (day, _) {
-                                      showDayMarkerSheet(
-                                        context,
+                                  MobileViewMode.split ||
+                                  MobileViewMode.timeline =>
+                                    Day0SpatialMorphStage(
+                                      key: const ValueKey('view-spatial-pair'),
+                                      controller: _spatialMorphCtrl,
+                                      isMonthAtRest:
+                                          controller.viewMode ==
+                                          MobileViewMode.split,
+                                      visibleMonth: controller.focusedMonth,
+                                      weekStart: DateTime.monday,
+                                      splitMode: controller
+                                          .mobileUiState
+                                          .monthSplitMode,
+                                      splitCollapsed: _monthSplitCollapsed,
+                                      pal: pal,
+                                      timelineBuilder: (ctx) => Day0TimelineView(
+                                        key: const ValueKey('view-timeline'),
                                         controller: controller,
-                                        pal: Day0Palette.forTheme(
-                                          controller.prefs.darkMode,
-                                          controller.prefs.colorScheme,
-                                        ),
-                                        txt: UiText(controller.prefs.lang),
-                                        day: day,
-                                        allowDarkCell: false,
-                                      );
-                                    },
-                                  ),
+                                        pal: pal,
+                                        txt: txt,
+                                        weatherByDate: weatherByDate,
+                                        onCreateAtSlot: (d, s, e) =>
+                                            _openComposer(
+                                              context,
+                                              date: d,
+                                              startMin: s,
+                                              endMin: e,
+                                            ),
+                                        onDayHeaderLongPress: (day, _) {
+                                          showDayMarkerSheet(
+                                            context,
+                                            controller: controller,
+                                            pal: Day0Palette.forTheme(
+                                              controller.prefs.darkMode,
+                                              controller.prefs.colorScheme,
+                                            ),
+                                            txt: UiText(controller.prefs.lang),
+                                            day: day,
+                                            allowDarkCell: false,
+                                          );
+                                        },
+                                        onSpatialMorphBegin: (focalDay) {
+                                          controller.setFocusedMonth(focalDay);
+                                          if (!_spatialMorphCtrl.active.value &&
+                                              _monthSplitCollapsed) {
+                                            setState(
+                                              () =>
+                                                  _monthSplitCollapsed = false,
+                                            );
+                                          }
+                                          _spatialMorphCtrl.splitMode =
+                                              controller
+                                                  .mobileUiState
+                                                  .monthSplitMode;
+                                          _spatialMorphCtrl.beginGesture(
+                                            initialT: 0.0,
+                                            focalDate: focalDay,
+                                            daysCount: controller.timelineDays,
+                                          );
+                                          _gestureBaseT =
+                                              _spatialMorphCtrl.progress.value;
+                                        },
+                                        onSpatialMorphUpdate: (morphT) {
+                                          final nextT =
+                                              _gestureBaseT +
+                                              morphT * (1.0 - _gestureBaseT);
+                                          _spatialMorphCtrl.updateGesture(
+                                            nextT,
+                                          );
+                                        },
+                                        onSpatialMorphEnd: (velocity) {
+                                          final scaledVel =
+                                              velocity * (1.0 - _gestureBaseT);
+                                          _spatialMorphCtrl.endGesture(
+                                            velocity: scaledVel,
+                                            reduceMotion: day0ReduceMotion(
+                                              context,
+                                            ),
+                                            onCommitToMonth: (toMonth) {
+                                              if (toMonth) {
+                                                controller.selectDate(
+                                                  _spatialMorphCtrl.focalDate,
+                                                );
+                                                controller.setViewMode(
+                                                  MobileViewMode.split,
+                                                );
+                                              } else {
+                                                controller.setViewMode(
+                                                  MobileViewMode.timeline,
+                                                );
+                                              }
+                                            },
+                                          );
+                                        },
+                                        focalPulseDate:
+                                            _spatialMorphCtrl.focalPulseDate,
+                                        focalPulseProgress: _spatialMorphCtrl
+                                            .focalPulseProgress,
+                                      ),
+                                      monthBuilder: (ctx) => Day0MonthView(
+                                        key: const ValueKey('view-month'),
+                                        controller: controller,
+                                        pal: pal,
+                                        txt: txt,
+                                        weatherByDate: weatherByDate,
+                                        onZoomOutToYear: _openYearView,
+                                        onOpenDayInTimeline: _openDayInTimeline,
+                                        onCreateEvent: (d) =>
+                                            _openComposer(context, date: d),
+                                        onEditEvent: (ev) =>
+                                            _openComposer(context, editing: ev),
+                                        onEditOccurrence: (ev, occDay) =>
+                                            _openComposer(
+                                              context,
+                                              editing: ev,
+                                              occurrenceDate: occDay,
+                                            ),
+                                        onSpatialMorphBegin: (focalDay) {
+                                          _spatialMorphCtrl.splitMode =
+                                              controller
+                                                  .mobileUiState
+                                                  .monthSplitMode;
+                                          _spatialMorphCtrl.beginGesture(
+                                            initialT: 1.0,
+                                            focalDate: focalDay,
+                                            daysCount: controller.timelineDays,
+                                          );
+                                          _gestureBaseT =
+                                              _spatialMorphCtrl.progress.value;
+                                        },
+                                        onSpatialMorphUpdate: (morphT) {
+                                          final nextT = morphT * _gestureBaseT;
+                                          _spatialMorphCtrl.updateGesture(
+                                            nextT,
+                                          );
+                                        },
+                                        onSpatialMorphEnd: (velocity) {
+                                          final scaledVel =
+                                              velocity * _gestureBaseT;
+                                          _spatialMorphCtrl.endGesture(
+                                            velocity: scaledVel,
+                                            reduceMotion: day0ReduceMotion(
+                                              context,
+                                            ),
+                                            onCommitToMonth: (toMonth) {
+                                              if (!toMonth) {
+                                                controller.selectDate(
+                                                  _spatialMorphCtrl.focalDate,
+                                                );
+                                                controller.setViewMode(
+                                                  MobileViewMode.timeline,
+                                                );
+                                              } else {
+                                                controller.setViewMode(
+                                                  MobileViewMode.split,
+                                                );
+                                              }
+                                            },
+                                          );
+                                        },
+                                        focalPulseDate:
+                                            _spatialMorphCtrl.focalPulseDate,
+                                        focalPulseProgress: _spatialMorphCtrl
+                                            .focalPulseProgress,
+                                        onSplitCollapsedChanged: (collapsed) {
+                                          if (_monthSplitCollapsed !=
+                                                  collapsed &&
+                                              mounted) {
+                                            setState(
+                                              () => _monthSplitCollapsed =
+                                                  collapsed,
+                                            );
+                                          }
+                                        },
+                                      ),
+                                    ),
                                   MobileViewMode.weekGrid => Day0WeekGridView(
                                     key: const ValueKey('view-weekgrid'),
                                     controller: controller,
@@ -849,8 +1094,21 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
                       pal: pal,
                       txt: txt,
                       onEdit: (ev) {
+                        final occ = controller.peekEventDate;
                         controller.closePeek();
-                        _openComposer(context, editing: ev);
+                        _openComposer(
+                          context,
+                          editing: ev,
+                          occurrenceDate: occ,
+                        );
+                      },
+                      onEditOccurrence: (ev, occ) {
+                        controller.closePeek();
+                        _openComposer(
+                          context,
+                          editing: ev,
+                          occurrenceDate: occ,
+                        );
                       },
                     )
                   else if (controller.peekStItem != null)
@@ -1614,12 +1872,8 @@ class _Day0HomeShellState extends State<_Day0HomeShell> {
                                           ? null
                                           : selectedSlot,
                                       enableHorizontalScrub: true,
-                                      onSelected: (idx) {
-                                        if (_yearViewOpen) {
-                                          setState(() => _yearViewOpen = false);
-                                        }
-                                        controller.setViewMode(modes[idx]);
-                                      },
+                                      onSelected: (idx) =>
+                                          _switchDockMode(modes[idx]),
                                       pal: pal,
                                       height: 36,
                                       fontSize: dockPillFontSize,

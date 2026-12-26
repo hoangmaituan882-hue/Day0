@@ -242,6 +242,9 @@ pub fn events_equal(a: &CalendarEvent, b: &CalendarEvent) -> bool {
         striped: a_striped,
         external_source: a_external_source,
         external_id: a_external_id,
+        recurrence_rule: a_recurrence_rule,
+        recurrence_parent_id: a_recurrence_parent_id,
+        original_start_date: a_original_start_date,
     } = a;
     let CalendarEvent {
         id: b_id,
@@ -264,6 +267,9 @@ pub fn events_equal(a: &CalendarEvent, b: &CalendarEvent) -> bool {
         striped: b_striped,
         external_source: b_external_source,
         external_id: b_external_id,
+        recurrence_rule: b_recurrence_rule,
+        recurrence_parent_id: b_recurrence_parent_id,
+        original_start_date: b_original_start_date,
     } = b;
     a_id == b_id
         && a_title == b_title
@@ -285,6 +291,9 @@ pub fn events_equal(a: &CalendarEvent, b: &CalendarEvent) -> bool {
         && a_striped == b_striped
         && a_external_source == b_external_source
         && a_external_id == b_external_id
+        && a_recurrence_rule == b_recurrence_rule
+        && a_recurrence_parent_id == b_recurrence_parent_id
+        && a_original_start_date == b_original_start_date
 }
 
 /// Exhaustive comparison across all persisted fields of `TodoItem`.
@@ -377,7 +386,11 @@ fn diff_event_fields(a: &CalendarEvent, b: &CalendarEvent) -> Vec<String> {
     if a.color != b.color {
         out.push("color".to_string());
     }
-    if a.recurrence != b.recurrence {
+    if a.recurrence != b.recurrence
+        || a.recurrence_rule != b.recurrence_rule
+        || a.recurrence_parent_id != b.recurrence_parent_id
+        || a.original_start_date != b.original_start_date
+    {
         out.push("recurrence".to_string());
     }
     if a.prep_mins != b.prep_mins || a.prep_kind != b.prep_kind {
@@ -440,6 +453,70 @@ fn safe_change_id(entity: &str, action: SafeChangeAction, side: SyncSide, id: &s
         SyncSide::Remote => "remote",
     };
     format!("safe:{entity}:{act}:{s}:{id}")
+}
+
+fn strip_event_exdates(ev: &CalendarEvent) -> CalendarEvent {
+    let mut copy = ev.clone();
+    if let Some(mut rule) = copy.recurrence_rule.take() {
+        rule.exdates.clear();
+        copy.recurrence_rule = rule.normalized();
+    }
+    copy
+}
+
+/// If both sides only added disjoint `exdates` to the same recurring master (all other fields
+/// identical to `base`), merges their `exdates` union automatically without raising a conflict.
+fn try_auto_merge_disjoint_exdates(
+    base: &CalendarEvent,
+    local: &CalendarEvent,
+    remote: &CalendarEvent,
+) -> Option<CalendarEvent> {
+    if !base.recurrence.is_recurring() {
+        return None;
+    }
+    let b_core = strip_event_exdates(base);
+    if !events_equal(&b_core, &strip_event_exdates(local))
+        || !events_equal(&b_core, &strip_event_exdates(remote))
+    {
+        return None;
+    }
+    let b_ex: BTreeSet<chrono::NaiveDate> = base
+        .recurrence_rule
+        .as_ref()
+        .map(|r| r.exdates.iter().copied().collect())
+        .unwrap_or_default();
+    let l_ex: BTreeSet<chrono::NaiveDate> = local
+        .recurrence_rule
+        .as_ref()
+        .map(|r| r.exdates.iter().copied().collect())
+        .unwrap_or_default();
+    let r_ex: BTreeSet<chrono::NaiveDate> = remote
+        .recurrence_rule
+        .as_ref()
+        .map(|r| r.exdates.iter().copied().collect())
+        .unwrap_or_default();
+
+    // Must be pure additions relative to base, and disjoint across local vs remote.
+    if !b_ex.is_subset(&l_ex) || !b_ex.is_subset(&r_ex) {
+        return None;
+    }
+    let l_added: BTreeSet<_> = l_ex.difference(&b_ex).copied().collect();
+    let r_added: BTreeSet<_> = r_ex.difference(&b_ex).copied().collect();
+    if l_added.is_empty() || r_added.is_empty() || !l_added.is_disjoint(&r_added) {
+        return None;
+    }
+
+    let mut merged = base.clone();
+    let mut rule = merged.recurrence_rule.take().unwrap_or_default();
+    rule.exdates = b_ex
+        .union(&l_ex)
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .union(&r_ex)
+        .copied()
+        .collect();
+    merged.recurrence_rule = rule.normalized();
+    Some(merged)
 }
 
 fn sort_events_canonical(events: &mut [CalendarEvent]) {
@@ -635,6 +712,23 @@ pub fn compute_sync_diff(
                 (Some(lv), Some(rv)) => {
                     if events_equal(lv, rv) {
                         // Converged identically on both sides.
+                        continue;
+                    }
+                    if let Some(bv) = b
+                        && let Some(merged) = try_auto_merge_disjoint_exdates(bv, lv, rv)
+                    {
+                        safe_changes.push(SafeChangeItem {
+                            change_id: safe_change_id(
+                                "ev",
+                                SafeChangeAction::Modified,
+                                newer_side,
+                                id,
+                            ),
+                            side: newer_side,
+                            action: SafeChangeAction::Modified,
+                            event: Some(merged),
+                            todo: None,
+                        });
                         continue;
                     }
                     event_conflicts.push(EventConflictItem {
@@ -1321,12 +1415,20 @@ pub fn apply_sync_resolution(
         }
     }
 
+    // Track events originating from remote and any remote master IDs renamed during KeepBoth,
+    // so remote child exceptions stay attached to the matching renamed master copy.
+    let mut remote_origin_ev_ids: BTreeSet<String> = BTreeSet::new();
+    let mut renamed_remote_masters: BTreeMap<String, String> = BTreeMap::new();
+
     // ── 2. Apply safe changes (honoring excluded_safe_ids) ──
     for sc in &diff.safe_changes {
         let excluded = req.excluded_safe_ids.contains(&sc.change_id);
         if let Some(ev) = &sc.event {
             match (sc.action, excluded) {
                 (SafeChangeAction::Added | SafeChangeAction::Modified, false) => {
+                    if sc.side == SyncSide::Remote {
+                        remote_origin_ev_ids.insert(ev.id.clone());
+                    }
                     final_events.insert(ev.id.clone(), ev.clone());
                 }
                 (SafeChangeAction::Deleted, false) => {
@@ -1337,6 +1439,9 @@ pub fn apply_sync_resolution(
                 }
                 (SafeChangeAction::Deleted, true) => {
                     // Deletion excluded: keep surviving item.
+                    if sc.side == SyncSide::Local {
+                        remote_origin_ev_ids.insert(ev.id.clone());
+                    }
                     final_events.insert(ev.id.clone(), ev.clone());
                 }
                 (SafeChangeAction::Modified, true) => {
@@ -1346,6 +1451,9 @@ pub fn apply_sync_resolution(
                         SyncSide::Remote => local_ev_map.get(ev.id.as_str()).copied(),
                     };
                     if let Some(orig) = revert {
+                        if sc.side == SyncSide::Local {
+                            remote_origin_ev_ids.insert(orig.id.clone());
+                        }
                         final_events.insert(orig.id.clone(), orig.clone());
                     }
                 }
@@ -1399,6 +1507,7 @@ pub fn apply_sync_resolution(
             }
             ConflictResolutionChoice::KeepRemote => {
                 if let Some(rv) = &ec.remote {
+                    remote_origin_ev_ids.insert(rv.id.clone());
                     final_events.insert(rv.id.clone(), rv.clone());
                 }
                 if ec.kind == EventConflictKind::ExactTimeCollision
@@ -1409,6 +1518,7 @@ pub fn apply_sync_resolution(
                         .copied()
                         .or_else(|| base_ev_map.get(lv.id.as_str()).copied())
                 {
+                    remote_origin_ev_ids.insert(prev.id.clone());
                     final_events.insert(prev.id.clone(), prev.clone());
                 }
             }
@@ -1421,8 +1531,13 @@ pub fn apply_sync_resolution(
                         let mut copy = rv.clone();
                         copy.id = make_unique_copy_id(&rv.id, &mut used_ev_ids);
                         copy.todo_id = None;
+                        if rv.recurrence.is_recurring() {
+                            renamed_remote_masters.insert(rv.id.clone(), copy.id.clone());
+                        }
+                        remote_origin_ev_ids.insert(copy.id.clone());
                         final_events.insert(copy.id.clone(), copy);
                     } else {
+                        remote_origin_ev_ids.insert(rv.id.clone());
                         final_events.insert(rv.id.clone(), rv.clone());
                     }
                 }
@@ -1468,12 +1583,33 @@ pub fn apply_sync_resolution(
         }
     }
 
-    // ── 5. Reconcile broken event <-> todo links ──
+    // ── 5. Reconcile broken event <-> todo links & recurring parent pointers ──
+    if !renamed_remote_masters.is_empty() {
+        for ev in final_events.values_mut() {
+            if remote_origin_ev_ids.contains(&ev.id)
+                && let Some(pid) = ev.recurrence_parent_id.as_deref()
+                && let Some(new_pid) = renamed_remote_masters.get(pid)
+            {
+                ev.recurrence_parent_id = Some(new_pid.clone());
+            }
+        }
+    }
+    let surviving_recurring_ids: BTreeSet<String> = final_events
+        .values()
+        .filter(|e| e.recurrence.is_recurring())
+        .map(|e| e.id.clone())
+        .collect();
     for ev in final_events.values_mut() {
         if let Some(tid) = ev.todo_id.as_deref()
             && !final_todos.contains_key(tid) {
                 ev.todo_id = None;
             }
+        if let Some(pid) = ev.recurrence_parent_id.as_deref()
+            && (pid == ev.id || !surviving_recurring_ids.contains(pid))
+        {
+            ev.recurrence_parent_id = None;
+            ev.original_start_date = None;
+        }
     }
     for td in final_todos.values_mut() {
         if let Some(eid) = td.scheduled_event_id.as_deref()
@@ -1544,6 +1680,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         }
     }
 
@@ -2471,5 +2610,189 @@ mod tests {
             .expect("pre-existing rescheduled local event must not be deleted");
         assert_eq!(restored_l.start_min, 9 * 60);
         assert_eq!(restored_l.end_min, 10 * 60);
+    }
+
+    #[test]
+    fn disjoint_exdates_auto_merge_and_recurring_parent_pointers_reconcile() {
+        use crate::model::RecurrenceRule;
+
+        let d1 = d(2026, 12, 1);
+        let d2 = d(2026, 12, 2);
+        let d3 = d(2026, 12, 3);
+        let d4 = d(2026, 12, 4);
+
+        // 1. Disjoint exdates additions on the same recurring master auto-merge with 0 conflicts
+        let mut base_master = mk_ev("rec-m", "Standup", d1, 9 * 60, 9 * 60 + 30);
+        base_master.recurrence = Recurrence::Daily;
+        let base = SyncBaseSnapshot {
+            rev: 1,
+            events: vec![base_master.clone()],
+            todos: vec![],
+        };
+
+        let mut local_master = base_master.clone();
+        local_master.recurrence_rule = Some(RecurrenceRule {
+            exdates: vec![d2],
+            ..Default::default()
+        });
+        let mut local_ex = mk_ev("ex-l", "Standup (Moved L)", d2, 11 * 60, 11 * 60 + 30);
+        local_ex.recurrence_parent_id = Some("rec-m".into());
+        local_ex.original_start_date = Some(d2);
+
+        let mut remote_master = base_master.clone();
+        remote_master.recurrence_rule = Some(RecurrenceRule {
+            exdates: vec![d3],
+            ..Default::default()
+        });
+        let mut remote_ex = mk_ev("ex-r", "Standup (Moved R)", d3, 14 * 60, 14 * 60 + 30);
+        remote_ex.recurrence_parent_id = Some("rec-m".into());
+        remote_ex.original_start_date = Some(d3);
+
+        let remote = mk_remote(
+            vec![remote_master, remote_ex],
+            vec![],
+            "2026-12-01T10:00:00Z",
+        );
+        let rep = compute_sync_diff(
+            Some(&base),
+            &[local_master, local_ex],
+            &[],
+            0,
+            &remote,
+            2,
+            1,
+        );
+        assert!(rep.can_auto_merge);
+        assert!(rep.event_conflicts.is_empty());
+
+        let resolved = apply_sync_resolution(
+            Some(&base),
+            &[],
+            &[],
+            &AppPrefs::default(),
+            &remote,
+            &rep,
+            &ResolutionRequest::default(),
+        );
+        let merged_m = resolved.events.iter().find(|e| e.id == "rec-m").unwrap();
+        assert_eq!(
+            merged_m.recurrence_rule.as_ref().unwrap().exdates,
+            vec![d2, d3]
+        );
+        assert!(resolved.events.iter().any(|e| e.id == "ex-l"));
+        assert!(resolved.events.iter().any(|e| e.id == "ex-r"));
+
+        // 2. Deleted master cleans up broken recurrence_parent_id on surviving exception,
+        //    and KeepBoth on a conflicting master re-points remote child exception to copied master ID
+        let mut m2_base = mk_ev("rec-k", "Sync", d1, 10 * 60, 11 * 60);
+        m2_base.recurrence = Recurrence::Weekly;
+        let mut m3_base = mk_ev("rec-del", "Old Series", d1, 15 * 60, 16 * 60);
+        m3_base.recurrence = Recurrence::Weekly;
+        let mut orphan_ex = mk_ev("ex-orphan", "Kept Local", d4, 15 * 60, 16 * 60);
+        orphan_ex.recurrence_parent_id = Some("rec-del".into());
+        orphan_ex.original_start_date = Some(d4);
+
+        let base2 = SyncBaseSnapshot {
+            rev: 2,
+            events: vec![m2_base.clone(), m3_base.clone()],
+            todos: vec![],
+        };
+
+        let mut m2_local = m2_base.clone();
+        m2_local.title = "Sync Local".into();
+        let mut m2_remote = m2_base.clone();
+        m2_remote.title = "Sync Remote".into();
+        let mut r_child = mk_ev("ex-r-child", "Remote Child", d4, 12 * 60, 13 * 60);
+        r_child.recurrence_parent_id = Some("rec-k".into());
+        r_child.original_start_date = Some(d4);
+
+        // Local adds orphan_ex (child of rec-del); Remote deletes rec-del and adds r_child (child of rec-k)
+        let remote2 = mk_remote(
+            vec![m2_remote, r_child],
+            vec![],
+            "2026-12-01T12:00:00Z",
+        );
+        let rep2 = compute_sync_diff(
+            Some(&base2),
+            &[m2_local.clone(), m3_base.clone(), orphan_ex.clone()],
+            &[],
+            0,
+            &remote2,
+            3,
+            2,
+        );
+        assert_eq!(rep2.event_conflicts.len(), 1);
+        assert_eq!(rep2.event_conflicts[0].conflict_id, "ev:mod:rec-k");
+
+        let mut req2 = ResolutionRequest::default();
+        req2.choices
+            .insert("ev:mod:rec-k".into(), ConflictResolutionChoice::KeepBoth);
+        let res2 = apply_sync_resolution(
+            Some(&base2),
+            &[m2_local, m3_base, orphan_ex],
+            &[],
+            &AppPrefs::default(),
+            &remote2,
+            &rep2,
+            &req2,
+        );
+        // rec-del was safely deleted -> ex-orphan survives as clean standalone event!
+        let ex_orph = res2.events.iter().find(|e| e.id == "ex-orphan").unwrap();
+        assert_eq!(ex_orph.recurrence_parent_id, None);
+        assert_eq!(ex_orph.original_start_date, None);
+        // KeepBoth renamed remote master to rec-k-remote -> remote child follows rec-k-remote!
+        assert!(res2.events.iter().any(|e| e.id == "rec-k-remote"));
+        let ex_rc = res2.events.iter().find(|e| e.id == "ex-r-child").unwrap();
+        assert_eq!(ex_rc.recurrence_parent_id.as_deref(), Some("rec-k-remote"));
+    }
+
+    #[test]
+    fn parent_converted_to_non_recurring_clears_child_exception_linkage() {
+        let d1 = d(2026, 12, 1);
+        let d2 = d(2026, 12, 2);
+
+        let mut base_master = mk_ev("rec-once", "Standup", d1, 9 * 60, 9 * 60 + 30);
+        base_master.recurrence = Recurrence::Daily;
+        let base = SyncBaseSnapshot {
+            rev: 1,
+            events: vec![base_master.clone()],
+            todos: vec![],
+        };
+
+        // Local adds an exception linked to rec-once
+        let mut local_ex = mk_ev("ex-local", "Standup Special", d2, 11 * 60, 11 * 60 + 30);
+        local_ex.recurrence_parent_id = Some("rec-once".into());
+        local_ex.original_start_date = Some(d2);
+
+        // Remote converts rec-once to Recurrence::None
+        let mut remote_master = base_master.clone();
+        remote_master.recurrence = Recurrence::None;
+        remote_master.recurrence_rule = None;
+        let remote = mk_remote(vec![remote_master], vec![], "2026-12-01T12:00:00Z");
+
+        let rep = compute_sync_diff(
+            Some(&base),
+            &[base_master.clone(), local_ex.clone()],
+            &[],
+            0,
+            &remote,
+            2,
+            1,
+        );
+        let resolved = apply_sync_resolution(
+            Some(&base),
+            &[base_master, local_ex],
+            &[],
+            &AppPrefs::default(),
+            &remote,
+            &rep,
+            &ResolutionRequest::default(),
+        );
+
+        let master_after = resolved.events.iter().find(|e| e.id == "rec-once").unwrap();
+        assert_eq!(master_after.recurrence, Recurrence::None);
+        let ex_after = resolved.events.iter().find(|e| e.id == "ex-local").unwrap();
+        assert_eq!(ex_after.recurrence_parent_id, None);
+        assert_eq!(ex_after.original_start_date, None);
     }
 }

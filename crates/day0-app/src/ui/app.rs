@@ -10,13 +10,14 @@ use std::sync::{
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration as StdDuration, Instant};
 
-use chrono::{Datelike, Duration, Local, NaiveDate, Timelike};
+use chrono::{Datelike, Duration, Local, NaiveDate, Timelike, Weekday};
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta,
-    ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, WindowBackgroundAppearance, div, img, point, prelude::FluentBuilder, px, rgb,
+    AnyElement, AnyWindowHandle, App, AppContext, BoxShadow, Context, Entity, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render,
+    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, TouchPhase, Window, WindowBackgroundAppearance, div, img, point,
+    prelude::FluentBuilder, px, rgb,
 };
 use crate::kit::{
     Icon, Sizable, StyledExt, Theme, ThemeMode, TitleBar,
@@ -45,8 +46,11 @@ use day0_core::layout::{
 use day0_core::model::{
     AppLang, AppPrefs, CalendarColor, CalendarEvent, CardStyle, ColorScheme, GridScrollStep,
     MAX_PREP_MINS, MonthAdjacentEvents, MonthPastEvents, MonthScrollDirection, MonthSortOrder,
-    PrepKind, Recurrence, ScreenTimeRange, TodoFilter, TodoItem, UiTheme, ViewMode,
+    PrepKind, Recurrence, RecurrenceRule, ScreenTimeRange, TodoFilter, TodoItem, UiTheme, ViewMode,
     format_minutes, weekday_long,
+};
+use day0_core::recurrence::{
+    RecurringMutationOp, RecurringMutationPlan, RecurringScope, plan_recurring_mutation,
 };
 use day0_core::nlp::{
     CandidateTier, NlTargetKind, NlTokenKind, ParsedSchedule, SlotCandidate, parse_nl_schedule,
@@ -101,9 +105,17 @@ use crate::ui::motion::{
 use crate::ui::nl_composer::{
     NlMode, rewrite_buffer_phrase, rewrite_duration_phrase, rewrite_soft_cue,
 };
+use crate::ui::recurring_scope_sheet::{
+    EventContextMenu, PendingRecurringAction, RECURRING_SHEET_SPRING,
+};
 use crate::ui::screen_time::ScreenTimeRuntime;
+use crate::ui::month::WEEKDAY_HEADER_H;
 use crate::ui::settings_menu::DENSITY_PRESETS;
 use crate::ui::settings_window::{PREFS_OPEN_SPRING, SettingsTab};
+use crate::ui::spatial_morph::{
+    MorphRect, SpatialMorphState, compute_focal_rect, compute_grid_anchor_for_focal,
+    interpolate_rect, month_underlay_rect, rubberband,
+};
 use crate::ui::view_menu::ViewMenuSub;
 
 pub(crate) const TIME_GUTTER_W: f32 = 58.0;
@@ -531,6 +543,11 @@ pub struct Day0App {
     pub(crate) draft: Option<EventDraft>,
     /// 关闭日程编辑浮层后的退场快照（仅在 `popover_open > 0.03` 的退场弹簧期间保留，收敛后清空）
     pub(crate) draft_last: Option<EventDraft>,
+    /// Apple Calendar HIG 重复日程范围确认 Sheet 状态
+    pub(crate) pending_recurring_action: Option<PendingRecurringAction>,
+    pub(crate) pending_recurring_last: Option<PendingRecurringAction>,
+    /// 独立重复例外日程卡片的右键上下文菜单
+    pub(crate) event_context_menu: Option<EventContextMenu>,
     pub(crate) popover_opened_at: Option<Instant>,
     pub(crate) popover_nudge_at: Option<Instant>,
     /// 轻浮层内联时间选择器状态：0/3=关闭，1=调开始时间，2=调结束时间
@@ -641,6 +658,9 @@ pub struct Day0App {
     /// 视图模式（网格 ↔ 议程）与天数切换时间戳（驱动轻盈过渡与议程新增日柔入）
     pub(crate) view_mode_changed_at: Option<Instant>,
     pub(crate) days_changed_at: Option<Instant>,
+    /// 日 ↔ 周 ↔ 月连续空间缩放变形状态与松手防抖代次（静止态零额外布局开销）
+    pub(crate) spatial_morph: SpatialMorphState,
+    pub(crate) morph_release_gen: u64,
     /// 最近一次拉伸时长卡片缓存（用于松手/缩成矮卡时右下角时长胶囊丝滑淡出退场）
     pub(crate) last_resize_pill: Option<(String, NaiveDate, u16)>,
     pub(crate) autoscroll_running: bool,
@@ -661,6 +681,7 @@ pub struct Day0App {
     pub(crate) grid_viewport_bounds: BoundsTracker,
     pub(crate) grid_content_bounds: BoundsTracker,
     pub(crate) month_grid_bounds: BoundsTracker,
+    pub(crate) main_canvas_bounds: BoundsTracker,
     pub(crate) todo_drawer_bounds: BoundsTracker,
     pub(crate) span_btn_bounds: BoundsTracker,
     pub(crate) settings_btn_bounds: BoundsTracker,
@@ -693,6 +714,7 @@ pub struct Day0App {
     pub(crate) nl_all_day_override: Option<bool>,
     pub(crate) nl_priority_override: Option<u8>,
     pub(crate) nl_recurrence_override: Option<Recurrence>,
+    pub(crate) nl_recurrence_rule_override: Option<Option<RecurrenceRule>>,
     pub(crate) nl_due_date_override: Option<Option<NaiveDate>>,
     pub(crate) nl_skip_schedule_override: bool,
     pub(crate) nl_spec: ParsedSchedule,
@@ -935,6 +957,7 @@ impl Day0App {
                     this.nl_all_day_override = None;
                     this.nl_priority_override = None;
                     this.nl_recurrence_override = None;
+                    this.nl_recurrence_rule_override = None;
                     this.nl_due_date_override = None;
                     this.nl_skip_schedule_override = false;
                     this.nl_debounce_gen = this.nl_debounce_gen.wrapping_add(1);
@@ -1237,6 +1260,9 @@ impl Day0App {
             lang_switch_at: None,
             draft: None,
             draft_last: None,
+            pending_recurring_action: None,
+            pending_recurring_last: None,
+            event_context_menu: None,
             popover_opened_at: None,
             popover_nudge_at: None,
             popover_time_picker: 0,
@@ -1306,6 +1332,8 @@ impl Day0App {
             zoom_hud_active: false,
             view_mode_changed_at: None,
             days_changed_at: None,
+            spatial_morph: SpatialMorphState::new(today),
+            morph_release_gen: 0,
             last_resize_pill: None,
             autoscroll_running: false,
             status_hint: None,
@@ -1323,6 +1351,7 @@ impl Day0App {
             grid_viewport_bounds: BoundsTracker::default(),
             grid_content_bounds: BoundsTracker::default(),
             month_grid_bounds: BoundsTracker::default(),
+            main_canvas_bounds: BoundsTracker::default(),
             todo_drawer_bounds: BoundsTracker::default(),
             span_btn_bounds: BoundsTracker::default(),
             settings_btn_bounds: BoundsTracker::default(),
@@ -1355,6 +1384,7 @@ impl Day0App {
             nl_all_day_override: None,
             nl_priority_override: None,
             nl_recurrence_override: None,
+            nl_recurrence_rule_override: None,
             nl_due_date_override: None,
             nl_skip_schedule_override: false,
             nl_spec: init_nl_spec,
@@ -1486,17 +1516,42 @@ impl Day0App {
     }
 
     pub(crate) fn drill_to_day_grid(&mut self, day: NaiveDate, cx: &mut Context<Self>) {
+        let prev_mode = self.prefs.view_mode;
+        let prev_anchor = self.anchor_date;
         self.day_peek = None;
         self.span_menu_open = false;
         self.view_menu_sub = None;
         self.wheel_pan_gen = self.wheel_pan_gen.wrapping_add(1);
         self.wheel_pan_px = 0.0;
         self.pan_settle = None;
-        self.anchor_date = day;
         self.selected_date = day;
         self.mini_month = NaiveDate::from_ymd_opt(day.year(), day.month(), 1).unwrap_or(day);
         self.prefs.view_mode = ViewMode::Grid;
-        self.view_mode_changed_at = Some(Instant::now());
+        self.morph_release_gen = self.morph_release_gen.wrapping_add(1);
+        if prev_mode == ViewMode::Month {
+            let days_count = self.prefs.days_count.clamp(1, 14);
+            let (month_year, month_num) = if self.spatial_morph.active {
+                (self.spatial_morph.month_year, self.spatial_morph.month_num)
+            } else {
+                (prev_anchor.year(), prev_anchor.month())
+            };
+            let grid_anchor = compute_grid_anchor_for_focal(day, days_count);
+            self.anchor_date = grid_anchor;
+            self.view_mode_changed_at = None;
+            self.spatial_morph.start_discrete(
+                false,
+                day,
+                month_year,
+                month_num,
+                grid_anchor,
+                days_count,
+                Instant::now(),
+            );
+        } else {
+            self.anchor_date = day;
+            self.spatial_morph.cancel();
+            self.view_mode_changed_at = Some(Instant::now());
+        }
         self.store.save_prefs(&self.prefs);
         cx.notify();
     }
@@ -1512,6 +1567,8 @@ impl Day0App {
         self.wheel_pan_gen = self.wheel_pan_gen.wrapping_add(1);
         self.wheel_pan_px = 0.0;
         self.pan_settle = None;
+        self.morph_release_gen = self.morph_release_gen.wrapping_add(1);
+        self.spatial_morph.cancel();
         self.anchor_date = first_of_month;
         self.selected_date = first_of_month;
         self.mini_month = first_of_month;
@@ -1687,6 +1744,8 @@ impl Day0App {
             || self.is_conflict_sheet_open()
             || self.prefs_window_open
             || self.view_menu_open
+            || self.pending_recurring_action.is_some()
+            || self.event_context_menu.is_some()
             || self.draft.is_some()
             || self.day_peek.is_some()
             || self.day_marker.is_some()
@@ -2068,9 +2127,23 @@ impl Day0App {
         }
         let prev_mode = self.prefs.view_mode;
         if prev_mode == mode {
+            if self.spatial_morph.active && matches!(mode, ViewMode::Grid | ViewMode::Month) {
+                let to_month = mode == ViewMode::Month;
+                let focal = self.spatial_morph.focal_date;
+                let my = self.spatial_morph.month_year;
+                let mn = self.spatial_morph.month_num;
+                let ga = self.spatial_morph.grid_anchor;
+                let dc = self.spatial_morph.grid_days_count;
+                self.morph_release_gen = self.morph_release_gen.wrapping_add(1);
+                self.spatial_morph
+                    .start_discrete(to_month, focal, my, mn, ga, dc, Instant::now());
+                cx.notify();
+            }
             return;
         }
         self.zoom_slider.update(cx, |s, cx| s.cancel_drag(cx));
+        self.morph_release_gen = self.morph_release_gen.wrapping_add(1);
+        let prev_anchor = self.anchor_date;
         self.prefs.view_mode = mode;
         if prev_mode == ViewMode::Year {
             self.year_index_cache.borrow_mut().take();
@@ -2105,7 +2178,77 @@ impl Day0App {
             }
             self.st_pending_scroll = true;
         }
-        self.view_mode_changed_at = Some(Instant::now());
+
+        if prev_mode == ViewMode::Grid && mode == ViewMode::Month {
+            let days_count = self.prefs.days_count.clamp(1, 14);
+            let focal = if self.spatial_morph.active {
+                self.spatial_morph.focal_date
+            } else {
+                self.grid_focal_date_default()
+            };
+            let (month_year, month_num) = if self.spatial_morph.active {
+                (self.spatial_morph.month_year, self.spatial_morph.month_num)
+            } else {
+                (focal.year(), focal.month())
+            };
+            let grid_anchor = if self.spatial_morph.active {
+                self.spatial_morph.grid_anchor
+            } else {
+                prev_anchor
+            };
+            self.selected_date = focal;
+            self.anchor_date = if focal.year() == month_year && focal.month() == month_num {
+                focal
+            } else {
+                NaiveDate::from_ymd_opt(month_year, month_num, 1).unwrap_or(focal)
+            };
+            self.mini_month =
+                NaiveDate::from_ymd_opt(month_year, month_num, 1).unwrap_or(self.anchor_date);
+            self.view_mode_changed_at = None;
+            self.spatial_morph.start_discrete(
+                true,
+                focal,
+                month_year,
+                month_num,
+                grid_anchor,
+                days_count,
+                Instant::now(),
+            );
+        } else if prev_mode == ViewMode::Month && mode == ViewMode::Grid {
+            let days_count = self.prefs.days_count.clamp(1, 14);
+            let focal = if self.spatial_morph.active {
+                self.spatial_morph.focal_date
+            } else {
+                self.month_focal_date_default()
+            };
+            let (month_year, month_num) = if self.spatial_morph.active {
+                (self.spatial_morph.month_year, self.spatial_morph.month_num)
+            } else {
+                (prev_anchor.year(), prev_anchor.month())
+            };
+            let grid_anchor = if self.spatial_morph.active {
+                self.spatial_morph.grid_anchor
+            } else {
+                compute_grid_anchor_for_focal(focal, days_count)
+            };
+            self.selected_date = focal;
+            self.anchor_date = grid_anchor;
+            self.mini_month =
+                NaiveDate::from_ymd_opt(focal.year(), focal.month(), 1).unwrap_or(focal);
+            self.view_mode_changed_at = None;
+            self.spatial_morph.start_discrete(
+                false,
+                focal,
+                month_year,
+                month_num,
+                grid_anchor,
+                days_count,
+                Instant::now(),
+            );
+        } else {
+            self.spatial_morph.cancel();
+            self.view_mode_changed_at = Some(Instant::now());
+        }
         self.store.save_prefs(&self.prefs);
         cx.notify();
     }
@@ -2121,12 +2264,54 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) {
         let clamped = count.clamp(1, 14);
-        let was_month_or_year = matches!(self.prefs.view_mode, ViewMode::Month | ViewMode::Year);
-        let changed = self.prefs.days_count != clamped || was_month_or_year;
+        let prev_mode = self.prefs.view_mode;
+        let prev_anchor = self.anchor_date;
+        let was_month = prev_mode == ViewMode::Month;
+        let was_year = prev_mode == ViewMode::Year;
+        let changed = self.prefs.days_count != clamped || was_month || was_year;
         self.prefs.days_count = clamped;
-        if was_month_or_year {
+        if was_month {
+            let focal = if self.spatial_morph.active {
+                self.spatial_morph.focal_date
+            } else {
+                self.month_focal_date_default()
+            };
+            let (month_year, month_num) = if self.spatial_morph.active {
+                (self.spatial_morph.month_year, self.spatial_morph.month_num)
+            } else {
+                (prev_anchor.year(), prev_anchor.month())
+            };
+            let grid_anchor = compute_grid_anchor_for_focal(focal, clamped);
+            self.prefs.view_mode = ViewMode::Grid;
+            self.selected_date = focal;
+            self.anchor_date = grid_anchor;
+            self.mini_month =
+                NaiveDate::from_ymd_opt(focal.year(), focal.month(), 1).unwrap_or(focal);
+            self.view_mode_changed_at = None;
+            self.morph_release_gen = self.morph_release_gen.wrapping_add(1);
+            self.spatial_morph.start_discrete(
+                false,
+                focal,
+                month_year,
+                month_num,
+                grid_anchor,
+                clamped,
+                Instant::now(),
+            );
+        } else if was_year {
+            self.morph_release_gen = self.morph_release_gen.wrapping_add(1);
+            self.spatial_morph.cancel();
             self.prefs.view_mode = ViewMode::Grid;
             self.view_mode_changed_at = Some(Instant::now());
+        } else if self.spatial_morph.active && prev_mode == ViewMode::Grid {
+            let focal = self.spatial_morph.focal_date;
+            let my = self.spatial_morph.month_year;
+            let mn = self.spatial_morph.month_num;
+            let ga = compute_grid_anchor_for_focal(focal, clamped);
+            self.anchor_date = ga;
+            self.morph_release_gen = self.morph_release_gen.wrapping_add(1);
+            self.spatial_morph
+                .start_discrete(false, focal, my, mn, ga, clamped, Instant::now());
         }
         self.day_peek = None;
         self.span_menu_open = false;
@@ -2386,6 +2571,8 @@ impl Day0App {
             || self.is_conflict_sheet_open()
             || self.prefs_window_open
             || self.view_menu_open
+            || self.pending_recurring_action.is_some()
+            || self.event_context_menu.is_some()
             || self.draft.is_some()
             || self.nl_mode == NlMode::Composing
             || self.drag.is_some()
@@ -2512,10 +2699,11 @@ impl Day0App {
             }
             self.alt_wheel_last_at = Some(now);
 
+            let mut trigger_dir: Option<i32> = None;
             if is_discrete_lines && steps.abs() >= 0.65 {
                 // 标准机械滚轮 1 格即刻响应 1 档，零残余累加防连跳
                 self.alt_wheel_accum = 0.0;
-                self.step_days_span(if steps > 0.0 { 1 } else { -1 }, cx);
+                trigger_dir = Some(if steps > 0.0 { 1 } else { -1 });
             } else {
                 // 精密触控板 / 无极滚轮平滑累加跨阈步进
                 self.alt_wheel_accum += steps;
@@ -2523,13 +2711,194 @@ impl Day0App {
                 if self.alt_wheel_accum.abs() >= THRESH {
                     let dir = if self.alt_wheel_accum > 0.0 { 1 } else { -1 };
                     self.alt_wheel_accum -= (dir as f32) * THRESH;
-                    self.step_days_span(dir, cx);
+                    trigger_dir = Some(dir);
                 }
+            }
+            if let Some(dir) = trigger_dir {
+                if !self.spatial_morph.active {
+                    if self.prefs.view_mode == ViewMode::Month && dir > 0 {
+                        if let Some(day) = self.month_date_at_point(ev.position) {
+                            self.selected_date = day;
+                        }
+                    } else if self.prefs.view_mode == ViewMode::Grid
+                        && dir < 0
+                        && self.prefs.days_count >= DAY_SPAN_OPTIONS[DAY_SPAN_OPTIONS.len() - 1]
+                    {
+                        self.selected_date = self.grid_date_at_point(ev.position);
+                    }
+                }
+                self.step_days_span(dir, cx);
             }
         }
     }
 
-    /// 精密触控板双指捏合手势：直接复刻手机版双指缩放显示密度体验。
+    #[inline]
+    pub(crate) fn should_emit_glass_blobs(&self, view: ViewMode) -> bool {
+        if !self.spatial_morph.active {
+            return true;
+        }
+        match view {
+            ViewMode::Grid => !self.spatial_morph.is_month_dominant(),
+            ViewMode::Month => self.spatial_morph.is_month_dominant(),
+            _ => false,
+        }
+    }
+
+    /// 网格正在向月视图退场（非手势拖曳）时为 `true`，供网格跳过鼠标/滚轮命中盒以免遮挡下层入场月视图点击。
+    #[inline]
+    pub(crate) fn is_grid_morph_exiting(&self) -> bool {
+        self.spatial_morph.active
+            && !self.spatial_morph.dragging
+            && self.spatial_morph.target >= 0.5
+    }
+
+    fn month_date_at_point(&self, pos: Point<Pixels>) -> Option<NaiveDate> {
+        let bounds = self.month_grid_bounds.get();
+        let mw = f32::from(bounds.size.width);
+        let mh = f32::from(bounds.size.height);
+        if mw <= 10.0 || mh <= 10.0 {
+            return None;
+        }
+        if pos.x < bounds.origin.x
+            || pos.x > bounds.origin.x + bounds.size.width
+            || pos.y < bounds.origin.y
+            || pos.y > bounds.origin.y + bounds.size.height
+        {
+            return None;
+        }
+        let grid = month_grid_dates(self.anchor_date.year(), self.anchor_date.month());
+        let weeks = grid.len() / 7;
+        if weeks == 0 {
+            return None;
+        }
+        let col = ((f32::from(pos.x - bounds.origin.x) / (mw / 7.0)).floor() as isize)
+            .clamp(0, 6) as usize;
+        let row = ((f32::from(pos.y - bounds.origin.y) / (mh / weeks as f32)).floor() as isize)
+            .clamp(0, weeks.saturating_sub(1) as isize) as usize;
+        grid.get(row * 7 + col).copied()
+    }
+
+    fn grid_date_at_point(&self, pos: Point<Pixels>) -> NaiveDate {
+        let days = self.visible_days();
+        if days.is_empty() {
+            return self.selected_date;
+        }
+        let content = self.grid_content_bounds.get();
+        let cw = f32::from(content.size.width);
+        if cw > 20.0
+            && pos.x >= content.origin.x
+            && pos.x <= content.origin.x + content.size.width
+        {
+            let idx = x_to_day_index(f32::from(pos.x - content.origin.x), cw, days.len());
+            if let Some(&day) = days.get(idx) {
+                return day;
+            }
+        }
+        self.grid_focal_date_default()
+    }
+
+    fn grid_focal_date_default(&self) -> NaiveDate {
+        let days = self.visible_days();
+        if days.contains(&self.selected_date) {
+            self.selected_date
+        } else {
+            self.anchor_date
+        }
+    }
+
+    fn month_focal_date_default(&self) -> NaiveDate {
+        let grid = month_grid_dates(self.anchor_date.year(), self.anchor_date.month());
+        if grid.contains(&self.selected_date) {
+            self.selected_date
+        } else if grid.contains(&self.today) {
+            self.today
+        } else {
+            self.anchor_date
+        }
+    }
+
+    fn schedule_morph_release(&mut self, cx: &mut Context<Self>) {
+        self.morph_release_gen = self.morph_release_gen.wrapping_add(1);
+        let expected_gen = self.morph_release_gen;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(StdDuration::from_millis(140))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.morph_release_gen == expected_gen
+                    && this.spatial_morph.active
+                    && this.spatial_morph.dragging
+                {
+                    this.release_spatial_morph(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn release_spatial_morph(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let commit_month = self.spatial_morph.release_gesture(now);
+        let focal = self.spatial_morph.focal_date;
+        let target_mode = if commit_month {
+            ViewMode::Month
+        } else {
+            ViewMode::Grid
+        };
+        if self.prefs.view_mode != target_mode {
+            self.prefs.view_mode = target_mode;
+            self.selected_date = focal;
+            if commit_month {
+                self.anchor_date = if focal.year() == self.spatial_morph.month_year
+                    && focal.month() == self.spatial_morph.month_num
+                {
+                    focal
+                } else {
+                    NaiveDate::from_ymd_opt(
+                        self.spatial_morph.month_year,
+                        self.spatial_morph.month_num,
+                        1,
+                    )
+                    .unwrap_or(focal)
+                };
+                self.mini_month = NaiveDate::from_ymd_opt(
+                    self.spatial_morph.month_year,
+                    self.spatial_morph.month_num,
+                    1,
+                )
+                .unwrap_or(self.anchor_date);
+                self.nl_mode = NlMode::Idle;
+            } else {
+                self.anchor_date = self.spatial_morph.grid_anchor;
+                self.mini_month =
+                    NaiveDate::from_ymd_opt(focal.year(), focal.month(), 1).unwrap_or(focal);
+            }
+            self.span_menu_open = false;
+            self.view_menu_sub = None;
+            self.day_peek = None;
+            self.nav_slide = None;
+            self.pan_settle = None;
+            self.wheel_pan_px = 0.0;
+            self.view_mode_changed_at = None;
+            self.numeric_rolls.reset("header-title");
+            self.schedule_prefs_save(cx);
+
+            let txt = UiText::of(self.prefs.lang);
+            if commit_month {
+                self.flash_zoom_hud(false, txt.pref_view_month.to_string(), 30, 0.0, cx);
+            } else {
+                let days = self.prefs.days_count.clamp(1, 14);
+                let label = UiText::span_trigger_label(self.prefs.lang, days);
+                self.flash_zoom_hud(false, label, days as i32, 0.0, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 精密触控板双指捏合手势：
+    /// - 变形进行态：100% 随时空中捕获、1:1 跟随指尖并由 140ms 防抖或 `TouchPhase::Ended` 动量落地；
+    /// - 网格视图：先平滑缩放行高密度，触及 `MIN_HOUR_HEIGHT` 后继续向内捏合突破阻力阈值无缝进入月视图空间变形；
+    /// - 月视图：向外张开（`delta > 0`）以指针命中日期为空间锚点 1:1 展开回时间轴。
     pub(crate) fn handle_calendar_pinch(
         &mut self,
         ev: &PinchEvent,
@@ -2540,15 +2909,143 @@ impl Day0App {
             || self.updater.modal_open
             || self.is_conflict_sheet_open()
             || self.prefs_window_open
+            || self.pending_recurring_action.is_some()
+            || self.event_context_menu.is_some()
             || self.draft.is_some()
             || self.nl_mode == NlMode::Composing
             || self.drag.is_some()
-            || ev.delta.abs() < 0.0005
         {
             return;
         }
+        match ev.phase {
+            TouchPhase::Ended => {
+                if self.spatial_morph.active && self.spatial_morph.dragging {
+                    cx.stop_propagation();
+                    self.morph_release_gen = self.morph_release_gen.wrapping_add(1);
+                    self.release_spatial_morph(cx);
+                } else {
+                    self.spatial_morph.reset_overshoot();
+                }
+                return;
+            }
+            TouchPhase::Cancelled => {
+                if self.spatial_morph.active && self.spatial_morph.dragging {
+                    cx.stop_propagation();
+                    self.morph_release_gen = self.morph_release_gen.wrapping_add(1);
+                    let stay_month = self.prefs.view_mode == ViewMode::Month;
+                    self.spatial_morph
+                        .cancel_gesture_back(stay_month, Instant::now());
+                    cx.notify();
+                } else {
+                    self.spatial_morph.reset_overshoot();
+                }
+                return;
+            }
+            TouchPhase::Started | TouchPhase::Moved => {}
+        }
+        if !ev.delta.is_finite() || ev.delta.abs() < 0.0005 {
+            return;
+        }
         cx.stop_propagation();
-        self.zoom_density_by_wheel(ev.delta * 6.5, ev.position, window, cx);
+        let now = Instant::now();
+
+        // 1. 正在空间变形（在途弹簧或跟手拖曳）：直接从实时 t 1:1 捕获接管
+        if self.spatial_morph.active {
+            let focal = self.spatial_morph.focal_date;
+            let my = self.spatial_morph.month_year;
+            let mn = self.spatial_morph.month_num;
+            let ga = self.spatial_morph.grid_anchor;
+            let dc = self.spatial_morph.grid_days_count;
+            self.spatial_morph.begin_or_update_gesture(
+                -ev.delta * 1.65,
+                self.prefs.view_mode == ViewMode::Month,
+                focal,
+                my,
+                mn,
+                ga,
+                dc,
+                now,
+            );
+            self.schedule_morph_release(cx);
+            cx.notify();
+            return;
+        }
+
+        match self.prefs.view_mode {
+            ViewMode::Grid => {
+                if self.prefs.hour_height <= MIN_HOUR_HEIGHT + 0.25 && ev.delta < 0.0 {
+                    let overshoot = self.spatial_morph.accumulate_overshoot(-ev.delta, now);
+                    if overshoot >= 0.12 {
+                        let focal = self.grid_date_at_point(ev.position);
+                        let days_count = self.prefs.days_count.clamp(1, 14);
+                        self.selected_date = focal;
+                        self.mini_month =
+                            NaiveDate::from_ymd_opt(focal.year(), focal.month(), 1)
+                                .unwrap_or(focal);
+                        let excess = (overshoot - 0.12).max(-ev.delta);
+                        self.spatial_morph.reset_overshoot();
+                        self.view_mode_changed_at = None;
+                        self.spatial_morph.begin_or_update_gesture(
+                            (excess * 1.65).max(0.01),
+                            false,
+                            focal,
+                            focal.year(),
+                            focal.month(),
+                            self.anchor_date,
+                            days_count,
+                            now,
+                        );
+                        self.schedule_morph_release(cx);
+                        cx.notify();
+                    } else {
+                        let ratio = (self.prefs.hour_height / DEFAULT_HOUR_HEIGHT).clamp(0.4, 2.0);
+                        let resist = rubberband(overshoot, 0.12);
+                        let bump = -(0.65 + (resist / 0.12) * 1.15);
+                        self.flash_zoom_hud(
+                            true,
+                            format!("{ratio:.1}×"),
+                            (ratio * 10.0).round() as i32,
+                            bump,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                } else {
+                    self.spatial_morph.reset_overshoot();
+                    self.zoom_density_by_wheel(ev.delta * 6.5, ev.position, window, cx);
+                }
+            }
+            ViewMode::Month => {
+                if ev.delta > 0.0 {
+                    let focal = self
+                        .month_date_at_point(ev.position)
+                        .unwrap_or_else(|| self.month_focal_date_default());
+                    let days_count = self.prefs.days_count.clamp(1, 14);
+                    let grid_anchor = compute_grid_anchor_for_focal(focal, days_count);
+                    let month_year = self.anchor_date.year();
+                    let month_num = self.anchor_date.month();
+                    self.day_peek = None;
+                    self.day_marker = None;
+                    self.span_menu_open = false;
+                    self.view_mode_changed_at = None;
+                    self.spatial_morph.begin_or_update_gesture(
+                        -ev.delta * 1.65,
+                        true,
+                        focal,
+                        month_year,
+                        month_num,
+                        grid_anchor,
+                        days_count,
+                        now,
+                    );
+                    self.schedule_morph_release(cx);
+                    cx.notify();
+                }
+            }
+            _ => {
+                self.zoom_density_by_wheel(ev.delta * 6.5, ev.position, window, cx);
+            }
+        }
     }
 
     /// 渲染复用自手机版的右上角轻盈悬浮缩放胶囊（`1.2×` 密度 / `5 天` 视图，带逐位滚字与弹簧自适宽）。
@@ -2877,6 +3374,10 @@ impl Day0App {
         self.day_peek = None;
         self.screen_time.inspected = None;
         self.screen_time.bucket_menu_open = false;
+        if self.spatial_morph.active {
+            self.morph_release_gen = self.morph_release_gen.wrapping_add(1);
+            self.spatial_morph.cancel();
+        }
         let btn_idx = if delta < 0 { 0 } else { 2 };
         let dir = delta.signum() as i8;
         match self.prefs.view_mode {
@@ -2943,6 +3444,10 @@ impl Day0App {
         self.day_peek = None;
         self.screen_time.inspected = None;
         self.screen_time.bucket_menu_open = false;
+        if self.spatial_morph.active {
+            self.morph_release_gen = self.morph_release_gen.wrapping_add(1);
+            self.spatial_morph.cancel();
+        }
         if self.prefs.screen_time_enabled
             && (self.prefs.view_mode == ViewMode::ScreenTime || self.prefs.grid_compare_screen_time)
         {
@@ -3050,6 +3555,12 @@ impl Day0App {
         if let Some(rec) = self.nl_recurrence_override {
             spec.recurrence = rec;
         }
+        if let Some(ref rule_ovr) = self.nl_recurrence_rule_override {
+            spec.recurrence_rule = rule_ovr.clone();
+        }
+        if !spec.recurrence.is_recurring() {
+            spec.recurrence_rule = None;
+        }
         if let Some(prio) = self.nl_priority_override {
             spec.priority = Some(prio);
         }
@@ -3132,9 +3643,11 @@ impl Day0App {
             Recurrence::Daily => Recurrence::Weekdays,
             Recurrence::Weekdays => Recurrence::Weekly,
             Recurrence::Weekly => Recurrence::Monthly,
-            Recurrence::Monthly => Recurrence::None,
+            Recurrence::Monthly => Recurrence::Yearly,
+            Recurrence::Yearly => Recurrence::None,
         };
         self.nl_recurrence_override = Some(next);
+        self.nl_recurrence_rule_override = Some(None);
         self.nl_nudge_at = Some(Instant::now());
         self.refresh_nl_solver(cx);
     }
@@ -3170,6 +3683,7 @@ impl Day0App {
         self.nl_all_day_override = None;
         self.nl_priority_override = None;
         self.nl_recurrence_override = None;
+        self.nl_recurrence_rule_override = None;
         self.nl_due_date_override = None;
         self.nl_skip_schedule_override = false;
         self.nl_candidates.clear();
@@ -3377,6 +3891,14 @@ impl Day0App {
         let notes = self.nl_spec.composed_notes(lang);
         let todo_id = format!("todo-{}", uuid::Uuid::new_v4().simple());
 
+        let nl_rec_rule = if self.nl_spec.recurrence.is_recurring() {
+            self.nl_spec
+                .recurrence_rule
+                .clone()
+                .and_then(RecurrenceRule::normalized)
+        } else {
+            None
+        };
         let linked_event = cand.as_ref().map(|c| CalendarEvent {
             id: format!("ev-{}", uuid::Uuid::new_v4().simple()),
             title: title.clone(),
@@ -3398,6 +3920,9 @@ impl Day0App {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: nl_rec_rule.clone(),
+            recurrence_parent_id: None,
+            original_start_date: None,
         });
 
         let due_date = cand.as_ref().map(|c| c.date).or(self.nl_spec.date);
@@ -3487,6 +4012,14 @@ impl Day0App {
         } else {
             self.nl_spec.prep_kind.or_default_prep()
         };
+        let nl_rec_rule = if self.nl_spec.recurrence.is_recurring() {
+            self.nl_spec
+                .recurrence_rule
+                .clone()
+                .and_then(RecurrenceRule::normalized)
+        } else {
+            None
+        };
         let main_id = format!("ev-{}", uuid::Uuid::new_v4().simple());
         created.push(CalendarEvent {
             id: main_id.clone(),
@@ -3509,6 +4042,9 @@ impl Day0App {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: nl_rec_rule,
+            recurrence_parent_id: None,
+            original_start_date: None,
         });
         if !all_day {
             if let Some((fs, fe)) = cand.followup_slot {
@@ -3533,6 +4069,9 @@ impl Day0App {
                     striped: false,
                     external_source: None,
                     external_id: None,
+                    recurrence_rule: None,
+                    recurrence_parent_id: None,
+                    original_start_date: None,
                 });
             }
         }
@@ -3652,6 +4191,31 @@ impl Day0App {
         }
     }
 
+    pub(crate) fn delete_event_on(
+        &mut self,
+        id: &str,
+        occ_date: Option<NaiveDate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ev) = self.events.iter().find(|e| e.id == id).cloned() else {
+            return;
+        };
+        if ev.recurrence.is_recurring() {
+            let occ = occ_date.unwrap_or(ev.start_date);
+            self.pending_recurring_action = Some(PendingRecurringAction::new(
+                &ev,
+                occ,
+                RecurringMutationOp::Delete,
+                "删除重复日程",
+            ));
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        self.delete_event_by_id(id, cx);
+    }
+
     pub(crate) fn delete_event_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(removed) = self.events.iter().find(|e| e.id == id).cloned() {
             if self.store.delete_event(id).is_ok() {
@@ -3725,9 +4289,10 @@ impl Day0App {
         cx.notify();
     }
 
-    pub(crate) fn open_edit_event(
+    pub(crate) fn open_edit_event_on(
         &mut self,
         id: &str,
+        occ_date: Option<NaiveDate>,
         anchor: Option<Point<Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3738,6 +4303,7 @@ impl Day0App {
         self.zoom_slider.update(cx, |s, cx| s.cancel_drag(cx));
         self.prep_slider.update(cx, |s, cx| s.cancel_drag(cx));
         self.span_menu_open = false;
+        self.event_context_menu = None;
         self.screen_time.inspected = None;
         self.screen_time.bucket_menu_open = false;
         self.ruler_drag = None;
@@ -3750,7 +4316,7 @@ impl Day0App {
         self.numeric_rolls.reset("ed-end");
         self.numeric_rolls.reset("ed-dur-pill");
         self.numeric_rolls.reset("ed-dur-row");
-        self.draft = Some(EventDraft::from_event(&ev, anchor));
+        self.draft = Some(EventDraft::from_event_on(&ev, occ_date, anchor));
         let init_prep = if ev.prep_mins > 0 {
             (ev.prep_mins.min(MAX_PREP_MINS) as f32).clamp(5.0, MAX_PREP_MINS as f32)
         } else {
@@ -3809,10 +4375,46 @@ impl Day0App {
         }
     }
 
-    /// 右键单张日程卡片切换视觉样式（支持 Ctrl+Z 撤销）：
+    /// 右键日程卡片统一入口：
+    /// - 独立重复例外卡片弹出轻量右键菜单（切换样式 / 恢复为系列默认 / 删除）；
+    /// - 重复主系列卡片切换视觉样式并弹出范围确认 Sheet；
+    /// - 普通单次日程直接切换卡片视觉样式。
+    pub(crate) fn handle_event_right_click(
+        &mut self,
+        event_id: &str,
+        occ_date: Option<NaiveDate>,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag.as_ref().is_some_and(|d| d.active) {
+            return;
+        }
+        let Some(ev) = self.events.iter().find(|e| e.id == event_id) else {
+            return;
+        };
+        if ev.is_recurring_exception() {
+            self.event_context_menu = Some(EventContextMenu {
+                event_id: event_id.to_string(),
+                anchor,
+            });
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        self.cycle_event_card_visual_on(event_id, occ_date, window, cx);
+    }
+
+    /// 右键单张日程卡片切换视觉样式（支持 Ctrl+Z 撤销与重复系列范围确认）：
     /// - 混合模式：柔和 → 色块 → 斜纹虚线 → 柔和；
     /// - 柔和 / 色块模式：常规 ↔ 斜纹虚线。
-    pub(crate) fn cycle_event_card_visual(&mut self, event_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn cycle_event_card_visual_on(
+        &mut self,
+        event_id: &str,
+        occ_date: Option<NaiveDate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.drag.as_ref().is_some_and(|d| d.active) {
             return;
         }
@@ -3836,6 +4438,21 @@ impl Day0App {
             CardStyle::Classic | CardStyle::Solid => {
                 after.striped = !after.striped;
             }
+        }
+        if before.recurrence.is_recurring() {
+            let occ = occ_date.unwrap_or(before.start_date);
+            let span = (before.end_date - before.start_date).num_days().max(0);
+            after.start_date = occ;
+            after.end_date = occ + Duration::days(span);
+            self.pending_recurring_action = Some(PendingRecurringAction::new(
+                &before,
+                occ,
+                RecurringMutationOp::Update { event: after },
+                "切换卡片样式",
+            ));
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
         }
         if let Some(draft) = self.draft.as_mut() {
             if draft.id.as_deref() == Some(event_id) {
@@ -7039,6 +7656,7 @@ impl Day0App {
             return;
         };
         let is_new = draft.id.is_none();
+        let occ_date = draft.occurrence_date;
         let title = self.draft_title_input.read(cx).value().trim().to_string();
         let notes = self.draft_notes_input.read(cx).value().trim().to_string();
         let txt = UiText::of(self.prefs.lang);
@@ -7048,6 +7666,22 @@ impl Day0App {
             title
         };
         let ev = draft.into_event(title, notes, self.prefs.day_end_mins());
+        if !is_new {
+            if let Some(orig) = self.events.iter().find(|e| e.id == ev.id).cloned() {
+                if orig.recurrence.is_recurring() {
+                    let occ = occ_date.unwrap_or(orig.start_date);
+                    self.pending_recurring_action = Some(PendingRecurringAction::new(
+                        &orig,
+                        occ,
+                        RecurringMutationOp::Update { event: ev },
+                        "更新重复日程",
+                    ));
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         self.commit_event_change(if is_new { "新建日程" } else { "更新日程" }, ev, cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -7062,11 +7696,252 @@ impl Day0App {
         let Some(draft) = self.draft.take() else {
             return;
         };
+        let occ_date = draft.occurrence_date;
         if let Some(id) = draft.id {
-            self.delete_event_by_id(&id, cx);
+            self.delete_event_on(&id, occ_date, window, cx);
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    pub(crate) fn reset_draft_exception(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prep_slider.update(cx, |s, cx| s.cancel_drag(cx));
+        self.ruler_drag = None;
+        self.ruler_expanded = false;
+        self.popover_time_picker = 0;
+        self.popover_icon_picker = false;
+        let Some(draft) = self.draft.take() else {
+            return;
+        };
+        if let Some(id) = draft.id {
+            self.reset_recurring_exception(&id, cx);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_recurring_scope_sheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_recurring_action.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn apply_recurring_mutation_scope(
+        &mut self,
+        scope: RecurringScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_recurring_action.take() else {
+            return;
+        };
+        match plan_recurring_mutation(
+            &self.events,
+            &pending.master_id,
+            pending.occurrence_date,
+            scope,
+            pending.op,
+        ) {
+            Ok(plan) => {
+                self.execute_recurring_plan(plan, pending.label, cx);
+            }
+            Err(err) => {
+                eprintln!("[day0-recurrence] plan_recurring_mutation failed: {err}");
+            }
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_recurring_exception(&mut self, exception_id: &str, cx: &mut Context<Self>) {
+        let Some(ex) = self.events.iter().find(|e| e.id == exception_id).cloned() else {
+            return;
+        };
+        let orig_date = ex.original_start_date.unwrap_or(ex.start_date);
+        match plan_recurring_mutation(
+            &self.events,
+            exception_id,
+            orig_date,
+            RecurringScope::This,
+            RecurringMutationOp::ResetException,
+        ) {
+            Ok(plan) => {
+                self.execute_recurring_plan(plan, "恢复为系列默认".to_string(), cx);
+            }
+            Err(err) => {
+                eprintln!("[day0-recurrence] reset_recurring_exception failed: {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn execute_recurring_plan(
+        &mut self,
+        mut plan: RecurringMutationPlan,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let live_deleted: Vec<CalendarEvent> = plan
+            .delete_ids
+            .iter()
+            .filter_map(|id| self.events.iter().find(|e| e.id == *id).cloned())
+            .collect();
+
+        for ev in &mut plan.upserts {
+            if let Some(cur) = self.events.iter().find(|e| e.id == ev.id) {
+                if cur.external_id.is_some() && ev.external_id.is_none() {
+                    ev.external_source = cur.external_source.clone();
+                    ev.external_id = cur.external_id.clone();
+                }
+            }
+        }
+
+        if self
+            .store
+            .apply_event_batch(&plan.upserts, &plan.delete_ids)
+            .is_err()
+        {
+            return;
+        }
+
+        let mut todos_touched = false;
+        for del_id in &plan.delete_ids {
+            self.events.retain(|e| e.id != *del_id);
+            for todo in &mut self.todos {
+                if todo.scheduled_event_id.as_deref() == Some(del_id.as_str()) {
+                    todo.scheduled_event_id = None;
+                    let _ = self.store.upsert_todo(todo);
+                    todos_touched = true;
+                }
+            }
+            if self
+                .agenda_peek
+                .as_ref()
+                .is_some_and(|(pid, _)| pid == del_id)
+            {
+                self.agenda_peek = None;
+            }
+            if self.draft.as_ref().and_then(|d| d.id.as_deref()) == Some(del_id.as_str()) {
+                self.draft = None;
+            }
+            if self
+                .focus_spotlight
+                .as_ref()
+                .is_some_and(|(sid, _, _)| sid == del_id)
+            {
+                self.focus_spotlight = None;
+            }
+        }
+        if todos_touched {
+            self.bump_todos_rev();
+        }
+
+        for ev in &plan.upserts {
+            self.apply_event_upsert_in_mem(ev.clone());
+        }
+        for removed in &live_deleted {
+            self.delete_event_from_google_if_connected(removed, cx);
+        }
+        for ev in plan.upserts {
+            self.push_event_to_google_if_connected(ev, cx);
+        }
+
+        self.bump_events_rev();
+        self.note_local_data_edit(cx);
+        self.history.push(UndoAction::MutateEventSet {
+            label: label.clone(),
+            before: plan.undo_before,
+            after: plan.undo_after,
+        });
+        self.flash_hint(UiText::action_done_hint(self.prefs.lang, &label), cx);
+    }
+
+    fn apply_event_set_transition(
+        &mut self,
+        from: &[CalendarEvent],
+        to: &[CalendarEvent],
+        cx: &mut Context<Self>,
+    ) {
+        let target_ids: HashSet<&str> = to.iter().map(|e| e.id.as_str()).collect();
+        let mut delete_ids: Vec<String> = Vec::new();
+        let mut live_deleted: Vec<CalendarEvent> = Vec::new();
+        for prev in from {
+            if !target_ids.contains(prev.id.as_str()) {
+                delete_ids.push(prev.id.clone());
+                let live = self
+                    .events
+                    .iter()
+                    .find(|e| e.id == prev.id)
+                    .cloned()
+                    .unwrap_or_else(|| prev.clone());
+                live_deleted.push(live);
+            }
+        }
+
+        let mut upserts: Vec<CalendarEvent> = Vec::with_capacity(to.len());
+        for ev in to {
+            let mut next = ev.clone();
+            if let Some(cur) = self.events.iter().find(|e| e.id == next.id) {
+                if cur.external_id.is_some() {
+                    next.external_source = cur.external_source.clone();
+                    next.external_id = cur.external_id.clone();
+                }
+            } else if next
+                .external_source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("gcal:") || s.starts_with("icloud:"))
+            {
+                next.external_source = None;
+                next.external_id = None;
+            }
+            upserts.push(next);
+        }
+
+        if self.store.apply_event_batch(&upserts, &delete_ids).is_err() {
+            return;
+        }
+
+        for del_id in &delete_ids {
+            self.events.retain(|e| e.id != *del_id);
+            for todo in &mut self.todos {
+                if todo.scheduled_event_id.as_deref() == Some(del_id.as_str()) {
+                    todo.scheduled_event_id = None;
+                    let _ = self.store.upsert_todo(todo);
+                }
+            }
+            if self
+                .agenda_peek
+                .as_ref()
+                .is_some_and(|(pid, _)| pid == del_id)
+            {
+                self.agenda_peek = None;
+            }
+            if self.draft.as_ref().and_then(|d| d.id.as_deref()) == Some(del_id.as_str()) {
+                self.draft = None;
+            }
+            if self
+                .focus_spotlight
+                .as_ref()
+                .is_some_and(|(sid, _, _)| sid == del_id)
+            {
+                self.focus_spotlight = None;
+            }
+        }
+
+        for ev in &upserts {
+            self.apply_event_upsert_in_mem(ev.clone());
+        }
+        for removed in &live_deleted {
+            self.delete_event_from_google_if_connected(removed, cx);
+        }
+        for ev in upserts {
+            self.push_event_to_google_if_connected(ev, cx);
+        }
     }
 
     /// 删除本地日程并触发远端同步删除（优先从内存中读取已异步回填的最新 `external_source`/`external_id`）。
@@ -7085,7 +7960,7 @@ impl Day0App {
         let Some(action) = self.history.pop_undo() else {
             return;
         };
-        let label = action.label();
+        let label = action.label().to_string();
         match action {
             UndoAction::UpsertEvent { before, after, .. } => match before {
                 Some(mut prev) => {
@@ -7219,9 +8094,12 @@ impl Day0App {
                     self.delete_event_with_remote_sync(&ev.id, &ev, cx);
                 }
             }
+            UndoAction::MutateEventSet { before, after, .. } => {
+                self.apply_event_set_transition(&after, &before, cx);
+            }
         }
         let txt = UiText::of(self.prefs.lang);
-        let loc_label = UiText::localize_action(self.prefs.lang, label);
+        let loc_label = UiText::localize_action(self.prefs.lang, &label);
         self.bump_events_rev();
         self.bump_todos_rev();
         self.note_local_data_edit(cx);
@@ -7232,7 +8110,7 @@ impl Day0App {
         let Some(action) = self.history.pop_redo() else {
             return;
         };
-        let label = action.label();
+        let label = action.label().to_string();
         match action {
             UndoAction::UpsertEvent { mut after, .. } => {
                 if let Some(cur) = self.events.iter().find(|e| e.id == after.id) {
@@ -7325,9 +8203,12 @@ impl Day0App {
                     }
                 }
             }
+            UndoAction::MutateEventSet { before, after, .. } => {
+                self.apply_event_set_transition(&before, &after, cx);
+            }
         }
         let txt = UiText::of(self.prefs.lang);
-        let loc_label = UiText::localize_action(self.prefs.lang, label);
+        let loc_label = UiText::localize_action(self.prefs.lang, &label);
         self.bump_events_rev();
         self.bump_todos_rev();
         self.note_local_data_edit(cx);
@@ -7917,6 +8798,9 @@ impl Day0App {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         };
         if self.store.upsert_event(&ev).is_ok() {
             let mut todo_after = todo_before.clone();
@@ -8080,6 +8964,7 @@ impl Day0App {
     pub(crate) fn start_allday_move_drag(
         &mut self,
         event_id: &str,
+        display_date: NaiveDate,
         ev: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
@@ -8090,16 +8975,29 @@ impl Day0App {
         let bounds = self.allday_bounds.get();
         let local_x = f32::from(ev.position.x - bounds.origin.x);
         let idx = x_to_day_index(local_x, f32::from(bounds.size.width), days.len());
-        let clicked_day = days.get(idx).copied().unwrap_or(event.start_date);
-        let grab_day_offset = (clicked_day - event.start_date).num_days().max(0);
-        let target_start_date = event.start_date;
-        let target_end_date = event.end_date.max(event.start_date);
+        let clicked_day = days.get(idx).copied().unwrap_or(display_date);
+        let span = (event.end_date - event.start_date).num_days().max(0);
+        let (grab_day_offset, target_start_date, target_end_date) =
+            if event.recurrence.is_recurring() {
+                (
+                    (clicked_day - display_date).num_days().max(0),
+                    display_date,
+                    display_date + Duration::days(span),
+                )
+            } else {
+                (
+                    (clicked_day - event.start_date).num_days().max(0),
+                    event.start_date,
+                    event.end_date.max(event.start_date),
+                )
+            };
         self.begin_drag(
             DragSession::new(
                 ev.position,
                 ev.modifiers.alt,
                 DragKind::MoveAllDay {
                     event,
+                    display_date,
                     grab_day_offset,
                     target_start_date,
                     target_end_date,
@@ -8113,19 +9011,26 @@ impl Day0App {
     pub(crate) fn start_allday_resize_drag(
         &mut self,
         event_id: &str,
+        display_date: NaiveDate,
         ev: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
         let Some(event) = self.events.iter().find(|e| e.id == event_id).cloned() else {
             return;
         };
-        let target_end_date = event.end_date.max(event.start_date);
+        let span = (event.end_date - event.start_date).num_days().max(0);
+        let target_end_date = if event.recurrence.is_recurring() {
+            display_date + Duration::days(span)
+        } else {
+            event.end_date.max(event.start_date)
+        };
         self.begin_drag(
             DragSession::new(
                 ev.position,
                 ev.modifiers.alt,
                 DragKind::ResizeAllDayRight {
                     event,
+                    display_date,
                     target_end_date,
                 },
             ),
@@ -8500,6 +9405,7 @@ impl Day0App {
                 target_start_date,
                 target_end_date,
                 hover_todo_drawer,
+                ..
             } => {
                 *hover_todo_drawer = is_over_todo(pos);
                 if !*hover_todo_drawer {
@@ -8513,11 +9419,17 @@ impl Day0App {
             }
             DragKind::ResizeAllDayRight {
                 event,
+                display_date,
                 target_end_date,
             } => {
                 let ax = f32::from(pos.x - allday.origin.x);
                 let col = x_to_day_index(ax, f32::from(allday.size.width), days.len());
-                *target_end_date = compute_allday_span_resize(event.start_date, days[col]);
+                let base_start = if event.recurrence.is_recurring() {
+                    *display_date
+                } else {
+                    event.start_date
+                };
+                *target_end_date = compute_allday_span_resize(base_start, days[col]);
             }
             DragKind::MoveMonthEvent {
                 target_date,
@@ -8693,10 +9605,34 @@ impl Day0App {
         if !session.active {
             // 未超过 4px 死区：卡片本体单击 → 贴靠卡片旁弹出轻浮层编辑；星期行单击 → 选中/钻入该日
             match session.kind {
-                DragKind::MoveEvent { event, .. }
-                | DragKind::MoveAllDay { event, .. }
-                | DragKind::MoveMonthEvent { event, .. } => {
-                    self.open_edit_event(&event.id, Some(ev.position), window, cx);
+                DragKind::MoveEvent {
+                    event,
+                    display_date,
+                    ..
+                }
+                | DragKind::MoveAllDay {
+                    event,
+                    display_date,
+                    ..
+                } => {
+                    self.open_edit_event_on(
+                        &event.id,
+                        Some(display_date),
+                        Some(ev.position),
+                        window,
+                        cx,
+                    );
+                }
+                DragKind::MoveMonthEvent {
+                    event, origin_date, ..
+                } => {
+                    self.open_edit_event_on(
+                        &event.id,
+                        Some(origin_date),
+                        Some(ev.position),
+                        window,
+                        cx,
+                    );
                 }
                 DragKind::ScheduleTodo { todo, .. } => {
                     if !todo.completed {
@@ -8753,23 +9689,38 @@ impl Day0App {
                         || event.effective_end_min() != target_end_min
                     {
                         if event.recurrence.is_recurring() {
-                            event.start_date += Duration::days(delta_days);
-                            event.end_date += Duration::days(delta_days);
+                            let master = self
+                                .events
+                                .iter()
+                                .find(|e| e.id == event.id)
+                                .cloned()
+                                .unwrap_or_else(|| event.clone());
+                            event.start_date = target_date;
+                            event.end_date = target_date;
+                            event.start_min = target_start_min;
+                            event.end_min = target_end_min;
+                            self.pending_recurring_action = Some(PendingRecurringAction::new(
+                                &master,
+                                display_date,
+                                RecurringMutationOp::Update { event },
+                                "移动日程",
+                            ));
+                            window.focus(&self.focus_handle, cx);
                         } else {
                             event.start_date = target_date;
                             event.end_date = target_date;
+                            event.start_min = target_start_min;
+                            event.end_min = target_end_min;
+                            self.last_dragged_event_id = Some(event.id.clone());
+                            self.commit_event_change("移动日程", event, cx);
                         }
-                        event.start_min = target_start_min;
-                        event.end_min = target_end_min;
-                        self.last_dragged_event_id = Some(event.id.clone());
-                        self.commit_event_change("移动日程", event, cx);
                     }
                 }
             }
             DragKind::ResizeTop {
                 mut event,
+                display_date,
                 target_start_min,
-                ..
             } => {
                 if event.start_min != target_start_min {
                     if !event.all_day
@@ -8780,14 +9731,32 @@ impl Day0App {
                         event.end_date = event.start_date;
                     }
                     event.start_min = target_start_min;
-                    self.last_dragged_event_id = Some(event.id.clone());
-                    self.commit_event_change("调整时长", event, cx);
+                    if event.recurrence.is_recurring() {
+                        let master = self
+                            .events
+                            .iter()
+                            .find(|e| e.id == event.id)
+                            .cloned()
+                            .unwrap_or_else(|| event.clone());
+                        event.start_date = display_date;
+                        event.end_date = display_date;
+                        self.pending_recurring_action = Some(PendingRecurringAction::new(
+                            &master,
+                            display_date,
+                            RecurringMutationOp::Update { event },
+                            "调整时长",
+                        ));
+                        window.focus(&self.focus_handle, cx);
+                    } else {
+                        self.last_dragged_event_id = Some(event.id.clone());
+                        self.commit_event_change("调整时长", event, cx);
+                    }
                 }
             }
             DragKind::ResizePrep {
                 mut event,
+                display_date,
                 target_prep_mins,
-                ..
             } => {
                 if event.prep_mins != target_prep_mins {
                     event.prep_mins = target_prep_mins;
@@ -8796,22 +9765,58 @@ impl Day0App {
                     } else if !event.prep_kind.is_active() {
                         event.prep_kind = PrepKind::Prep;
                     }
-                    self.last_dragged_event_id = Some(event.id.clone());
-                    self.commit_event_change("调整提前准备", event, cx);
+                    if event.recurrence.is_recurring() {
+                        let master = self
+                            .events
+                            .iter()
+                            .find(|e| e.id == event.id)
+                            .cloned()
+                            .unwrap_or_else(|| event.clone());
+                        event.start_date = display_date;
+                        event.end_date = display_date;
+                        self.pending_recurring_action = Some(PendingRecurringAction::new(
+                            &master,
+                            display_date,
+                            RecurringMutationOp::Update { event },
+                            "调整提前准备",
+                        ));
+                        window.focus(&self.focus_handle, cx);
+                    } else {
+                        self.last_dragged_event_id = Some(event.id.clone());
+                        self.commit_event_change("调整提前准备", event, cx);
+                    }
                 }
             }
             DragKind::ResizeBottom {
                 mut event,
+                display_date,
                 target_end_min,
-                ..
             } => {
                 if event.effective_end_min() != target_end_min {
                     if !event.all_day && event.end_date > event.start_date {
                         event.end_date = event.start_date;
                     }
                     event.end_min = target_end_min;
-                    self.last_dragged_event_id = Some(event.id.clone());
-                    self.commit_event_change("调整时长", event, cx);
+                    if event.recurrence.is_recurring() {
+                        let master = self
+                            .events
+                            .iter()
+                            .find(|e| e.id == event.id)
+                            .cloned()
+                            .unwrap_or_else(|| event.clone());
+                        event.start_date = display_date;
+                        event.end_date = display_date;
+                        self.pending_recurring_action = Some(PendingRecurringAction::new(
+                            &master,
+                            display_date,
+                            RecurringMutationOp::Update { event },
+                            "调整时长",
+                        ));
+                        window.focus(&self.focus_handle, cx);
+                    } else {
+                        self.last_dragged_event_id = Some(event.id.clone());
+                        self.commit_event_change("调整时长", event, cx);
+                    }
                 }
             }
             DragKind::CreateTimed {
@@ -8829,6 +9834,7 @@ impl Day0App {
             }
             DragKind::MoveAllDay {
                 mut event,
+                display_date,
                 target_start_date,
                 target_end_date,
                 hover_todo_drawer,
@@ -8836,6 +9842,25 @@ impl Day0App {
             } => {
                 if hover_todo_drawer {
                     self.convert_event_to_todo(event, cx);
+                } else if event.recurrence.is_recurring() {
+                    if target_start_date != display_date {
+                        let master = self
+                            .events
+                            .iter()
+                            .find(|e| e.id == event.id)
+                            .cloned()
+                            .unwrap_or_else(|| event.clone());
+                        let span = (target_end_date - target_start_date).num_days().max(0);
+                        event.start_date = target_start_date;
+                        event.end_date = target_start_date + Duration::days(span);
+                        self.pending_recurring_action = Some(PendingRecurringAction::new(
+                            &master,
+                            display_date,
+                            RecurringMutationOp::Update { event },
+                            "移动全天日程",
+                        ));
+                        window.focus(&self.focus_handle, cx);
+                    }
                 } else if event.start_date != target_start_date || event.end_date != target_end_date
                 {
                     event.start_date = target_start_date;
@@ -8845,9 +9870,30 @@ impl Day0App {
             }
             DragKind::ResizeAllDayRight {
                 mut event,
+                display_date,
                 target_end_date,
             } => {
-                if event.end_date != target_end_date {
+                if event.recurrence.is_recurring() {
+                    let span = (event.end_date - event.start_date).num_days().max(0);
+                    let orig_occ_end = display_date + Duration::days(span);
+                    if target_end_date != orig_occ_end {
+                        let master = self
+                            .events
+                            .iter()
+                            .find(|e| e.id == event.id)
+                            .cloned()
+                            .unwrap_or_else(|| event.clone());
+                        event.start_date = display_date;
+                        event.end_date = target_end_date.max(display_date);
+                        self.pending_recurring_action = Some(PendingRecurringAction::new(
+                            &master,
+                            display_date,
+                            RecurringMutationOp::Update { event },
+                            "调整跨天长度",
+                        ));
+                        window.focus(&self.focus_handle, cx);
+                    }
+                } else if event.end_date != target_end_date {
                     event.end_date = target_end_date;
                     self.commit_event_change("调整跨天长度", event, cx);
                 }
@@ -8863,11 +9909,31 @@ impl Day0App {
                 } else if let Some(td) = target_date {
                     let delta_days = (td - origin_date).num_days();
                     if delta_days != 0 {
-                        event.start_date += Duration::days(delta_days);
-                        event.end_date += Duration::days(delta_days);
-                        self.selected_date = td;
-                        self.last_dragged_event_id = Some(event.id.clone());
-                        self.commit_event_change("移动日程", event, cx);
+                        if event.recurrence.is_recurring() {
+                            let master = self
+                                .events
+                                .iter()
+                                .find(|e| e.id == event.id)
+                                .cloned()
+                                .unwrap_or_else(|| event.clone());
+                            let span = (event.end_date - event.start_date).num_days().max(0);
+                            event.start_date = td;
+                            event.end_date = td + Duration::days(span);
+                            self.selected_date = td;
+                            self.pending_recurring_action = Some(PendingRecurringAction::new(
+                                &master,
+                                origin_date,
+                                RecurringMutationOp::Update { event },
+                                "移动日程",
+                            ));
+                            window.focus(&self.focus_handle, cx);
+                        } else {
+                            event.start_date += Duration::days(delta_days);
+                            event.end_date += Duration::days(delta_days);
+                            self.selected_date = td;
+                            self.last_dragged_event_id = Some(event.id.clone());
+                            self.commit_event_change("移动日程", event, cx);
+                        }
                     }
                 }
             }
@@ -8947,7 +10013,48 @@ impl Day0App {
             }
             return;
         }
+        if self.pending_recurring_action.is_some() {
+            match ev.keystroke.key.as_str() {
+                "escape" => self.dismiss_recurring_scope_sheet(window, cx),
+                "up" | "backtab" => {
+                    if let Some(p) = self.pending_recurring_action.as_mut() {
+                        p.move_focus(-1);
+                        cx.notify();
+                    }
+                }
+                "down" => {
+                    if let Some(p) = self.pending_recurring_action.as_mut() {
+                        p.move_focus(1);
+                        cx.notify();
+                    }
+                }
+                "tab" => {
+                    if let Some(p) = self.pending_recurring_action.as_mut() {
+                        let delta = if ev.keystroke.modifiers.shift { -1 } else { 1 };
+                        p.move_focus(delta);
+                        cx.notify();
+                    }
+                }
+                "enter" | "space" => {
+                    let chosen = self
+                        .pending_recurring_action
+                        .as_ref()
+                        .and_then(|p| p.focused_scope());
+                    if let Some(scope) = chosen {
+                        self.apply_recurring_mutation_scope(scope, window, cx);
+                    } else {
+                        self.dismiss_recurring_scope_sheet(window, cx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if ev.keystroke.key == "escape" {
+            if self.event_context_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
             if self.drag.is_some() {
                 self.cancel_drag(cx);
                 self.flash_hint(UiText::of(self.prefs.lang).hint_drag_cancelled, cx);
@@ -8956,6 +10063,13 @@ impl Day0App {
             if self.nl_mode == NlMode::Composing {
                 self.close_nl_composer(window, cx);
                 return;
+            }
+            if let Some(d) = self.draft.as_mut() {
+                if d.rec_menu_open {
+                    d.rec_menu_open = false;
+                    cx.notify();
+                    return;
+                }
             }
             if self.draft.is_some() {
                 self.close_draft(window, cx);
@@ -9047,6 +10161,8 @@ impl Day0App {
 
         let modal_blocking = self.updater.modal_open
             || self.is_conflict_sheet_open()
+            || self.pending_recurring_action.is_some()
+            || self.event_context_menu.is_some()
             || self.prefs_window_open
             || self.settings_open
             || self.view_menu_open
@@ -10941,6 +12057,209 @@ impl Day0App {
                     ),
             )
     }
+    /// 渲染日/周时间轴 ↔ 月视图连续空间缩放变形双层栈（仅 `spatial_morph.active` 时挂载，静止零开销）。
+    fn render_spatial_morph_stack(
+        &mut self,
+        canvas_w: f32,
+        canvas_h: f32,
+        pal: Day0Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let reduce = cx.reduce_motion();
+        let dark = self.prefs.dark_mode;
+        let t_raw = self.spatial_morph.t;
+        let t_clamped = t_raw.clamp(0.0, 1.0);
+        let dragging = self.spatial_morph.dragging;
+        let mid = t_clamped > 0.01 && t_clamped < 0.99;
+        let block_month = dragging || (mid && self.spatial_morph.target < 0.5);
+        let block_grid = dragging || (mid && self.spatial_morph.target >= 0.5);
+
+        let exiting_guard = |id: &'static str| {
+            div()
+                .id(id)
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        };
+
+        if reduce {
+            let entering_month = self.spatial_morph.target >= 0.5;
+            let show_month = entering_month || t_clamped > 0.01;
+            let show_grid = !entering_month || (1.0 - t_clamped) > 0.01;
+            let month_layer = show_month.then(|| {
+                let month_view = self.render_month_view(canvas_w, pal, window, cx);
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .opacity(t_clamped)
+                    .child(month_view)
+                    .when(block_month, |el| {
+                        el.child(exiting_guard("morph-exiting-month-guard"))
+                    })
+                    .into_any_element()
+            });
+            let grid_layer = show_grid.then(|| {
+                let grid_view = self
+                    .render_calendar_grid(canvas_w.max(240.0), pal, window, cx)
+                    .into_any_element();
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .opacity(1.0 - t_clamped)
+                    .child(grid_view)
+                    .when(block_grid, |el| {
+                        el.child(exiting_guard("morph-exiting-grid-guard"))
+                    })
+                    .into_any_element()
+            });
+            let (bottom_layer, top_layer) = if entering_month {
+                (grid_layer, month_layer)
+            } else {
+                (month_layer, grid_layer)
+            };
+            return div()
+                .id("spatial-morph-stage")
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .h_full()
+                .overflow_hidden()
+                .bg(pal.bg_window)
+                .on_pinch(cx.listener(Self::handle_calendar_pinch))
+                .on_scroll(cx.listener(Self::handle_calendar_scroll))
+                .when_some(bottom_layer, |el, layer| el.child(layer))
+                .when_some(top_layer, |el, layer| el.child(layer))
+                .into_any_element();
+        }
+
+        let viewport = MorphRect {
+            x: 0.0,
+            y: 0.0,
+            w: canvas_w.max(1.0),
+            h: canvas_h.max(1.0),
+        };
+        let focal_rect = compute_focal_rect(
+            self.spatial_morph.focal_date,
+            self.spatial_morph.month_year,
+            self.spatial_morph.month_num,
+            Weekday::Mon,
+            viewport.w,
+            viewport.h,
+            WEEKDAY_HEADER_H,
+            self.spatial_morph.grid_days_count,
+        );
+        let grid_rect = interpolate_rect(viewport, focal_rect, t_raw);
+        let month_rect = month_underlay_rect(viewport, focal_rect, t_clamped);
+
+        let month_op = self.spatial_morph.month_opacity();
+        let grid_op = self.spatial_morph.grid_opacity();
+        let show_grid_layer = grid_op > 0.01;
+        let frost_alpha = self.spatial_morph.frost_veil_alpha(dark);
+        let rim_vis = smoothstep(0.0, 0.14, t_clamped) * (1.0 - smoothstep(0.84, 1.0, t_clamped));
+        let rim_border = if dark {
+            gpui::white().alpha(0.24 * rim_vis)
+        } else {
+            pal.border.alpha(0.88 * rim_vis)
+        };
+        let top_specular = gpui::white().alpha((if dark { 0.30 } else { 0.76 }) * rim_vis);
+
+        let month_view = self.render_month_view(month_rect.w, pal, window, cx);
+        let grid_view = show_grid_layer.then(|| {
+            self.render_calendar_grid(grid_rect.w.max(240.0), pal, window, cx)
+                .into_any_element()
+        });
+
+        div()
+            .id("spatial-morph-stage")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .h_full()
+            .overflow_hidden()
+            .bg(pal.bg_window)
+            .on_pinch(cx.listener(Self::handle_calendar_pinch))
+            .on_scroll(cx.listener(Self::handle_calendar_scroll))
+            // Layer 1: Month 全月网格底层（围绕焦点中心 1.06 → 1.00 微缩落位）
+            .child(
+                div()
+                    .absolute()
+                    .left(px(month_rect.x))
+                    .top(px(month_rect.y))
+                    .w(px(month_rect.w))
+                    .h(px(month_rect.h))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .opacity(month_op)
+                    .child(month_view)
+                    .when(block_month, |el| {
+                        el.child(exiting_guard("morph-exiting-month-guard"))
+                    }),
+            )
+            // Layer 2: Liquid Glass 焦平面霜雾（t = 0.5 峰值，两端归零）
+            .when(frost_alpha > 0.002, |el| {
+                el.child(div().absolute().inset_0().bg(if dark {
+                    pal.bg_elevated.alpha(frost_alpha)
+                } else {
+                    gpui::white().alpha(frost_alpha)
+                }))
+            })
+            // Layer 3: Lead Grid 视口壳（圆角 0→12px + 1px Liquid Glass 镜面亮边）
+            // 退场至月视图时由 `grid.rs` 跳过全部鼠标命中盒且不挂载 `exiting_guard`，确保下层入场月视图零死点击；
+            // `grid_op <= 0.01` 时直接卸除整个前景壳，零额外绘制与命中开销。
+            .when_some(grid_view, |el, grid_view| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(grid_rect.x))
+                        .top(px(grid_rect.y))
+                        .w(px(grid_rect.w))
+                        .h(px(grid_rect.h))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .rounded(px(12.0 * t_clamped))
+                        .when(rim_vis > 0.01, |el| {
+                            el.border_1()
+                                .border_color(rim_border)
+                                .shadow(vec![BoxShadow {
+                                    color: gpui::black()
+                                        .alpha((if dark { 0.34 } else { 0.12 }) * rim_vis),
+                                    offset: point(px(0.0), px(6.0 * rim_vis)),
+                                    blur_radius: px(22.0 * rim_vis),
+                                    spread_radius: px(0.0),
+                                    inset: false,
+                                }])
+                        })
+                        .opacity(grid_op)
+                        .child(grid_view)
+                        .when(rim_vis > 0.01, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(8.0))
+                                    .right(px(8.0))
+                                    .h(px(1.0))
+                                    .bg(top_specular),
+                            )
+                        })
+                        .when(dragging && block_grid, |el| {
+                            el.child(exiting_guard("morph-exiting-grid-guard"))
+                        }),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 impl Focusable for Day0App {
@@ -11030,6 +12349,17 @@ impl Render for Day0App {
             window,
             cx,
         );
+        let recurring_sheet_open_t = spring(
+            "day0-recurring-sheet-open",
+            if self.pending_recurring_action.is_some() {
+                1.0_f32
+            } else {
+                0.0_f32
+            },
+            RECURRING_SHEET_SPRING,
+            window,
+            cx,
+        );
         let update_open_t = spring(
             "day0-update-modal-open",
             if self.updater.modal_open {
@@ -11113,6 +12443,11 @@ impl Render for Day0App {
         } else if popover_open <= 0.03 {
             self.draft_last = None;
         }
+        if self.pending_recurring_action.is_some() {
+            self.pending_recurring_last = self.pending_recurring_action.clone();
+        } else if recurring_sheet_open_t <= 0.03 {
+            self.pending_recurring_last = None;
+        }
         if self.day_peek.is_some() {
             self.day_peek_last = self.day_peek;
         } else if day_peek_open_t <= 0.03 {
@@ -11128,6 +12463,8 @@ impl Render for Day0App {
         }
 
         let is_glass = self.is_glass();
+        let reduce = cx.reduce_motion();
+        let now = Instant::now();
         let win_size = window.viewport_size();
         let win_w = f32::from(win_size.width);
         let win_h = f32::from(win_size.height);
@@ -11137,6 +12474,19 @@ impl Render for Day0App {
         let right_t = (right_w / 296.0).clamp(0.0, 1.0);
 
         let avail_w = (win_w - left_w - right_w).max(320.0);
+        let mc_b = self.main_canvas_bounds.get();
+        let measured_cw = f32::from(mc_b.size.width);
+        let measured_ch = f32::from(mc_b.size.height);
+        let canvas_w = if measured_cw > 40.0 {
+            measured_cw
+        } else {
+            avail_w
+        };
+        let canvas_h = if measured_ch > 40.0 {
+            measured_ch
+        } else {
+            (win_h - 92.0).max(160.0)
+        };
 
         // 全屏不透明新手引导开启（且未进入收尾透出动画）时短路跳过背后隐藏主视图，消除 60–144 FPS 无用全量布局
         if self.onboarding_open && self.onboarding_closing_at.is_none() {
@@ -11153,21 +12503,35 @@ impl Render for Day0App {
                 .when_some(onboarding_overlay, |el, ob| el.child(ob));
         }
 
+        // 步进日↔周↔月连续空间缩放物理弹簧与落地 240ms 焦点光环（静止零 RAF）
+        if self.spatial_morph.active && self.spatial_morph.step(now, reduce) {
+            window.request_animation_frame();
+        }
+        self.spatial_morph.prune_focal_pulse(reduce, now);
+        if self.spatial_morph.has_active_focal_pulse(reduce, now) {
+            window.request_animation_frame();
+        }
+
         // 先求值主画布，确保 glass_blobs 填充本帧精确卡片坐标，再构建侧栏与浮层（0 帧延迟）
         if is_glass {
             self.glass_blobs.borrow_mut().clear();
         }
-        let main_view: AnyElement = match self.prefs.view_mode {
-            ViewMode::Grid => self
-                .render_calendar_grid(avail_w, pal, window, cx)
-                .into_any_element(),
-            ViewMode::Month => self.render_month_view(avail_w, pal, window, cx),
-            ViewMode::Year => self.render_year_view(avail_w, pal, window, cx),
-            ViewMode::Agenda => self.render_agenda_view(pal, window, cx).into_any_element(),
-            ViewMode::ScreenTime => self
-                .render_screen_time_view(avail_w, pal, window, cx)
-                .into_any_element(),
+        let main_view: AnyElement = if self.spatial_morph.active {
+            self.render_spatial_morph_stack(canvas_w, canvas_h, pal, window, cx)
+        } else {
+            match self.prefs.view_mode {
+                ViewMode::Grid => self
+                    .render_calendar_grid(avail_w, pal, window, cx)
+                    .into_any_element(),
+                ViewMode::Month => self.render_month_view(avail_w, pal, window, cx),
+                ViewMode::Year => self.render_year_view(avail_w, pal, window, cx),
+                ViewMode::Agenda => self.render_agenda_view(pal, window, cx).into_any_element(),
+                ViewMode::ScreenTime => self
+                    .render_screen_time_view(avail_w, pal, window, cx)
+                    .into_any_element(),
+            }
         };
+        let zoom_hud_overlay = self.render_zoom_hud_overlay(pal, window, cx);
 
         let left_panel = if left_w > 0.5 {
             Some(
@@ -11199,6 +12563,9 @@ impl Render for Day0App {
             self.render_day_marker_popover(day_marker_open_t, pal, window, cx);
         let st_popover = self.render_screen_time_popover(st_popover_open_t, pal, window, cx);
         let conflict_pill = self.render_conflict_floating_pill(conflict_pill_t, pal, cx);
+        let recurring_scope_sheet =
+            self.render_recurring_scope_sheet(recurring_sheet_open_t, pal, cx);
+        let event_ctx_menu = self.render_event_context_menu(pal, window, cx);
         let conflict_sheet =
             self.render_conflict_sheet(conflict_sheet_open_t, pal, window, cx);
         let onboarding_overlay = self.render_onboarding_overlay(pal, window, cx);
@@ -11249,16 +12616,30 @@ impl Render for Day0App {
                             .child(self.render_sub_header(left_w, avail_w, nav_kick, pal, window, cx))
                             .child(
                                 div()
+                                    .relative()
                                     .flex_1()
                                     .min_h_0()
                                     .w_full()
                                     .overflow_hidden()
                                     .flex()
-                                    .child(main_view),
+                                    .child(main_view)
+                                    .child(self.main_canvas_bounds.overlay())
+                                    .when_some(zoom_hud_overlay, |el, hud| el.child(hud)),
                             )
                             .into_any_element()
                     } else {
-                        main_view
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .flex()
+                            .child(main_view)
+                            .child(self.main_canvas_bounds.overlay())
+                            .when_some(zoom_hud_overlay, |el, hud| el.child(hud))
+                            .into_any_element()
                     })
                     .when_some(right_panel, |el, d| el.child(d)),
             )
@@ -11324,12 +12705,14 @@ impl Render for Day0App {
             .when(self.updater.modal_open || update_open_t > 0.03, |el| {
                 el.child(self.render_update_modal(update_open_t, pal, window, cx))
             })
-            .when_some(conflict_sheet, |el, sheet| el.child(sheet))
             .when_some(todo_ghost, |el, ghost| el.child(ghost))
             .when_some(month_drag_ghost, |el, ghost| el.child(ghost))
             .when_some(draft_for_render, |el, draft| {
                 el.child(self.render_event_popover(&draft, popover_open, pal, window, cx))
             })
+            .when_some(event_ctx_menu, |el, menu| el.child(menu))
+            .when_some(recurring_scope_sheet, |el, sheet| el.child(sheet))
+            .when_some(conflict_sheet, |el, sheet| el.child(sheet))
             .when(self.nl_mode == NlMode::Picking, |el| {
                 el.child(self.render_nl_picking_bar(pal, cx))
             })

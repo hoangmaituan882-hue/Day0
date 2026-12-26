@@ -209,6 +209,43 @@ class Day0Bridge {
   }
 
   ({
+    List<CalendarEvent> events,
+    bool canUndo,
+    bool canRedo,
+    int eventsRev,
+    String? primaryEventId,
+  })
+  mutateRecurringEvent({
+    required String masterId,
+    required DateTime occurrenceDate,
+    RecurringScope scope = RecurringScope.thisOnly,
+    required RecurringMutationOp op,
+    CalendarEvent? event,
+    String? label,
+    bool recordUndo = true,
+  }) {
+    final req = <String, dynamic>{
+      'master_id': masterId,
+      'occurrence_date': formatIsoDate(dateOnly(occurrenceDate)),
+      'scope': scope.toJson(),
+      'op': op.toJson(),
+      'record_undo': recordUndo,
+    };
+    if (event != null) req['event'] = event.toJson();
+    if (label != null && label.trim().isNotEmpty) req['label'] = label.trim();
+    final res = invoke('mutate_recurring_event', req);
+    return (
+      events: ((res['events'] as List<dynamic>?) ?? const [])
+          .map((e) => CalendarEvent.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      canUndo: (res['can_undo'] as bool?) ?? false,
+      canRedo: (res['can_redo'] as bool?) ?? false,
+      eventsRev: (res['events_rev'] as num?)?.toInt() ?? 0,
+      primaryEventId: res['primary_event_id'] as String?,
+    );
+  }
+
+  ({
     CalendarEvent? syncedEvent,
     bool canUndo,
     bool canRedo,
@@ -486,6 +523,9 @@ class Day0Bridge {
     CalendarColor? color,
     NlTargetKind? target,
     bool? allDay,
+    Recurrence? recurrence,
+    RecurrenceRule? recurrenceRule,
+    bool hasRecurrenceRuleOverride = false,
     required Set<CalendarColor> hiddenColors,
   }) {
     final req = <String, dynamic>{
@@ -507,6 +547,10 @@ class Day0Bridge {
     if (color != null) req['color'] = color.toJson();
     if (target != null) req['target'] = target.toJson();
     if (allDay != null) req['all_day'] = allDay;
+    if (recurrence != null) req['recurrence'] = recurrence.toJson();
+    if (hasRecurrenceRuleOverride || recurrenceRule != null) {
+      req['recurrence_rule'] = recurrenceRule?.normalized()?.toJson();
+    }
 
     final res = invoke('parse_solve_nl', req);
     return (

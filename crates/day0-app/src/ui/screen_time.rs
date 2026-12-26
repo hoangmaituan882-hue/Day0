@@ -2046,6 +2046,7 @@ impl Day0App {
         pal: Day0Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let interactive = !self.is_grid_morph_exiting();
         let dark = self.prefs.dark_mode;
         let start_y = (block.start_min as f32 / 60.0) * hour_h;
         let end_y = (block.end_min.max(block.start_min + 1) as f32 / 60.0) * hour_h;
@@ -2082,26 +2083,26 @@ impl Day0App {
                 .h(px(height))
                 .rounded(px(999.0))
                 .bg(bar.alpha(if dark { 0.78 } else { 0.72 }))
-                .hover(|s| s.bg(bar))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        let blk = day_arc
-                            .as_ref()
-                            .and_then(|d| d.blocks.get(idx))
-                            .or_else(|| {
-                                this.screen_time
-                                    .day_data(block_date)
-                                    .and_then(|d| d.blocks.get(idx))
-                            })
-                            .cloned();
-                        if let Some(blk) = blk {
-                            this.open_screen_time_inspector(blk, ev.position, cx);
-                        }
-                    }),
-                )
+                .when(interactive, |el| {
+                    el.hover(|s| s.bg(bar)).cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let blk = day_arc
+                                .as_ref()
+                                .and_then(|d| d.blocks.get(idx))
+                                .or_else(|| {
+                                    this.screen_time
+                                        .day_data(block_date)
+                                        .and_then(|d| d.blocks.get(idx))
+                                })
+                                .cloned();
+                            if let Some(blk) = blk {
+                                this.open_screen_time_inspector(blk, ev.position, cx);
+                            }
+                        }),
+                    )
+                })
                 .into_any_element();
         }
 
@@ -2115,27 +2116,29 @@ impl Day0App {
                 .h(px(height))
                 .rounded(px(self.prefs.card_radius((height * 0.45).clamp(2.0, 4.5))))
                 .bg(bar.alpha(if dark { 0.34 } else { 0.24 }))
-                .hover(|s| s.bg(bar.alpha(if dark { 0.50 } else { 0.38 })))
-                .cursor_pointer()
                 .overflow_hidden()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        let blk = day_arc
-                            .as_ref()
-                            .and_then(|d| d.blocks.get(idx))
-                            .or_else(|| {
-                                this.screen_time
-                                    .day_data(block_date)
+                .when(interactive, |el| {
+                    el.hover(|s| s.bg(bar.alpha(if dark { 0.50 } else { 0.38 })))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                let blk = day_arc
+                                    .as_ref()
                                     .and_then(|d| d.blocks.get(idx))
-                            })
-                            .cloned();
-                        if let Some(blk) = blk {
-                            this.open_screen_time_inspector(blk, ev.position, cx);
-                        }
-                    }),
-                )
+                                    .or_else(|| {
+                                        this.screen_time
+                                            .day_data(block_date)
+                                            .and_then(|d| d.blocks.get(idx))
+                                    })
+                                    .cloned();
+                                if let Some(blk) = blk {
+                                    this.open_screen_time_inspector(blk, ev.position, cx);
+                                }
+                            }),
+                        )
+                })
                 .when(height >= 6.0, |el| {
                     el.child(
                         div()
@@ -2163,27 +2166,27 @@ impl Day0App {
                 .bg(bg)
                 .border_1()
                 .border_color(border)
-                .hover(|s| s.bg(bg_hover))
-                .cursor_pointer()
                 .overflow_hidden()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        let blk = day_arc
-                            .as_ref()
-                            .and_then(|d| d.blocks.get(idx))
-                            .or_else(|| {
-                                this.screen_time
-                                    .day_data(block_date)
-                                    .and_then(|d| d.blocks.get(idx))
-                            })
-                            .cloned();
-                        if let Some(blk) = blk {
-                            this.open_screen_time_inspector(blk, ev.position, cx);
-                        }
-                    }),
-                )
+                .when(interactive, |el| {
+                    el.hover(|s| s.bg(bg_hover)).cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let blk = day_arc
+                                .as_ref()
+                                .and_then(|d| d.blocks.get(idx))
+                                .or_else(|| {
+                                    this.screen_time
+                                        .day_data(block_date)
+                                        .and_then(|d| d.blocks.get(idx))
+                                })
+                                .cloned();
+                            if let Some(blk) = blk {
+                                this.open_screen_time_inspector(blk, ev.position, cx);
+                            }
+                        }),
+                    )
+                })
                 .child(
                     div()
                         .absolute()
@@ -2246,27 +2249,27 @@ impl Day0App {
             .bg(bg)
             .border_1()
             .border_color(border)
-            .hover(|s| s.bg(bg_hover))
-            .cursor_pointer()
             .overflow_hidden()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    let blk = day_arc
-                        .as_ref()
-                        .and_then(|d| d.blocks.get(idx))
-                        .or_else(|| {
-                            this.screen_time
-                                .day_data(block_date)
-                                .and_then(|d| d.blocks.get(idx))
-                        })
-                        .cloned();
-                    if let Some(blk) = blk {
-                        this.open_screen_time_inspector(blk, ev.position, cx);
-                    }
-                }),
-            )
+            .when(interactive, |el| {
+                el.hover(|s| s.bg(bg_hover)).cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let blk = day_arc
+                            .as_ref()
+                            .and_then(|d| d.blocks.get(idx))
+                            .or_else(|| {
+                                this.screen_time
+                                    .day_data(block_date)
+                                    .and_then(|d| d.blocks.get(idx))
+                            })
+                            .cloned();
+                        if let Some(blk) = blk {
+                            this.open_screen_time_inspector(blk, ev.position, cx);
+                        }
+                    }),
+                )
+            })
             // 左侧 2.5px 圆角分类竖条
             .child(
                 div()
@@ -2589,7 +2592,6 @@ impl Day0App {
         self.rendered_hour_h = hour_h;
 
         let (nav_x, nav_op) = self.evaluate_nav_slide(reduce, window);
-        let zoom_hud_overlay = self.render_zoom_hud_overlay(pal, window, cx);
         let show_control_labels = avail_w >= 680.0;
 
         let fold_idx = if fold_away { 0.0_f32 } else { 1.0_f32 };
@@ -3459,8 +3461,7 @@ impl Day0App {
                                     ),
                             ),
                     )
-                    .vertical_scrollbar(&self.st_scroll)
-                    .when_some(zoom_hud_overlay, |el, hud| el.child(hud)),
+                    .vertical_scrollbar(&self.st_scroll),
             )
             .into_any_element()
     }
@@ -3522,7 +3523,6 @@ impl Day0App {
         let content_w = (avail_w - TIME_GUTTER_W).max(320.0);
         let col_w = content_w / 7.0;
         let pan_px = self.evaluate_pan_offset(reduce, window);
-        let zoom_hud_overlay = self.render_zoom_hud_overlay(pal, window, cx);
 
         // 零深拷贝读取每周 7 天 `Arc<ScreenTimeDayData>`
         let per_day: Vec<(NaiveDate, Option<Arc<ScreenTimeDayData>>)> = days
@@ -3858,8 +3858,7 @@ impl Day0App {
                                     ),
                             ),
                     )
-                    .vertical_scrollbar(&self.st_scroll)
-                    .when_some(zoom_hud_overlay, |el, hud| el.child(hud)),
+                    .vertical_scrollbar(&self.st_scroll),
             )
             .into_any_element()
     }

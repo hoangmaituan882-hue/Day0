@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -7,7 +8,10 @@ use chrono::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::model::{CalendarColor, CalendarEvent, MAX_DAY_END_MINS, PrepKind, Recurrence};
+use crate::model::{
+    CalendarColor, CalendarEvent, MAX_DAY_END_MINS, MonthlyRuleMode, PrepKind, Recurrence,
+    RecurrenceEnd, RecurrenceRule,
+};
 
 /// 单条 iCal (`.ics`) 订阅源配置（支持 Google 日历秘密地址、iCloud、节假日订阅等）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,19 +203,68 @@ pub fn parse_oauth_token_response(raw: &str) -> Result<OAuthTokenReply, String> 
     })
 }
 
-fn weekday_to_ics_code(wd: chrono::Weekday) -> &'static str {
-    match wd {
-        chrono::Weekday::Mon => "MO",
-        chrono::Weekday::Tue => "TU",
-        chrono::Weekday::Wed => "WE",
-        chrono::Weekday::Thu => "TH",
-        chrono::Weekday::Fri => "FR",
-        chrono::Weekday::Sat => "SA",
-        chrono::Weekday::Sun => "SU",
+fn ics_code_to_weekday_idx(code: &str) -> Option<u8> {
+    match code {
+        "MO" => Some(0),
+        "TU" => Some(1),
+        "WE" => Some(2),
+        "TH" => Some(3),
+        "FR" => Some(4),
+        "SA" => Some(5),
+        "SU" => Some(6),
+        _ => None,
     }
 }
 
-fn parse_rrule_string(rrule: &str, start_date: NaiveDate) -> Recurrence {
+fn weekday_idx_to_ics_code(idx: u8) -> &'static str {
+    match idx {
+        0 => "MO",
+        1 => "TU",
+        2 => "WE",
+        3 => "TH",
+        4 => "FR",
+        5 => "SA",
+        _ => "SU",
+    }
+}
+
+fn parse_rrule_until(val: &str) -> Option<NaiveDate> {
+    let v = val.trim();
+    if v.len() == 8 && v.bytes().all(|b| b.is_ascii_digit()) {
+        return NaiveDate::parse_from_str(v, "%Y%m%d").ok();
+    }
+    if v.ends_with('Z') && v.len() >= 16 {
+        let ndt = NaiveDateTime::parse_from_str(v.get(..15)?, "%Y%m%dT%H%M%S").ok()?;
+        if v.get(9..15) == Some("235959") {
+            return Some(ndt.date());
+        }
+        let utc = chrono::Utc.from_utc_datetime(&ndt);
+        return Some(utc.with_timezone(&Local).date_naive());
+    }
+    if v.len() >= 15 {
+        let ndt = NaiveDateTime::parse_from_str(v.get(..15)?, "%Y%m%dT%H%M%S").ok()?;
+        return Some(ndt.date());
+    }
+    None
+}
+
+fn parse_ordinal_byday(token: &str) -> Option<(i8, u8)> {
+    if token.len() < 3 || !token.is_ascii() {
+        return None;
+    }
+    let split = token.len() - 2;
+    let wd = ics_code_to_weekday_idx(&token[split..])?;
+    let ord: i8 = token[..split].parse().ok()?;
+    if matches!(ord, 1..=4 | -1) {
+        Some((ord, wd))
+    } else {
+        None
+    }
+}
+
+/// 解析 RFC 5545 `RRULE`（支持 DAILY/WEEKLY/MONTHLY/YEARLY、INTERVAL=1..99、
+/// 多选星期 `BYDAY=TU,TH`、月度序数 `BYDAY=2TU`/`-1FR`、`UNTIL` 与 `COUNT`）。
+pub fn parse_rrule_full(rrule: &str, start_date: NaiveDate) -> (Recurrence, Option<RecurrenceRule>) {
     let trimmed = rrule.trim();
     let body = trimmed
         .strip_prefix("RRULE:")
@@ -219,8 +272,11 @@ fn parse_rrule_string(rrule: &str, start_date: NaiveDate) -> Recurrence {
         .unwrap_or(trimmed);
 
     let mut freq: Option<&str> = None;
+    let mut interval: u16 = 1;
+    let mut end = RecurrenceEnd::Never;
     let mut byday: Option<String> = None;
     let mut bymonthday: Option<String> = None;
+    let mut bymonth: Option<String> = None;
 
     for part in body.split(';') {
         let part = part.trim();
@@ -238,88 +294,235 @@ fn parse_rrule_string(rrule: &str, start_date: NaiveDate) -> Recurrence {
                     "DAILY" => "DAILY",
                     "WEEKLY" => "WEEKLY",
                     "MONTHLY" => "MONTHLY",
-                    _ => return Recurrence::None,
+                    "YEARLY" => "YEARLY",
+                    _ => return (Recurrence::None, None),
                 });
             }
-            "INTERVAL" => {
-                if val.parse::<u32>().ok() != Some(1) {
-                    return Recurrence::None;
-                }
-            }
-            "COUNT" | "UNTIL" | "BYMONTH" | "BYYEARDAY" | "BYWEEKNO" | "BYSETPOS" => {
-                return Recurrence::None;
-            }
-            "BYMONTHDAY" => {
-                bymonthday = Some(val);
-            }
-            "BYDAY" => {
-                byday = Some(val);
+            "INTERVAL" => match val.parse::<u16>() {
+                Ok(n) if (1..=99).contains(&n) => interval = n,
+                _ => return (Recurrence::None, None),
+            },
+            "COUNT" => match val.parse::<u32>() {
+                Ok(c) if c > 0 => end = RecurrenceEnd::Count(c),
+                _ => return (Recurrence::None, None),
+            },
+            "UNTIL" => match parse_rrule_until(&val) {
+                Some(d) => end = RecurrenceEnd::Until(d),
+                None => return (Recurrence::None, None),
+            },
+            "BYMONTHDAY" => bymonthday = Some(val),
+            "BYMONTH" => bymonth = Some(val),
+            "BYDAY" => byday = Some(val),
+            "BYYEARDAY" | "BYWEEKNO" | "BYSETPOS" | "BYHOUR" | "BYMINUTE" | "BYSECOND" => {
+                return (Recurrence::None, None);
             }
             "WKST" => {}
             _ => {}
         }
     }
 
-    match freq {
+    let mut rule = RecurrenceRule {
+        interval,
+        by_weekdays: 0,
+        monthly_mode: MonthlyRuleMode::DayOfMonth,
+        end,
+        exdates: Vec::new(),
+    };
+
+    let rec = match freq {
         Some("DAILY") => {
-            if byday.is_some() || bymonthday.is_some() {
-                Recurrence::None
-            } else {
-                Recurrence::Daily
+            if byday.is_some() || bymonthday.is_some() || bymonth.is_some() {
+                return (Recurrence::None, None);
             }
+            Recurrence::Daily
         }
         Some("WEEKLY") => {
-            if bymonthday.is_some() {
-                return Recurrence::None;
+            if bymonthday.is_some() || bymonth.is_some() {
+                return (Recurrence::None, None);
             }
             match byday.as_deref() {
                 None => Recurrence::Weekly,
                 Some(days) => {
-                    let mut set: Vec<&str> = days
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    set.sort_unstable();
-                    set.dedup();
-                    if set == ["FR", "MO", "TH", "TU", "WE"] {
+                    let mut mask = 0u8;
+                    for tok in days.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let Some(wd) = ics_code_to_weekday_idx(tok) else {
+                            return (Recurrence::None, None);
+                        };
+                        mask |= 1u8 << wd;
+                    }
+                    if mask == 0 {
+                        return (Recurrence::None, None);
+                    }
+                    let orig_bit = 1u8 << start_date.weekday().num_days_from_monday();
+                    if mask == 0b001_1111 {
                         Recurrence::Weekdays
-                    } else if set.len() == 1 && set[0] == weekday_to_ics_code(start_date.weekday())
-                    {
+                    } else if mask == orig_bit {
                         Recurrence::Weekly
                     } else {
-                        Recurrence::None
+                        rule.by_weekdays = mask;
+                        Recurrence::Weekly
                     }
                 }
             }
         }
         Some("MONTHLY") => {
-            if byday.is_some() {
-                return Recurrence::None;
+            if bymonth.is_some() {
+                return (Recurrence::None, None);
             }
-            match bymonthday.as_deref() {
-                None => Recurrence::Monthly,
-                Some(raw_md) => {
-                    if raw_md.parse::<u32>().ok() == Some(start_date.day()) {
-                        Recurrence::Monthly
-                    } else {
-                        Recurrence::None
+            if let Some(days) = byday.as_deref() {
+                if bymonthday.is_some() {
+                    return (Recurrence::None, None);
+                }
+                let parts: Vec<&str> = days
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.len() != 1 {
+                    return (Recurrence::None, None);
+                }
+                let Some((nth, weekday)) = parse_ordinal_byday(parts[0]) else {
+                    return (Recurrence::None, None);
+                };
+                rule.monthly_mode = MonthlyRuleMode::NthWeekday { nth, weekday };
+                Recurrence::Monthly
+            } else {
+                match bymonthday.as_deref() {
+                    None => Recurrence::Monthly,
+                    Some(raw_md) => {
+                        if raw_md.parse::<u32>().ok() == Some(start_date.day()) {
+                            Recurrence::Monthly
+                        } else {
+                            return (Recurrence::None, None);
+                        }
                     }
                 }
             }
         }
-        _ => Recurrence::None,
-    }
+        Some("YEARLY") => {
+            if byday.is_some() {
+                return (Recurrence::None, None);
+            }
+            if let Some(raw_m) = bymonth.as_deref()
+                && raw_m.parse::<u32>().ok() != Some(start_date.month())
+            {
+                return (Recurrence::None, None);
+            }
+            if let Some(raw_md) = bymonthday.as_deref()
+                && raw_md.parse::<u32>().ok() != Some(start_date.day())
+            {
+                return (Recurrence::None, None);
+            }
+            Recurrence::Yearly
+        }
+        _ => return (Recurrence::None, None),
+    };
+
+    (rec, rule.normalized())
 }
 
-fn recurrence_to_rrule(rec: Recurrence) -> Option<&'static str> {
-    match rec {
-        Recurrence::None => None,
-        Recurrence::Daily => Some("RRULE:FREQ=DAILY"),
-        Recurrence::Weekdays => Some("RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"),
-        Recurrence::Weekly => Some("RRULE:FREQ=WEEKLY"),
-        Recurrence::Monthly => Some("RRULE:FREQ=MONTHLY"),
+/// 将 Day0 重复规则编码为标准 RFC 5545 `RRULE:...` 字符串。
+pub fn recurrence_to_rrule(rec: Recurrence, rule: Option<&RecurrenceRule>) -> Option<String> {
+    if !rec.is_recurring() {
+        return None;
     }
+    let interval = rule.map_or(1, |r| r.interval.clamp(1, 99));
+    let by_weekdays = rule.map_or(0, |r| r.by_weekdays & 0x7F);
+    let monthly_mode = rule.map_or(MonthlyRuleMode::DayOfMonth, |r| r.monthly_mode);
+    let end = rule.map_or(RecurrenceEnd::Never, |r| r.end);
+
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    match rec {
+        Recurrence::None => return None,
+        Recurrence::Daily => parts.push("FREQ=DAILY".to_string()),
+        Recurrence::Weekdays => {
+            parts.push("FREQ=WEEKLY".to_string());
+            if interval > 1 {
+                parts.push(format!("INTERVAL={interval}"));
+            }
+            parts.push("BYDAY=MO,TU,WE,TH,FR".to_string());
+        }
+        Recurrence::Weekly => {
+            parts.push("FREQ=WEEKLY".to_string());
+            if interval > 1 {
+                parts.push(format!("INTERVAL={interval}"));
+            }
+            if by_weekdays != 0 {
+                let days = (0..7u8)
+                    .filter(|&i| (by_weekdays & (1u8 << i)) != 0)
+                    .map(weekday_idx_to_ics_code)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                parts.push(format!("BYDAY={days}"));
+            }
+        }
+        Recurrence::Monthly => {
+            parts.push("FREQ=MONTHLY".to_string());
+            if interval > 1 {
+                parts.push(format!("INTERVAL={interval}"));
+            }
+            if let MonthlyRuleMode::NthWeekday { nth, weekday } = monthly_mode {
+                let clean_nth = match nth {
+                    1..=4 => nth,
+                    n if n < 0 => -1,
+                    _ => 4,
+                };
+                parts.push(format!(
+                    "BYDAY={}{}",
+                    clean_nth,
+                    weekday_idx_to_ics_code(weekday.min(6))
+                ));
+            }
+        }
+        Recurrence::Yearly => {
+            parts.push("FREQ=YEARLY".to_string());
+            if interval > 1 {
+                parts.push(format!("INTERVAL={interval}"));
+            }
+        }
+    }
+
+    if rec == Recurrence::Daily && interval > 1 {
+        parts.push(format!("INTERVAL={interval}"));
+    }
+
+    match end {
+        RecurrenceEnd::Never => {}
+        RecurrenceEnd::Until(d) => parts.push(format!("UNTIL={}", d.format("%Y%m%d"))),
+        RecurrenceEnd::Count(n) if n > 0 => parts.push(format!("COUNT={n}")),
+        RecurrenceEnd::Count(_) => {}
+    }
+
+    Some(format!("RRULE:{}", parts.join(";")))
+}
+
+fn parse_exdate_values(params: &str, val: &str) -> Vec<NaiveDate> {
+    let mut out = Vec::new();
+    for part in val.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some((d, _, _)) = parse_ics_datetime(params, tok) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn format_exdate_ics_line(exdates: &[NaiveDate]) -> Option<String> {
+    if exdates.is_empty() {
+        return None;
+    }
+    let mut sorted = exdates.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let list = sorted
+        .iter()
+        .map(|d| d.format("%Y%m%d").to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!("EXDATE;VALUE=DATE:{list}"))
 }
 
 fn parse_gcal_rfc3339_to_local(s: &str) -> Option<(NaiveDate, u16)> {
@@ -431,7 +634,7 @@ pub fn parse_single_gcal_item(
     let notes = compose_notes_with_location(desc, loc);
     let color = gcal_color_to_day0(item.get("colorId").and_then(Value::as_str));
 
-    let recurrence = item
+    let (recurrence, mut recurrence_rule) = item
         .get("recurrence")
         .and_then(Value::as_array)
         .and_then(|arr| {
@@ -439,8 +642,45 @@ pub fn parse_single_gcal_item(
                 .filter_map(Value::as_str)
                 .find(|s| s.to_uppercase().starts_with("RRULE:"))
         })
-        .map(|s| parse_rrule_string(s, start_date))
-        .unwrap_or(Recurrence::None);
+        .map(|s| parse_rrule_full(s, start_date))
+        .unwrap_or((Recurrence::None, None));
+
+    if recurrence.is_recurring()
+        && let Some(arr) = item.get("recurrence").and_then(Value::as_array)
+    {
+        let mut exdates = Vec::new();
+        for entry in arr.iter().filter_map(Value::as_str) {
+            if let Some((lhs, val)) = entry.split_once(':') {
+                let (prop, params) = lhs.split_once(';').unwrap_or((lhs, ""));
+                if prop.trim().eq_ignore_ascii_case("EXDATE") {
+                    exdates.extend(parse_exdate_values(params, val));
+                }
+            }
+        }
+        if !exdates.is_empty() {
+            let mut rule = recurrence_rule.unwrap_or_default();
+            rule.exdates.extend(exdates);
+            recurrence_rule = rule.normalized();
+        }
+    }
+
+    let recurrence_parent_id = item
+        .get("recurringEventId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|pid| stable_external_event_id(source_tag, pid));
+    let original_start_date = item.get("originalStartTime").and_then(|ost| {
+        ost.get("date")
+            .and_then(Value::as_str)
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .or_else(|| {
+                ost.get("dateTime")
+                    .and_then(Value::as_str)
+                    .and_then(parse_gcal_rfc3339_to_local)
+                    .map(|(d, _)| d)
+            })
+    });
 
     let status = item.get("status").and_then(Value::as_str).unwrap_or("confirmed");
     let striped = status.eq_ignore_ascii_case("tentative");
@@ -466,6 +706,9 @@ pub fn parse_single_gcal_item(
         striped,
         external_source: Some(source_tag.to_string()),
         external_id: Some(ext_id.to_string()),
+        recurrence_rule,
+        recurrence_parent_id,
+        original_start_date,
     })
 }
 
@@ -551,8 +794,16 @@ pub fn event_to_gcal_payload(ev: &CalendarEvent) -> Value {
         }
     }
 
-    if let Some(rrule) = recurrence_to_rrule(ev.recurrence) {
-        obj.insert("recurrence".into(), json!([rrule]));
+    if let Some(rrule) = recurrence_to_rrule(ev.recurrence, ev.recurrence_rule.as_ref()) {
+        let mut lines = vec![rrule];
+        if let Some(ex_line) = ev
+            .recurrence_rule
+            .as_ref()
+            .and_then(|r| format_exdate_ics_line(&r.exdates))
+        {
+            lines.push(ex_line);
+        }
+        obj.insert("recurrence".into(), json!(lines));
     }
     Value::Object(obj)
 }
@@ -814,6 +1065,8 @@ pub fn parse_ics_events_with_source(
     let mut dtend: Option<(NaiveDate, Option<u16>, bool)> = None;
     let mut duration: Option<Duration> = None;
     let mut raw_rrule: Option<String> = None;
+    let mut exdates: Vec<NaiveDate> = Vec::new();
+    let mut recurrence_id: Option<NaiveDate> = None;
     let mut status = String::new();
     let mut seq_idx = 0usize;
 
@@ -829,6 +1082,8 @@ pub fn parse_ics_events_with_source(
             dtend = None;
             duration = None;
             raw_rrule = None;
+            exdates.clear();
+            recurrence_id = None;
             status.clear();
             continue;
         }
@@ -895,12 +1150,29 @@ pub fn parse_ics_events_with_source(
                 };
                 let notes = compose_notes_with_location(&desc, &location);
                 let striped = status.eq_ignore_ascii_case("TENTATIVE");
-                let recurrence = raw_rrule
+                let (recurrence, mut recurrence_rule) = raw_rrule
                     .as_deref()
-                    .map(|r| parse_rrule_string(r, sd))
-                    .unwrap_or(Recurrence::None);
+                    .map(|r| parse_rrule_full(r, sd))
+                    .unwrap_or((Recurrence::None, None));
+                if recurrence.is_recurring() && !exdates.is_empty() {
+                    let mut rule = recurrence_rule.unwrap_or_default();
+                    rule.exdates.extend(exdates.iter().copied());
+                    recurrence_rule = rule.normalized();
+                }
+                let (event_id, recurrence_parent_id, original_start_date) =
+                    if let Some(orig_d) = recurrence_id {
+                        let parent_id = stable_external_event_id(&source_tag, &ext_id);
+                        let unique_key = format!("{ext_id}#{}", orig_d.format("%Y%m%d"));
+                        (
+                            stable_external_event_id(&source_tag, &unique_key),
+                            Some(parent_id),
+                            Some(orig_d),
+                        )
+                    } else {
+                        (stable_external_event_id(&source_tag, &ext_id), None, None)
+                    };
                 out.push(CalendarEvent {
-                    id: stable_external_event_id(&source_tag, &ext_id),
+                    id: event_id,
                     title,
                     notes,
                     start_date: sd,
@@ -920,6 +1192,9 @@ pub fn parse_ics_events_with_source(
                     striped,
                     external_source: Some(source_tag.clone()),
                     external_id: Some(ext_id),
+                    recurrence_rule,
+                    recurrence_parent_id,
+                    original_start_date,
                 });
             }
             continue;
@@ -940,10 +1215,43 @@ pub fn parse_ics_events_with_source(
             "DTEND" => dtend = parse_ics_datetime(params, val),
             "DURATION" => duration = parse_ics_duration(val),
             "RRULE" => raw_rrule = Some(val.trim().to_string()),
+            "EXDATE" => exdates.extend(parse_exdate_values(params, val)),
+            "RECURRENCE-ID" => {
+                if let Some((d, _, _)) = parse_ics_datetime(params, val) {
+                    recurrence_id = Some(d);
+                }
+            }
             "STATUS" => status = val.trim().to_string(),
             _ => {}
         }
     }
+
+    // RFC 5545 §3.8.4.4: a RECURRENCE-ID override implicitly suppresses that occurrence
+    // on the matching recurring master even when no redundant EXDATE is present.
+    let mut implicit_exdates: HashMap<String, Vec<NaiveDate>> = HashMap::new();
+    for ev in &out {
+        if let (Some(pid), Some(orig_d)) = (
+            ev.recurrence_parent_id.as_deref(),
+            ev.original_start_date,
+        ) {
+            implicit_exdates
+                .entry(pid.to_string())
+                .or_default()
+                .push(orig_d);
+        }
+    }
+    if !implicit_exdates.is_empty() {
+        for ev in &mut out {
+            if ev.recurrence.is_recurring()
+                && let Some(dates) = implicit_exdates.get(&ev.id)
+            {
+                let mut rule = ev.recurrence_rule.take().unwrap_or_default();
+                rule.exdates.extend(dates.iter().copied());
+                ev.recurrence_rule = rule.normalized();
+            }
+        }
+    }
+
     out
 }
 
@@ -988,15 +1296,35 @@ pub fn export_events_to_ics(events: &[CalendarEvent]) -> String {
     out.push_str("CALSCALE:GREGORIAN\r\n");
     out.push_str("METHOD:PUBLISH\r\n");
 
+    let master_uids: HashMap<&str, String> = events
+        .iter()
+        .filter(|ev| ev.recurrence_parent_id.is_none())
+        .map(|ev| {
+            let raw_uid = ev
+                .external_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(ev.id.as_str());
+            (ev.id.as_str(), normalize_ics_uid(raw_uid, &ev.id))
+        })
+        .collect();
+
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     for ev in events {
         out.push_str("BEGIN:VEVENT\r\n");
-        let raw_uid = ev
-            .external_id
+        let uid = ev
+            .recurrence_parent_id
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ev.id.as_str());
-        let uid = normalize_ics_uid(raw_uid, &ev.id);
+            .and_then(|pid| master_uids.get(pid))
+            .cloned()
+            .unwrap_or_else(|| {
+                let raw_uid = ev
+                    .external_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ev.id.as_str());
+                normalize_ics_uid(raw_uid, &ev.id)
+            });
         out.push_str(&format!("UID:{uid}\r\n"));
         out.push_str(&format!("DTSTAMP:{stamp}\r\n"));
         out.push_str(&format!("SUMMARY:{}\r\n", escape_ics_text(&ev.title)));
@@ -1029,8 +1357,21 @@ pub fn export_events_to_ics(events: &[CalendarEvent]) -> String {
                 em % 60
             ));
         }
-        if let Some(rrule) = recurrence_to_rrule(ev.recurrence) {
+        if let Some(rrule) = recurrence_to_rrule(ev.recurrence, ev.recurrence_rule.as_ref()) {
             out.push_str(&format!("{rrule}\r\n"));
+            if let Some(ex_line) = ev
+                .recurrence_rule
+                .as_ref()
+                .and_then(|r| format_exdate_ics_line(&r.exdates))
+            {
+                out.push_str(&format!("{ex_line}\r\n"));
+            }
+        }
+        if let Some(orig_d) = ev.original_start_date {
+            out.push_str(&format!(
+                "RECURRENCE-ID;VALUE=DATE:{}\r\n",
+                orig_d.format("%Y%m%d")
+            ));
         }
         if ev.striped {
             out.push_str("STATUS:TENTATIVE\r\n");
@@ -1075,8 +1416,21 @@ pub fn export_single_event_to_ics(ev: &CalendarEvent, uid: &str) -> String {
         out.push_str(&format!("DTSTART:{start_utc}\r\n"));
         out.push_str(&format!("DTEND:{end_utc}\r\n"));
     }
-    if let Some(rrule) = recurrence_to_rrule(ev.recurrence) {
+    if let Some(rrule) = recurrence_to_rrule(ev.recurrence, ev.recurrence_rule.as_ref()) {
         out.push_str(&format!("{rrule}\r\n"));
+        if let Some(ex_line) = ev
+            .recurrence_rule
+            .as_ref()
+            .and_then(|r| format_exdate_ics_line(&r.exdates))
+        {
+            out.push_str(&format!("{ex_line}\r\n"));
+        }
+    }
+    if let Some(orig_d) = ev.original_start_date {
+        out.push_str(&format!(
+            "RECURRENCE-ID;VALUE=DATE:{}\r\n",
+            orig_d.format("%Y%m%d")
+        ));
     }
     if ev.striped {
         out.push_str("STATUS:TENTATIVE\r\n");
@@ -1298,6 +1652,9 @@ END:VCALENDAR\r\n";
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         };
         let payload = event_to_gcal_payload(&overnight);
         assert!(payload["end"]["dateTime"]
@@ -1313,53 +1670,296 @@ END:VCALENDAR\r\n";
         assert_eq!(reparsed[0].end_date, overnight.end_date);
         assert_eq!(reparsed[0].end_min, overnight.end_min);
 
-        // 3. Complex RRULEs with INTERVAL>1 / COUNT / UNTIL / partial BYDAY must return Recurrence::None,
-        //    while standard Google/Apple single-day BYDAY/BYMONTHDAY matching start_date stays recurring.
+        // 3. Full RFC 5545 RRULE parsing (FREQ=YEARLY, INTERVAL, multi-BYDAY, ordinal BYDAY, UNTIL, COUNT)
         let thu = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(); // Thursday, 24th
-        assert_eq!(parse_rrule_string("RRULE:FREQ=DAILY", thu), Recurrence::Daily);
+        assert_eq!(parse_rrule_full("RRULE:FREQ=DAILY", thu), (Recurrence::Daily, None));
         assert_eq!(
-            parse_rrule_string("RRULE:FREQ=DAILY;INTERVAL=1", thu),
-            Recurrence::Daily
+            parse_rrule_full("RRULE:FREQ=DAILY;INTERVAL=1", thu),
+            (Recurrence::Daily, None)
         );
         assert_eq!(
-            parse_rrule_string("RRULE:FREQ=DAILY;INTERVAL=2", thu),
-            Recurrence::None
+            parse_rrule_full("RRULE:FREQ=DAILY;INTERVAL=2", thu),
+            (
+                Recurrence::Daily,
+                Some(RecurrenceRule {
+                    interval: 2,
+                    ..Default::default()
+                })
+            )
         );
         assert_eq!(
-            parse_rrule_string("RRULE:FREQ=DAILY;COUNT=5", thu),
-            Recurrence::None
+            parse_rrule_full("RRULE:FREQ=DAILY;COUNT=5", thu),
+            (
+                Recurrence::Daily,
+                Some(RecurrenceRule {
+                    end: RecurrenceEnd::Count(5),
+                    ..Default::default()
+                })
+            )
         );
         assert_eq!(
-            parse_rrule_string("RRULE:FREQ=WEEKLY;UNTIL=20261231T235959Z", thu),
-            Recurrence::None
+            parse_rrule_full("RRULE:FREQ=WEEKLY;UNTIL=20261231T235959Z", thu),
+            (
+                Recurrence::Weekly,
+                Some(RecurrenceRule {
+                    end: RecurrenceEnd::Until(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()),
+                    ..Default::default()
+                })
+            )
         );
         assert_eq!(
-            parse_rrule_string("RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR", thu),
-            Recurrence::None
+            parse_rrule_full("RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR", thu),
+            (
+                Recurrence::Weekly,
+                Some(RecurrenceRule {
+                    by_weekdays: (1 << 0) | (1 << 2) | (1 << 4),
+                    ..Default::default()
+                })
+            )
         );
         assert_eq!(
-            parse_rrule_string("RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", thu),
-            Recurrence::Weekdays
+            parse_rrule_full("RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", thu),
+            (Recurrence::Weekdays, None)
         );
         assert_eq!(
-            parse_rrule_string("RRULE:FREQ=WEEKLY;WKST=SU", thu),
-            Recurrence::Weekly
+            parse_rrule_full("RRULE:FREQ=WEEKLY;WKST=SU", thu),
+            (Recurrence::Weekly, None)
         );
         assert_eq!(
-            parse_rrule_string("RRULE:FREQ=WEEKLY;WKST=SU;BYDAY=TH", thu),
-            Recurrence::Weekly
+            parse_rrule_full("RRULE:FREQ=WEEKLY;WKST=SU;BYDAY=TH", thu),
+            (Recurrence::Weekly, None)
         );
         assert_eq!(
-            parse_rrule_string("RRULE:FREQ=WEEKLY;BYDAY=MO", thu),
-            Recurrence::None
+            parse_rrule_full("RRULE:FREQ=MONTHLY;BYMONTHDAY=24", thu),
+            (Recurrence::Monthly, None)
         );
         assert_eq!(
-            parse_rrule_string("RRULE:FREQ=MONTHLY;BYMONTHDAY=24", thu),
-            Recurrence::Monthly
+            parse_rrule_full("RRULE:FREQ=MONTHLY;BYDAY=2TU", thu),
+            (
+                Recurrence::Monthly,
+                Some(RecurrenceRule {
+                    monthly_mode: MonthlyRuleMode::NthWeekday { nth: 2, weekday: 1 },
+                    ..Default::default()
+                })
+            )
         );
         assert_eq!(
-            parse_rrule_string("RRULE:FREQ=MONTHLY;BYMONTHDAY=15", thu),
-            Recurrence::None
+            parse_rrule_full("RRULE:FREQ=MONTHLY;INTERVAL=2;BYDAY=-1FR;COUNT=6", thu),
+            (
+                Recurrence::Monthly,
+                Some(RecurrenceRule {
+                    interval: 2,
+                    monthly_mode: MonthlyRuleMode::NthWeekday {
+                        nth: -1,
+                        weekday: 4,
+                    },
+                    end: RecurrenceEnd::Count(6),
+                    ..Default::default()
+                })
+            )
         );
+        assert_eq!(
+            parse_rrule_full("RRULE:FREQ=YEARLY;INTERVAL=2", thu),
+            (
+                Recurrence::Yearly,
+                Some(RecurrenceRule {
+                    interval: 2,
+                    ..Default::default()
+                })
+            )
+        );
+        // Unsupported BYSETPOS still safely downgrades to Recurrence::None
+        assert_eq!(
+            parse_rrule_full("RRULE:FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1", thu),
+            (Recurrence::None, None)
+        );
+    }
+
+    #[test]
+    fn ics_full_rrule_exdate_and_recurrence_id_roundtrip() {
+        let ics = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:series-adv-1@day0.local\r\n\
+SUMMARY:Biweekly Sync\r\n\
+DTSTART:20261201T100000\r\n\
+DTEND:20261201T110000\r\n\
+RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH;UNTIL=20270331\r\n\
+EXDATE;VALUE=DATE:20261203,20261217\r\n\
+EXDATE;TZID=Asia/Shanghai:20261231T100000\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:series-adv-1@day0.local\r\n\
+RECURRENCE-ID;VALUE=DATE:20261203\r\n\
+SUMMARY:Biweekly Sync (Moved)\r\n\
+DTSTART:20261204T150000\r\n\
+DTEND:20261204T160000\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:yearly-1@day0.local\r\n\
+SUMMARY:Annual Review\r\n\
+DTSTART;VALUE=DATE:20260615\r\n\
+DTEND;VALUE=DATE:20260616\r\n\
+RRULE:FREQ=YEARLY;COUNT=5\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+        let events = parse_ics_events(ics, "adv", CalendarColor::Sky);
+        assert_eq!(events.len(), 3);
+        let master = &events[0];
+        let exc = &events[1];
+        let yearly = &events[2];
+
+        assert_eq!(master.recurrence, Recurrence::Weekly);
+        let m_rule = master.recurrence_rule.as_ref().expect("rule parsed");
+        assert_eq!(m_rule.interval, 2);
+        assert_eq!(m_rule.by_weekdays, (1 << 1) | (1 << 3));
+        assert_eq!(
+            m_rule.end,
+            RecurrenceEnd::Until(NaiveDate::from_ymd_opt(2027, 3, 31).unwrap())
+        );
+        assert_eq!(
+            m_rule.exdates,
+            vec![
+                NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+            ]
+        );
+
+        assert_ne!(exc.id, master.id);
+        assert_eq!(exc.recurrence_parent_id.as_deref(), Some(master.id.as_str()));
+        assert_eq!(
+            exc.original_start_date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 3).unwrap())
+        );
+
+        assert_eq!(yearly.recurrence, Recurrence::Yearly);
+        assert_eq!(
+            yearly.recurrence_rule.as_ref().unwrap().end,
+            RecurrenceEnd::Count(5)
+        );
+
+        // Export and re-parse -> lossless roundtrip!
+        let exported = export_events_to_ics(&events);
+        assert!(exported.contains("RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH;UNTIL=20270331\r\n"));
+        assert!(exported.contains("EXDATE;VALUE=DATE:20261203,20261217,20261231\r\n"));
+        assert!(exported.contains("RECURRENCE-ID;VALUE=DATE:20261203\r\n"));
+        assert!(exported.contains("RRULE:FREQ=YEARLY;COUNT=5\r\n"));
+
+        let reparsed = parse_ics_events(&exported, "adv", CalendarColor::Sky);
+        assert_eq!(reparsed.len(), 3);
+        assert_eq!(reparsed[0].recurrence, master.recurrence);
+        assert_eq!(reparsed[0].recurrence_rule, master.recurrence_rule);
+        assert_eq!(reparsed[1].original_start_date, exc.original_start_date);
+        assert_eq!(reparsed[2].recurrence, yearly.recurrence);
+        assert_eq!(reparsed[2].recurrence_rule, yearly.recurrence_rule);
+    }
+
+    #[test]
+    fn ics_import_recurrence_id_without_exdate_merges_implicit_exdate_and_local_exception_shares_uid()
+    {
+        // 1. Import ICS with RECURRENCE-ID override (even appearing BEFORE master) and NO explicit EXDATE
+        let ics_no_exdate = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:no-exdate-series@example.com\r\n\
+RECURRENCE-ID;VALUE=DATE:20261203\r\n\
+SUMMARY:Standup (Moved)\r\n\
+DTSTART:20261203T150000\r\n\
+DTEND:20261203T153000\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:no-exdate-series@example.com\r\n\
+SUMMARY:Standup\r\n\
+DTSTART:20261201T090000\r\n\
+DTEND:20261201T093000\r\n\
+RRULE:FREQ=DAILY;COUNT=5\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+        let parsed = parse_ics_events(ics_no_exdate, "imp", CalendarColor::Sky);
+        assert_eq!(parsed.len(), 2);
+        let exc = &parsed[0];
+        let master = &parsed[1];
+        let dec3 = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        assert_eq!(exc.recurrence_parent_id.as_deref(), Some(master.id.as_str()));
+        assert_eq!(
+            master.recurrence_rule.as_ref().unwrap().exdates,
+            vec![dec3]
+        );
+        assert!(!master.matches_occurrence(dec3));
+
+        // 2. Local master + local exception (external_id = None) share master's UID on ICS export
+        //    and round-trip cleanly with parent linkage intact!
+        let dec1 = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let dec2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let local_master = CalendarEvent {
+            id: "ev-local-master".into(),
+            title: "Daily Review".into(),
+            notes: String::new(),
+            start_date: dec1,
+            end_date: dec1,
+            all_day: false,
+            start_min: 10 * 60,
+            end_min: 10 * 60 + 30,
+            color: CalendarColor::Mint,
+            recurrence: Recurrence::Daily,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+            recurrence_rule: Some(RecurrenceRule {
+                exdates: vec![dec2],
+                ..Default::default()
+            }),
+            recurrence_parent_id: None,
+            original_start_date: None,
+        };
+        let local_exc = CalendarEvent {
+            id: "ev-local-exc".into(),
+            title: "Daily Review (Rescheduled)".into(),
+            notes: String::new(),
+            start_date: dec2,
+            end_date: dec2,
+            all_day: false,
+            start_min: 16 * 60,
+            end_min: 16 * 60 + 30,
+            color: CalendarColor::Mint,
+            recurrence: Recurrence::None,
+            todo_id: None,
+            completed: false,
+            secondary: false,
+            icon: None,
+            solid_accent: false,
+            prep_mins: 0,
+            prep_kind: PrepKind::None,
+            striped: false,
+            external_source: None,
+            external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: Some("ev-local-master".into()),
+            original_start_date: Some(dec2),
+        };
+
+        let exported = export_events_to_ics(&[local_master, local_exc]);
+        assert_eq!(exported.matches("UID:ev-local-master@day0.local\r\n").count(), 2);
+        assert!(!exported.contains("UID:ev-local-exc@day0.local"));
+
+        let roundtrip = parse_ics_events(&exported, "rt-local", CalendarColor::Mint);
+        assert_eq!(roundtrip.len(), 2);
+        assert_eq!(
+            roundtrip[1].recurrence_parent_id.as_deref(),
+            Some(roundtrip[0].id.as_str())
+        );
+        assert_eq!(roundtrip[1].original_start_date, Some(dec2));
     }
 }

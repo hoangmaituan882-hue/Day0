@@ -60,12 +60,7 @@ impl Day0App {
                     let d = grid_start + Duration::days(offset);
                     let mut cols: Vec<CalendarColor> = Vec::new();
                     for ev in visible_events.iter() {
-                        let hit = if ev.recurrence.is_recurring() {
-                            ev.recurrence.matches_day(ev.start_date, d)
-                        } else {
-                            d >= ev.start_date && d <= ev.end_date.max(ev.start_date)
-                        };
-                        if hit {
+                        if ev.matches_occurrence(d) {
                             cols.push(ev.color);
                             if cols.len() >= 3 {
                                 break;

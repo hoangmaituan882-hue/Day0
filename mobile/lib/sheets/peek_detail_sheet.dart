@@ -7,6 +7,7 @@ import '../theme/day0_i18n.dart';
 import '../theme/day0_icons.dart';
 import '../theme/day0_palette.dart';
 import '../views/widgets/event_card_visuals.dart';
+import 'recurring_scope_sheet.dart';
 
 /// 复刻 Calico 手机端三段式阻尼底卡（Peek 迷你态 ↔ 全展开含当日迷你上下文时间轴 + 双列 Bento 方块）：
 /// - 处于 Peek 态时不遮挡上方日程列表，手指可继续滚动并点选其他日程无感切换内容；
@@ -16,6 +17,8 @@ class Day0PeekDetailSheet extends StatefulWidget {
   final Day0Palette pal;
   final UiText txt;
   final void Function(CalendarEvent event) onEdit;
+  final void Function(CalendarEvent event, DateTime occurrenceDate)?
+  onEditOccurrence;
 
   const Day0PeekDetailSheet({
     super.key,
@@ -23,6 +26,7 @@ class Day0PeekDetailSheet extends StatefulWidget {
     required this.pal,
     required this.txt,
     required this.onEdit,
+    this.onEditOccurrence,
   });
 
   @override
@@ -78,6 +82,92 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
       _dragging = false;
       _dragDy = 0.0;
     });
+  }
+
+  static DateTime _addDays(DateTime d, int delta) =>
+      DateTime(d.year, d.month, d.day + delta);
+
+  Future<void> _mutateVisualField(
+    CalendarEvent ev,
+    DateTime day, {
+    required CalendarEvent Function(CalendarEvent base) transform,
+    required String label,
+  }) async {
+    if (!ev.recurrence.isRecurring) {
+      controller.upsertEvent(transform(ev), label: label);
+      return;
+    }
+    final occ = dateOnly(day);
+    final scope = await showRecurringScopeSheet(
+      context,
+      pal: pal,
+      txt: txt,
+      isDelete: false,
+      isFirstOccurrence: isFirstOccurrenceOf(ev, occ),
+    );
+    if (!mounted || scope == null) return;
+    final spanDays = calendarDaysBetween(
+      dateOnly(ev.startDate),
+      dateOnly(ev.endDate),
+    );
+    final clampedSpan = spanDays < 0 ? 0 : spanDays;
+    final anchored = ev.copyWith(
+      startDate: occ,
+      endDate: _addDays(occ, clampedSpan),
+    );
+    controller.mutateRecurringEvent(
+      masterId: ev.id,
+      occurrenceDate: occ,
+      scope: scope,
+      op: RecurringMutationOp.update,
+      event: transform(anchored),
+      label: label,
+    );
+  }
+
+  Future<void> _handleDelete(CalendarEvent ev, DateTime day) async {
+    if (ev.recurrence.isRecurring) {
+      final occ = dateOnly(day);
+      final scope = await showRecurringScopeSheet(
+        context,
+        pal: pal,
+        txt: txt,
+        isDelete: true,
+        isFirstOccurrence: isFirstOccurrenceOf(ev, occ),
+      );
+      if (!mounted || scope == null) return;
+      HapticFeedback.mediumImpact();
+      controller.mutateRecurringEvent(
+        masterId: ev.id,
+        occurrenceDate: occ,
+        scope: scope,
+        op: RecurringMutationOp.delete,
+      );
+      return;
+    }
+    HapticFeedback.mediumImpact();
+    controller.deleteEvent(ev.id);
+  }
+
+  bool _hasRecurringParent(CalendarEvent ev) =>
+      ev.isRecurringException &&
+      controller.events.any((e) => e.id == ev.recurrenceParentId);
+
+  void _handleResetException(CalendarEvent ev, DateTime day) {
+    if (!_hasRecurringParent(ev)) return;
+    final occ = ev.originalStartDate != null
+        ? parseIsoDate(ev.originalStartDate!)
+        : dateOnly(day);
+    HapticFeedback.mediumImpact();
+    try {
+      controller.mutateRecurringEvent(
+        masterId: ev.id,
+        occurrenceDate: occ,
+        op: RecurringMutationOp.resetException,
+      );
+    } on StateError {
+      // Parent disappeared concurrently; fail safely without crashing UI.
+    }
   }
 
   @override
@@ -411,7 +501,7 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
                       ],
                     ),
                   const SizedBox(height: 10),
-                  // 快捷视觉开关胶囊（Mixed 实色强调 + 斜纹待定）
+                  // 快捷视觉开关胶囊（Mixed 实色强调 + 斜纹待定 + 单次例外还原）
                   Wrap(
                     spacing: 8,
                     runSpacing: 6,
@@ -424,7 +514,13 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
                           accent: classicCc.bar,
                           onTap: () {
                             HapticFeedback.selectionClick();
-                            controller.toggleEventSolidAccent(ev.id);
+                            _mutateVisualField(
+                              ev,
+                              day,
+                              transform: (b) =>
+                                  b.copyWith(solidAccent: !b.solidAccent),
+                              label: 'toggle_style',
+                            );
                           },
                         ),
                       _toggleChip(
@@ -434,15 +530,29 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
                         accent: solid ? classicCc.bar : cc.bar,
                         onTap: () {
                           HapticFeedback.selectionClick();
-                          controller.toggleEventStriped(ev.id);
+                          _mutateVisualField(
+                            ev,
+                            day,
+                            transform: (b) => b.copyWith(striped: !b.striped),
+                            label: 'toggle_style',
+                          );
                         },
                       ),
+                      if (_hasRecurringParent(ev))
+                        _toggleChip(
+                          key: const ValueKey('peek-reset-exception'),
+                          label: txt.resetRecurringException,
+                          icon: Icons.restore_rounded,
+                          active: true,
+                          accent: pal.accent,
+                          onTap: () => _handleResetException(ev, day),
+                        ),
                     ],
                   ),
                   // 定时日程：紧凑行内行程 / 准备时间控件（类型图标 + 0/15m/30m/45m/60m 快捷胶囊）
                   if (!ev.allDay) ...[
                     const SizedBox(height: 10),
-                    _buildPrepInlineRow(ev, solid ? classicCc.bar : cc.bar),
+                    _buildPrepInlineRow(ev, day, solid ? classicCc.bar : cc.bar),
                   ],
                   // 展开态：嵌入当日迷你上下文时间轴 + 双列 Bento 方块
                   if (expanded) ...[
@@ -464,8 +574,11 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
                         Expanded(
                           child: _bentoTile(
                             label: txt.repeat,
-                            value: ev.recurrence.labelFor(prefs.lang),
+                            value: ev.isRecurringException
+                                ? txt.recurringExceptionBadge
+                                : ev.recurrenceSummary(prefs.lang),
                             icon: Icons.repeat_rounded,
+                            iconOpacity: ev.isRecurringException ? 0.45 : 1.0,
                           ),
                         ),
                       ],
@@ -497,12 +610,15 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
                     children: [
                       _iconBtn(Icons.edit_outlined, pal.textSecondary, () {
                         HapticFeedback.lightImpact();
-                        widget.onEdit(ev);
+                        if (widget.onEditOccurrence != null) {
+                          widget.onEditOccurrence!(ev, day);
+                        } else {
+                          widget.onEdit(ev);
+                        }
                       }),
                       const SizedBox(width: 8),
                       _iconBtn(Icons.delete_outline_rounded, pal.nowRed, () {
-                        HapticFeedback.mediumImpact();
-                        controller.deleteEvent(ev.id);
+                        _handleDelete(ev, day);
                       }),
                       const SizedBox(width: 8),
                       Flexible(
@@ -575,6 +691,7 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
   }
 
   Widget _toggleChip({
+    Key? key,
     required String label,
     required IconData icon,
     required bool active,
@@ -582,6 +699,7 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
     required VoidCallback onTap,
   }) {
     return GestureDetector(
+      key: key,
       behavior: HitTestBehavior.opaque,
       onTap: onTap,
       child: AnimatedContainer(
@@ -657,7 +775,7 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
     );
   }
 
-  Widget _buildPrepInlineRow(CalendarEvent ev, Color accent) {
+  Widget _buildPrepInlineRow(CalendarEvent ev, DateTime day, Color accent) {
     final activeMins = ev.effectivePrepMins;
     final activeKind = ev.effectivePrepKind;
 
@@ -688,10 +806,17 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
                   onTap: () {
                     HapticFeedback.selectionClick();
                     final mins = activeMins > 0 ? activeMins : 15;
-                    controller.setEventPrep(
-                      ev.id,
-                      prepMins: mins,
-                      prepKind: kind,
+                    final clamped = mins.clamp(0, maxPrepMins);
+                    _mutateVisualField(
+                      ev,
+                      day,
+                      transform: (b) => b.copyWith(
+                        prepMins: clamped,
+                        prepKind: clamped == 0
+                            ? PrepKind.none
+                            : kind.orDefaultPrep,
+                      ),
+                      label: 'prep',
                     );
                   },
                   child: AnimatedContainer(
@@ -732,6 +857,7 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
                 Expanded(
                   child: _buildPrepDurChip(
                     ev: ev,
+                    day: day,
                     mins: _prepQuickMins[i],
                     active: activeMins == _prepQuickMins[i],
                     accent: accent,
@@ -747,6 +873,7 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
 
   Widget _buildPrepDurChip({
     required CalendarEvent ev,
+    required DateTime day,
     required int mins,
     required bool active,
     required Color accent,
@@ -756,10 +883,17 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
       behavior: HitTestBehavior.opaque,
       onTap: () {
         HapticFeedback.selectionClick();
-        controller.setEventPrep(
-          ev.id,
-          prepMins: mins,
-          prepKind: mins == 0 ? PrepKind.none : ev.prepKind.orDefaultPrep,
+        final clamped = mins.clamp(0, maxPrepMins);
+        _mutateVisualField(
+          ev,
+          day,
+          transform: (b) => b.copyWith(
+            prepMins: clamped,
+            prepKind: clamped == 0
+                ? PrepKind.none
+                : b.prepKind.orDefaultPrep,
+          ),
+          label: 'prep',
         );
       },
       child: AnimatedContainer(
@@ -946,6 +1080,7 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
     required String value,
     Color? dotColor,
     IconData? icon,
+    double iconOpacity = 1.0,
   }) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -972,7 +1107,11 @@ class _Day0PeekDetailSheetState extends State<Day0PeekDetailSheet> {
               if (icon != null)
                 Padding(
                   padding: const EdgeInsets.only(right: 5),
-                  child: Icon(icon, size: 12, color: pal.textMuted),
+                  child: Icon(
+                    icon,
+                    size: 12,
+                    color: pal.textMuted.withValues(alpha: iconOpacity),
+                  ),
                 ),
               Text(
                 label,

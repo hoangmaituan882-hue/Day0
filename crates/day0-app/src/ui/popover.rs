@@ -1,7 +1,7 @@
 use chrono::{Datelike, Duration};
 use gpui::{
-    Bounds, Context, CursorStyle, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, PathBuilder, Pixels, ScrollDelta, ScrollEvent,
+    AnyElement, Bounds, Context, CursorStyle, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels, ScrollDelta, ScrollEvent,
     StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
     relative,
 };
@@ -18,14 +18,14 @@ use crate::kit::{
 use gpui_kit_assets::IconName;
 
 use day0_core::model::{
-    CalendarColor, MAX_DAY_END_MINS, PrepKind, Recurrence, UiTheme, format_duration_short,
-    weekday_short,
+    CalendarColor, MAX_DAY_END_MINS, MonthlyRuleMode, PrepKind, Recurrence, RecurrenceEnd,
+    UiTheme, format_duration_short, weekday_short,
 };
 
 use crate::assets::{EVENT_ICON_CATALOG, prep_kind_icon, resolve_event_icon};
 use crate::palette::Day0Palette;
 use crate::ui::app::{Day0App, RulerDrag};
-use crate::ui::editor::EventDraft;
+use crate::ui::editor::{EventDraft, RecurrencePreset};
 use crate::ui::glass::{
     glass_panel_shadows, render_glass_ambient_layer, render_glass_top_rim,
 };
@@ -182,9 +182,9 @@ impl Day0App {
         let glass_tokens = is_glass.then(|| pal.glass(dark));
         let reduce = cx.reduce_motion();
         let is_edit = draft.id.is_some();
+        let is_exception = draft.is_recurring_exception();
         let all_day = draft.all_day;
         let selected_color = draft.color;
-        let selected_rec = draft.recurrence;
         let is_secondary = draft.secondary;
         let draft_prep_mins = if all_day { 0 } else { draft.prep_mins };
         let draft_prep_kind = if draft_prep_mins == 0 {
@@ -248,12 +248,6 @@ impl Day0App {
             window,
             cx,
         );
-
-        let rec_idx = Recurrence::ALL
-            .iter()
-            .position(|&r| r == selected_rec)
-            .unwrap_or(0);
-        let rec_slide = spring("day0-ed-rec-slide", rec_idx as f32, SPRING_CONTROL, window, cx);
 
         // 抽屉展开统一采用临界阻尼 SPRING_CONTROL（零过冲抖动）+ 固定内高裁切，彻底消除整卡与文字抽搐
         let time_picker_t = spring(
@@ -360,11 +354,28 @@ impl Day0App {
         } else {
             0.0
         };
+        let rec_extra_h = if draft.rec_menu_open {
+            246.0
+        } else if draft.rec_custom_open {
+            let freq_extra = match draft.recurrence {
+                Recurrence::Weekly => 36.0,
+                Recurrence::Monthly => 66.0,
+                _ => 0.0,
+            };
+            let end_extra = match draft.recurrence_rule.as_ref().map(|r| r.end) {
+                Some(RecurrenceEnd::Until(_) | RecurrenceEnd::Count(_)) => 36.0,
+                _ => 0.0,
+            };
+            148.0 + freq_extra + end_extra
+        } else {
+            0.0
+        };
         let dynamic_est_h = POPOVER_EST_H
             + picker_outer_h * pt_height_t
             + 164.0 * ip_height_t
             + 18.0 * rt_height_t
-            + prep_extra_h;
+            + prep_extra_h
+            + rec_extra_h;
         let card_max_h = (win_h - 68.0).max(320.0);
         let body_max_h = (card_max_h - 72.0).max(240.0);
         let clamped_est_h = dynamic_est_h.min(card_max_h);
@@ -570,6 +581,41 @@ impl Day0App {
                                                     Icon::new(IconName::Trash)
                                                         .size(px(13.0))
                                                         .text_color(pal.now_red),
+                                                ),
+                                        )
+                                    })
+                                    .when(is_edit && is_exception, |el| {
+                                        el.child(
+                                            h_flex()
+                                                .id("ed-reset-exception")
+                                                .h(px(28.0))
+                                                .px_2p5()
+                                                .rounded(px(999.0))
+                                                .bg(pill_surface)
+                                                .items_center()
+                                                .gap_1()
+                                                .when(is_open, |e| {
+                                                    e.cursor_pointer()
+                                                        .hover(|s| s.bg(pal.bg_hover))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.reset_draft_exception(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                })
+                                                .child(
+                                                    Icon::new(IconName::RotateCcw)
+                                                        .size(px(11.5))
+                                                        .text_color(pal.today_badge_bg),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .font_medium()
+                                                        .text_color(pal.text_primary)
+                                                        .child(txt.rec_reset_exception),
                                                 ),
                                         )
                                     }),
@@ -2242,105 +2288,16 @@ impl Day0App {
                                         }),
                                 )
                             })
-                            // 重复频率五段弹簧滑动胶囊 + 次要折叠胶囊
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .flex_1()
-                                            .h(px(30.0))
-                                            .p(px(2.5))
-                                            .rounded(px(10.0))
-                                            .bg(pill_surface)
-                                            .flex()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .top(px(2.5))
-                                                    .bottom(px(2.5))
-                                                    .left(relative(
-                                                        (rec_slide.clamp(0.0, 4.0) * 0.20) + 0.008,
-                                                    ))
-                                                    .w(relative(0.184))
-                                                    .rounded(px(7.5))
-                                                    .bg(pal.bg_pill_active)
-                                                    .shadow_xs(),
-                                            )
-                                            .children(
-                                                Recurrence::ALL.into_iter().enumerate().map(
-                                                    |(r_idx, rec)| {
-                                                        let active = selected_rec == rec;
-                                                        div()
-                                                            .id(("ed-rec", r_idx))
-                                                            .relative()
-                                                            .flex_1()
-                                                            .h_full()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .text_size(px(11.0))
-                                                            .font_medium()
-                                                            .text_color(if active {
-                                                                pal.text_primary
-                                                            } else {
-                                                                pal.text_secondary
-                                                            })
-                                                            .when(is_open, |el| {
-                                                                el.cursor_pointer().on_click(
-                                                                    cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            if let Some(d) =
-                                                                                &mut this.draft
-                                                                            {
-                                                                                d.recurrence = rec;
-                                                                                cx.notify();
-                                                                            }
-                                                                        },
-                                                                    ),
-                                                                )
-                                                            })
-                                                            .child(rec.label_for(lang))
-                                                    },
-                                                ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("ed-secondary")
-                                            .px_2p5()
-                                            .h(px(30.0))
-                                            .rounded(px(10.0))
-                                            .bg(if is_secondary {
-                                                pal.accent.alpha(0.16)
-                                            } else {
-                                                pill_surface
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.0))
-                                            .font_medium()
-                                            .text_color(if is_secondary {
-                                                pal.accent
-                                            } else {
-                                                pal.text_muted
-                                            })
-                                            .when(is_open, |el| {
-                                                el.cursor_pointer().on_click(cx.listener(
-                                                    |this, _, _, cx| {
-                                                        if let Some(d) = &mut this.draft {
-                                                            d.secondary = !d.secondary;
-                                                            cx.notify();
-                                                        }
-                                                    },
-                                                ))
-                                            })
-                                            .child(txt.fold_in_focus),
-                                    ),
-                            )
+                            // macOS HIG 单行重复下拉 + 锚定预设菜单 + 内联自定义面板 + 次要折叠胶囊
+                            .child(self.render_recurrence_controls(
+                                draft,
+                                is_open,
+                                is_secondary,
+                                dark,
+                                pill_surface,
+                                pal,
+                                cx,
+                            ))
                             // 无边框圆角浅灰胶囊备注行（与上面属性行语言完全统一）
                             .child(
                                 div()
@@ -2358,5 +2315,1009 @@ impl Day0App {
                             ),
                     ),
             )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_recurrence_controls(
+        &self,
+        draft: &EventDraft,
+        is_open: bool,
+        is_secondary: bool,
+        dark: bool,
+        pill_surface: Hsla,
+        pal: Day0Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lang = self.prefs.lang;
+        let txt = UiText::of(lang);
+        let active_preset = draft.active_recurrence_preset();
+        let summary_text = draft.recurrence_summary(lang);
+        let menu_open = draft.rec_menu_open;
+        let custom_open = draft.rec_custom_open;
+        let is_recurring = draft.recurrence.is_recurring();
+        let rule = draft.recurrence_rule.as_ref();
+        let interval = rule.map_or(1, |r| r.interval.clamp(1, 99));
+        let end_cond = rule.map_or(RecurrenceEnd::Never, |r| r.end);
+        let monthly_mode = rule.map_or(MonthlyRuleMode::DayOfMonth, |r| r.monthly_mode);
+        let weekly_mask = draft.effective_weekly_mask();
+        let seg_track_bg: Hsla = if dark {
+            gpui::white().alpha(0.06)
+        } else {
+            pal.bg_window
+        };
+        let control_bg: Hsla = if dark {
+            gpui::white().alpha(0.08)
+        } else {
+            pal.bg_elevated
+        };
+
+        let preset_label = |preset: RecurrencePreset| -> &'static str {
+            match preset {
+                RecurrencePreset::None => Recurrence::None.label_for(lang),
+                RecurrencePreset::Daily => Recurrence::Daily.label_for(lang),
+                RecurrencePreset::Weekdays => Recurrence::Weekdays.label_for(lang),
+                RecurrencePreset::Weekly => Recurrence::Weekly.label_for(lang),
+                RecurrencePreset::Biweekly => txt.rec_biweekly,
+                RecurrencePreset::Monthly => Recurrence::Monthly.label_for(lang),
+                RecurrencePreset::Yearly => Recurrence::Yearly.label_for(lang),
+                RecurrencePreset::Custom => txt.rec_custom,
+            }
+        };
+
+        let unit_label = match draft.recurrence {
+            Recurrence::Daily => txt.rec_unit_day,
+            Recurrence::Monthly => txt.rec_unit_month,
+            Recurrence::Yearly => txt.rec_unit_year,
+            _ => txt.rec_unit_week,
+        };
+
+        let custom_freq_options: [(Recurrence, &'static str); 4] = [
+            (Recurrence::Daily, txt.rec_freq_day),
+            (Recurrence::Weekly, txt.rec_freq_week),
+            (Recurrence::Monthly, txt.rec_freq_month),
+            (Recurrence::Yearly, txt.rec_freq_year),
+        ];
+
+        v_flex()
+            .w_full()
+            .gap_1p5()
+            // 单行重复下拉按钮 + 次要折叠胶囊
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .id("ed-rec-trigger")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(34.0))
+                            .px_3()
+                            .rounded(px(12.0))
+                            .bg(pill_surface)
+                            .border_1()
+                            .border_color(if menu_open || custom_open {
+                                pal.today_badge_bg.alpha(0.55)
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .when(is_open, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(pal.bg_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(d) = &mut this.draft {
+                                            d.rec_menu_open = !d.rec_menu_open;
+                                            if d.rec_menu_open {
+                                                this.popover_icon_picker = false;
+                                                this.ruler_expanded = false;
+                                                if this.popover_time_picker == 2 {
+                                                    this.popover_time_picker = 3;
+                                                } else if this.popover_time_picker == 1 {
+                                                    this.popover_time_picker = 0;
+                                                }
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Icon::new(IconName::Repeat2)
+                                            .size(px(12.0))
+                                            .text_color(if is_recurring {
+                                                pal.today_badge_bg
+                                            } else {
+                                                pal.text_muted
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text_secondary)
+                                            .child(txt.rec_label),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(if is_recurring {
+                                                pal.text_primary
+                                            } else {
+                                                pal.text_secondary
+                                            })
+                                            .child(summary_text.clone()),
+                                    )
+                                    .child(
+                                        Icon::new(if menu_open {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronsUpDown
+                                        })
+                                        .size(px(12.0))
+                                        .text_color(pal.text_muted),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ed-secondary")
+                            .px_2p5()
+                            .h(px(34.0))
+                            .rounded(px(12.0))
+                            .bg(if is_secondary {
+                                pal.accent.alpha(0.16)
+                            } else {
+                                pill_surface
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_medium()
+                            .text_color(if is_secondary {
+                                pal.accent
+                            } else {
+                                pal.text_muted
+                            })
+                            .when(is_open, |el| {
+                                el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(d) = &mut this.draft {
+                                        d.secondary = !d.secondary;
+                                        cx.notify();
+                                    }
+                                }))
+                            })
+                            .child(txt.fold_in_focus),
+                    ),
+            )
+            // 锚定 macOS 风格重复预设菜单
+            .when(menu_open, |col| {
+                let custom_checked = custom_open || active_preset == RecurrencePreset::Custom;
+                col.child(
+                    v_flex()
+                        .id("ed-rec-menu")
+                        .w_full()
+                        .p_1()
+                        .rounded(px(12.0))
+                        .bg(if dark {
+                            pal.bg_window
+                        } else {
+                            pal.bg_elevated
+                        })
+                        .border_1()
+                        .border_color(pal.border)
+                        .shadow_md()
+                        .gap(px(1.0))
+                        .children(RecurrencePreset::MENU_PRESETS.into_iter().enumerate().map(
+                            |(p_idx, preset)| {
+                                let checked = !custom_open && active_preset == preset;
+                                h_flex()
+                                    .id(("ed-rec-preset", p_idx))
+                                    .w_full()
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .rounded(px(7.0))
+                                    .items_center()
+                                    .gap_2()
+                                    .when(checked, |el| el.bg(pill_surface))
+                                    .when(is_open, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.bg(pal.bg_hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(d) = &mut this.draft {
+                                                    d.apply_recurrence_preset(preset);
+                                                    this.trigger_popover_nudge();
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(14.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(checked, |c| {
+                                                c.child(
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(12.0))
+                                                        .text_color(pal.today_badge_bg),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(if checked {
+                                                pal.text_primary
+                                            } else {
+                                                pal.text_secondary
+                                            })
+                                            .child(preset_label(preset)),
+                                    )
+                            },
+                        ))
+                        .child(div().w_full().h(px(1.0)).my(px(3.0)).bg(pal.grid_line))
+                        .child(
+                            h_flex()
+                                .id("ed-rec-preset-custom")
+                                .w_full()
+                                .h(px(26.0))
+                                .px_2()
+                                .rounded(px(7.0))
+                                .items_center()
+                                .gap_2()
+                                .when(custom_checked, |el| el.bg(pill_surface))
+                                .when(is_open, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(pal.bg_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(d) = &mut this.draft {
+                                                d.open_custom_recurrence();
+                                                this.trigger_popover_nudge();
+                                                cx.notify();
+                                            }
+                                        }))
+                                })
+                                .child(
+                                    div()
+                                        .w(px(14.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(custom_checked, |c| {
+                                            c.child(
+                                                Icon::new(IconName::Check)
+                                                    .size(px(12.0))
+                                                    .text_color(pal.today_badge_bg),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(pal.text_primary)
+                                        .child(txt.rec_custom),
+                                ),
+                        ),
+                )
+            })
+            // 内联紧凑自定义重复面板（无嵌套浮窗）
+            .when(custom_open && !menu_open, |col| {
+                let (default_nth, default_wd) = draft.default_monthly_nth_weekday();
+                let (active_nth, active_wd) = match monthly_mode {
+                    MonthlyRuleMode::NthWeekday { nth, weekday } => (nth, weekday),
+                    MonthlyRuleMode::DayOfMonth => (default_nth, default_wd),
+                };
+                let is_monthly_nth = matches!(monthly_mode, MonthlyRuleMode::NthWeekday { .. });
+                let end_kind: u8 = match end_cond {
+                    RecurrenceEnd::Never => 0,
+                    RecurrenceEnd::Until(_) => 1,
+                    RecurrenceEnd::Count(_) => 2,
+                };
+                let start_day_num = draft.start_date.day();
+                let start_date_copy = draft.start_date;
+
+                col.child(
+                    v_flex()
+                        .id("ed-rec-custom-panel")
+                        .w_full()
+                        .p_2p5()
+                        .rounded(px(12.0))
+                        .bg(pill_surface)
+                        .border_1()
+                        .border_color(pal.border.alpha(0.75))
+                        .gap_2()
+                        // 1. 频率 4 段胶囊（天 | 周 | 月 | 年）
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .h(px(28.0))
+                                .p(px(2.0))
+                                .rounded(px(8.0))
+                                .bg(seg_track_bg)
+                                .items_center()
+                                .gap(px(2.0))
+                                .children(custom_freq_options.into_iter().enumerate().map(
+                                    |(f_idx, (freq, lbl))| {
+                                        let active = draft.recurrence == freq;
+                                        div()
+                                            .id(("ed-rec-freq", f_idx))
+                                            .flex_1()
+                                            .h_full()
+                                            .rounded(px(6.5))
+                                            .bg(if active {
+                                                pal.bg_pill_active
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .when(active, |el| el.shadow_xs())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(if active {
+                                                pal.text_primary
+                                            } else {
+                                                pal.text_secondary
+                                            })
+                                            .when(is_open, |el| {
+                                                el.cursor_pointer().on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        if let Some(d) = &mut this.draft {
+                                                            d.set_custom_frequency(freq);
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                ))
+                                            })
+                                            .child(lbl)
+                                    },
+                                )),
+                        )
+                        // 2. 间隔步进器：每 [ 1 ][ − ][ + ] 天/周/个月/年
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when(!txt.rec_every_prefix.is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(pal.text_secondary)
+                                                    .child(txt.rec_every_prefix),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(34.0))
+                                                .h(px(24.0))
+                                                .rounded(px(6.5))
+                                                .bg(control_bg)
+                                                .border_1()
+                                                .border_color(pal.border.alpha(0.65))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(pal.text_primary)
+                                                .child(format!("{interval}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(pal.text_secondary)
+                                                .child(unit_label),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id("ed-rec-int-dec")
+                                                .w(px(26.0))
+                                                .h(px(24.0))
+                                                .rounded(px(6.5))
+                                                .bg(control_bg)
+                                                .border_1()
+                                                .border_color(pal.border.alpha(0.65))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(interval <= 1, |el| el.opacity(0.4))
+                                                .when(is_open && interval > 1, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.bg(pal.bg_hover))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(d) = &mut this.draft {
+                                                                d.adjust_custom_interval(-1);
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                })
+                                                .child(
+                                                    Icon::new(IconName::Minus)
+                                                        .size(px(11.0))
+                                                        .text_color(pal.text_primary),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ed-rec-int-inc")
+                                                .w(px(26.0))
+                                                .h(px(24.0))
+                                                .rounded(px(6.5))
+                                                .bg(control_bg)
+                                                .border_1()
+                                                .border_color(pal.border.alpha(0.65))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(interval >= 99, |el| el.opacity(0.4))
+                                                .when(is_open && interval < 99, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.bg(pal.bg_hover))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(d) = &mut this.draft {
+                                                                d.adjust_custom_interval(1);
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                })
+                                                .child(
+                                                    Icon::new(IconName::Plus)
+                                                        .size(px(11.0))
+                                                        .text_color(pal.text_primary),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        // 3a. 每周多选：7 颗 26×26 圆形星期钮（至少 1 天激活）
+                        .when(draft.recurrence == Recurrence::Weekly, |panel| {
+                            panel.child(h_flex().w_full().justify_between().children(
+                                txt.mini_weekdays.into_iter().enumerate().map(|(w_idx, lbl)| {
+                                    let active = (weekly_mask & (1u8 << w_idx)) != 0;
+                                    div()
+                                        .id(("ed-rec-wd", w_idx))
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(999.0))
+                                        .bg(if active {
+                                            pal.today_badge_bg
+                                        } else {
+                                            seg_track_bg
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .font_semibold()
+                                        .text_color(if active {
+                                            gpui::white().into()
+                                        } else {
+                                            pal.text_secondary
+                                        })
+                                        .when(is_open, |el| {
+                                            el.cursor_pointer()
+                                                .when(!active, |e| e.hover(|s| s.bg(pal.bg_hover)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(d) = &mut this.draft {
+                                                        d.toggle_custom_weekday(w_idx as u8);
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                        })
+                                        .child(lbl)
+                                }),
+                            ))
+                        })
+                        // 3b. 每月模式：每月 {d} 日 vs 每月第 {nth} 个/最后一个周{w}
+                        .when(draft.recurrence == Recurrence::Monthly, |panel| {
+                            let dom_label = UiText::rec_monthly_day_label(lang, start_day_num);
+                            let nth_label =
+                                UiText::rec_monthly_nth_label(lang, active_nth, active_wd);
+                            panel.child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .id("ed-rec-m-dom")
+                                            .w_full()
+                                            .h(px(26.0))
+                                            .px_2()
+                                            .rounded(px(7.5))
+                                            .bg(if !is_monthly_nth {
+                                                pal.bg_pill_active
+                                            } else {
+                                                seg_track_bg
+                                            })
+                                            .items_center()
+                                            .gap_2()
+                                            .when(is_open, |el| {
+                                                el.cursor_pointer().on_click(cx.listener(
+                                                    |this, _, _, cx| {
+                                                        if let Some(d) = &mut this.draft {
+                                                            d.set_custom_monthly_mode(
+                                                                MonthlyRuleMode::DayOfMonth,
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .w(px(12.0))
+                                                    .h(px(12.0))
+                                                    .rounded(px(999.0))
+                                                    .border_1()
+                                                    .border_color(if !is_monthly_nth {
+                                                        pal.today_badge_bg
+                                                    } else {
+                                                        pal.text_muted.alpha(0.6)
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(!is_monthly_nth, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .rounded(px(999.0))
+                                                                .bg(pal.today_badge_bg),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(if !is_monthly_nth {
+                                                        pal.text_primary
+                                                    } else {
+                                                        pal.text_secondary
+                                                    })
+                                                    .child(dom_label),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("ed-rec-m-nth")
+                                            .w_full()
+                                            .h(px(26.0))
+                                            .px_2()
+                                            .rounded(px(7.5))
+                                            .bg(if is_monthly_nth {
+                                                pal.bg_pill_active
+                                            } else {
+                                                seg_track_bg
+                                            })
+                                            .items_center()
+                                            .gap_2()
+                                            .when(is_open, |el| {
+                                                el.cursor_pointer().on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        if let Some(d) = &mut this.draft {
+                                                            d.set_custom_monthly_mode(
+                                                                MonthlyRuleMode::NthWeekday {
+                                                                    nth: active_nth,
+                                                                    weekday: active_wd,
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .w(px(12.0))
+                                                    .h(px(12.0))
+                                                    .rounded(px(999.0))
+                                                    .border_1()
+                                                    .border_color(if is_monthly_nth {
+                                                        pal.today_badge_bg
+                                                    } else {
+                                                        pal.text_muted.alpha(0.6)
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(is_monthly_nth, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .rounded(px(999.0))
+                                                                .bg(pal.today_badge_bg),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(if is_monthly_nth {
+                                                        pal.text_primary
+                                                    } else {
+                                                        pal.text_secondary
+                                                    })
+                                                    .child(nth_label),
+                                            ),
+                                    ),
+                            )
+                        })
+                        // 4. 结束条件 3 段胶囊：永不 | 日期 | 次数
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(pal.text_secondary)
+                                        .child(txt.rec_end_label),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .h(px(26.0))
+                                        .p(px(2.0))
+                                        .rounded(px(7.5))
+                                        .bg(seg_track_bg)
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .children(
+                                            [
+                                                (0u8, txt.rec_end_never),
+                                                (1u8, txt.rec_end_until),
+                                                (2u8, txt.rec_end_count),
+                                            ]
+                                            .into_iter()
+                                            .map(|(k, lbl)| {
+                                                let active = end_kind == k;
+                                                div()
+                                                    .id(("ed-rec-end-k", k as usize))
+                                                    .flex_1()
+                                                    .h_full()
+                                                    .rounded(px(5.5))
+                                                    .bg(if active {
+                                                        pal.bg_pill_active
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .when(active, |el| el.shadow_xs())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(11.0))
+                                                    .font_medium()
+                                                    .text_color(if active {
+                                                        pal.text_primary
+                                                    } else {
+                                                        pal.text_secondary
+                                                    })
+                                                    .when(is_open, |el| {
+                                                        el.cursor_pointer().on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(d) = &mut this.draft {
+                                                                    d.set_custom_end_kind(k);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                    })
+                                                    .child(lbl)
+                                            }),
+                                        ),
+                                ),
+                        )
+                        // 4a. 截止日期微调栏：−1月 / −1周 / YYYY-MM-DD / +1周 / +1月
+                        .when_some(
+                            match end_cond {
+                                RecurrenceEnd::Until(u) => Some(u),
+                                _ => None,
+                            },
+                            |panel, until_date| {
+                                let at_min = until_date <= start_date_copy;
+                                panel.child(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(26.0))
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id("ed-rec-u-m-mo")
+                                                .h_full()
+                                                .px_1p5()
+                                                .rounded(px(6.0))
+                                                .bg(control_bg)
+                                                .border_1()
+                                                .border_color(pal.border.alpha(0.65))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(10.5))
+                                                .font_medium()
+                                                .text_color(pal.text_secondary)
+                                                .when(at_min, |el| el.opacity(0.4))
+                                                .when(is_open && !at_min, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.bg(pal.bg_hover))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(d) = &mut this.draft {
+                                                                d.shift_custom_until_months(-1);
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                })
+                                                .child(txt.rec_minus_month),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ed-rec-u-m-wk")
+                                                .h_full()
+                                                .px_1p5()
+                                                .rounded(px(6.0))
+                                                .bg(control_bg)
+                                                .border_1()
+                                                .border_color(pal.border.alpha(0.65))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(10.5))
+                                                .font_medium()
+                                                .text_color(pal.text_secondary)
+                                                .when(at_min, |el| el.opacity(0.4))
+                                                .when(is_open && !at_min, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.bg(pal.bg_hover))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(d) = &mut this.draft {
+                                                                d.shift_custom_until_days(-7);
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                })
+                                                .child(txt.rec_minus_week),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(pal.text_primary)
+                                                .child(until_date.format("%Y-%m-%d").to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ed-rec-u-p-wk")
+                                                .h_full()
+                                                .px_1p5()
+                                                .rounded(px(6.0))
+                                                .bg(control_bg)
+                                                .border_1()
+                                                .border_color(pal.border.alpha(0.65))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(10.5))
+                                                .font_medium()
+                                                .text_color(pal.text_secondary)
+                                                .when(is_open, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.bg(pal.bg_hover))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(d) = &mut this.draft {
+                                                                d.shift_custom_until_days(7);
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                })
+                                                .child(txt.rec_plus_week),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ed-rec-u-p-mo")
+                                                .h_full()
+                                                .px_1p5()
+                                                .rounded(px(6.0))
+                                                .bg(control_bg)
+                                                .border_1()
+                                                .border_color(pal.border.alpha(0.65))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(10.5))
+                                                .font_medium()
+                                                .text_color(pal.text_secondary)
+                                                .when(is_open, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.bg(pal.bg_hover))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(d) = &mut this.draft {
+                                                                d.shift_custom_until_months(1);
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                })
+                                                .child(txt.rec_plus_month),
+                                        ),
+                                )
+                            },
+                        )
+                        // 4b. 固定次数步进器：共 [ 5 ][ − ][ + ] 次 (2..=999)
+                        .when_some(
+                            match end_cond {
+                                RecurrenceEnd::Count(c) => Some(c.clamp(2, 999)),
+                                _ => None,
+                            },
+                            |panel, count_val| {
+                                panel.child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(pal.text_secondary)
+                                                        .child(txt.rec_count_prefix),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(38.0))
+                                                        .h(px(24.0))
+                                                        .rounded(px(6.5))
+                                                        .bg(control_bg)
+                                                        .border_1()
+                                                        .border_color(pal.border.alpha(0.65))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(pal.text_primary)
+                                                        .child(format!("{count_val}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(pal.text_secondary)
+                                                        .child(txt.rec_count_suffix),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .id("ed-rec-cnt-dec")
+                                                        .w(px(26.0))
+                                                        .h(px(24.0))
+                                                        .rounded(px(6.5))
+                                                        .bg(control_bg)
+                                                        .border_1()
+                                                        .border_color(pal.border.alpha(0.65))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .when(count_val <= 2, |el| el.opacity(0.4))
+                                                        .when(is_open && count_val > 2, |el| {
+                                                            el.cursor_pointer()
+                                                                .hover(|s| s.bg(pal.bg_hover))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        if let Some(d) =
+                                                                            &mut this.draft
+                                                                        {
+                                                                            d.adjust_custom_count(
+                                                                                -1,
+                                                                            );
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                ))
+                                                        })
+                                                        .child(
+                                                            Icon::new(IconName::Minus)
+                                                                .size(px(11.0))
+                                                                .text_color(pal.text_primary),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("ed-rec-cnt-inc")
+                                                        .w(px(26.0))
+                                                        .h(px(24.0))
+                                                        .rounded(px(6.5))
+                                                        .bg(control_bg)
+                                                        .border_1()
+                                                        .border_color(pal.border.alpha(0.65))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .when(count_val >= 999, |el| {
+                                                            el.opacity(0.4)
+                                                        })
+                                                        .when(is_open && count_val < 999, |el| {
+                                                            el.cursor_pointer()
+                                                                .hover(|s| s.bg(pal.bg_hover))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        if let Some(d) =
+                                                                            &mut this.draft
+                                                                        {
+                                                                            d.adjust_custom_count(
+                                                                                1,
+                                                                            );
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                ))
+                                                        })
+                                                        .child(
+                                                            Icon::new(IconName::Plus)
+                                                                .size(px(11.0))
+                                                                .text_color(pal.text_primary),
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                            },
+                        )
+                        // 5. 底部单行实时摘要（零说明文字、零 `·` 中点）
+                        .child(
+                            div()
+                                .w_full()
+                                .pt_1p5()
+                                .border_t_1()
+                                .border_color(pal.grid_line)
+                                .text_size(px(11.0))
+                                .text_color(pal.text_muted)
+                                .truncate()
+                                .child(summary_text),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 }

@@ -1,4 +1,5 @@
 use std::rc::Rc;
+use std::time::Instant;
 
 use chrono::{Datelike, NaiveDate};
 use gpui::{
@@ -18,7 +19,7 @@ use day0_core::layout::{
 use day0_core::lunar::lunar_short_label;
 use day0_core::model::{
     CalendarColor, CalendarEvent, CardStyle, MonthAdjacentEvents, MonthPastEvents,
-    MonthScrollDirection, MonthSortOrder, format_minutes, weekday_long,
+    MonthScrollDirection, MonthSortOrder, ViewMode, format_minutes, weekday_long,
 };
 
 use crate::assets::day_icon_by_key;
@@ -68,7 +69,7 @@ fn spotlight_focus_shadows(bar: Hsla, spot_t: f32, dark: bool) -> Vec<BoxShadow>
     ]
 }
 
-const WEEKDAY_HEADER_H: f32 = 30.0;
+pub(crate) const WEEKDAY_HEADER_H: f32 = 30.0;
 const CELL_HEADER_H: f32 = 26.0;
 const ALL_DAY_TOP_PX: f32 = 28.0;
 const ALL_DAY_PILL_H: f32 = 18.0;
@@ -169,8 +170,12 @@ impl Day0App {
         };
         let scroll_vertical = self.prefs.month_scroll_direction == MonthScrollDirection::Vertical;
 
-        let year = self.anchor_date.year();
-        let month = self.anchor_date.month();
+        let now = Instant::now();
+        let (year, month) = if self.spatial_morph.active {
+            (self.spatial_morph.month_year, self.spatial_morph.month_num)
+        } else {
+            (self.anchor_date.year(), self.anchor_date.month())
+        };
         let month_start = NaiveDate::from_ymd_opt(year, month, 1)
             .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
         let month_end = (if month == 12 {
@@ -255,7 +260,7 @@ impl Day0App {
             }
         };
 
-        let reveal_op = if reduce {
+        let reveal_op = if reduce || self.spatial_morph.active {
             1.0_f32
         } else if let Some(at) = self.view_mode_changed_at {
             let e = at.elapsed().as_secs_f32();
@@ -335,13 +340,13 @@ impl Day0App {
         }
 
         let (nav_x, nav_op) = self.evaluate_nav_slide(reduce, window);
-        let zoom_hud_overlay = self.render_zoom_hud_overlay(pal, window, cx);
         let mut new_blobs: Vec<GlassColorBlob> = Vec::new();
-        let mut blob_budget = if is_glass && has_bounds {
-            MAX_GLASS_BLOBS.saturating_sub(self.glass_blobs.borrow().len())
-        } else {
-            0
-        };
+        let mut blob_budget =
+            if is_glass && has_bounds && self.should_emit_glass_blobs(ViewMode::Month) {
+                MAX_GLASS_BLOBS.saturating_sub(self.glass_blobs.borrow().len())
+            } else {
+                0
+            };
 
         let mut week_rows: Vec<AnyElement> = Vec::with_capacity(weeks_count);
 
@@ -443,6 +448,9 @@ impl Day0App {
                 let full_event_ref = self.find_event_by_id(span.event_id.as_str());
                 let has_event = full_event_ref.is_some();
                 let is_done = full_event_ref.is_some_and(|e| e.completed);
+                let is_recurring_span = full_event_ref.is_some_and(|e| e.recurrence.is_recurring());
+                let is_exception_span = !is_recurring_span
+                    && full_event_ref.is_some_and(CalendarEvent::is_recurring_exception);
                 let is_dragged = dragged_id.as_deref() == Some(span.event_id.as_str());
                 let any_in_month = (eff_col_start..eff_col_end)
                     .any(|c| week_days[c].month() == month);
@@ -602,6 +610,13 @@ impl Day0App {
                                     .when(is_done, |s| s.line_through())
                                     .child(title_text),
                             )
+                            .when(is_exception_span, |el| {
+                                el.child(
+                                    Icon::new(IconName::Repeat2)
+                                        .size(px(9.0))
+                                        .text_color(span_fg.alpha(0.45)),
+                                )
+                            })
                             .when(has_event, |el| {
                                 el.on_mouse_down(
                                     MouseButton::Left,
@@ -635,10 +650,29 @@ impl Day0App {
                             })
                             .on_mouse_down(
                                 MouseButton::Right,
-                                cx.listener(move |this, _, _, cx| {
+                                cx.listener(move |this, mouse_ev: &MouseDownEvent, window, cx| {
                                     if !this.drag.as_ref().is_some_and(|d| d.active) {
                                         cx.stop_propagation();
-                                        this.cycle_event_card_visual(&span_id_rclick, cx);
+                                        let gb = this.month_grid_bounds.get();
+                                        let gb_w = f32::from(gb.size.width);
+                                        let origin_d = if gb_w > 10.0 {
+                                            let rel_x = f32::from(mouse_ev.position.x - gb.origin.x);
+                                            let raw_col = ((rel_x / gb_w) * 7.0).floor() as isize;
+                                            let col = raw_col.clamp(
+                                                eff_col_start as isize,
+                                                (eff_col_end.saturating_sub(1)) as isize,
+                                            ) as usize;
+                                            week_days[col]
+                                        } else {
+                                            week_days[eff_col_start]
+                                        };
+                                        this.handle_event_right_click(
+                                            &span_id_rclick,
+                                            Some(origin_d),
+                                            mouse_ev.position,
+                                            window,
+                                            cx,
+                                        );
                                     }
                                 }),
                             )
@@ -670,6 +704,7 @@ impl Day0App {
                 let is_selected = day == self.selected_date && !is_today;
                 let is_weekend = c_idx == 5 || c_idx == 6;
                 let is_drag_target = drag_target_day == Some(day);
+                let focal_pulse = self.spatial_morph.focal_pulse_strength(day, reduce, now);
                 let cell_t = self.month_dark_progress(day, reduce);
                 let prev_cell_t = if c_idx > 0 {
                     self.month_dark_progress(week_days[c_idx - 1], reduce)
@@ -962,6 +997,8 @@ impl Day0App {
                             let ev_id_drag: SharedString = ev.id.clone().into();
                             let ev_id_rclick = ev_id_drag.clone();
                             let is_done = ev.completed;
+                            let is_exception =
+                                !ev.recurrence.is_recurring() && ev.is_recurring_exception();
                             let is_dragged = dragged_id.as_deref() == Some(ev.id.as_str());
                             let is_spot_target = spot_ref.is_some_and(|(spot_id, spot_day, _, _)| {
                                 ev.id == spot_id && day == spot_day
@@ -1364,11 +1401,34 @@ impl Day0App {
                                             .truncate()
                                             .when(is_done, |s| s.line_through())
                                             .child(title_str),
-                                    );
+                                    )
+                                    .when(is_exception, |el| {
+                                        el.child(
+                                            Icon::new(IconName::Repeat2)
+                                                .size(px(9.0))
+                                                .text_color(time_color.alpha(0.45)),
+                                        )
+                                    });
                             }
 
                             strip_els.push(
                                 strip
+                                    .when(
+                                        is_exception && (plan.stacked || time_after_title || is_multiline),
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(2.5))
+                                                    .right(px(3.0))
+                                                    .child(
+                                                        Icon::new(IconName::Repeat2)
+                                                            .size(px(8.5))
+                                                            .text_color(time_color.alpha(0.45)),
+                                                    ),
+                                            )
+                                        },
+                                    )
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, mouse_ev: &MouseDownEvent, _, cx| {
@@ -1387,10 +1447,16 @@ impl Day0App {
                                     )
                                     .on_mouse_down(
                                         MouseButton::Right,
-                                        cx.listener(move |this, _, _, cx| {
+                                        cx.listener(move |this, mouse_ev: &MouseDownEvent, window, cx| {
                                             if !this.drag.as_ref().is_some_and(|d| d.active) {
                                                 cx.stop_propagation();
-                                                this.cycle_event_card_visual(&ev_id_rclick, cx);
+                                                this.handle_event_right_click(
+                                                    &ev_id_rclick,
+                                                    Some(day),
+                                                    mouse_ev.position,
+                                                    window,
+                                                    cx,
+                                                );
                                             }
                                         }),
                                     )
@@ -1586,6 +1652,22 @@ impl Day0App {
                                         .alpha(if cell_dark { 0.16 } else { 0.09 }))
                                     .border_1()
                                     .border_color(cell_pal.today_badge_bg.alpha(0.50)),
+                            )
+                        })
+                        // 空间缩放变形落地 240ms 柔和焦点光环（遵守 reduce_motion，零交互拦截）
+                        .when(focal_pulse > 0.004, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .inset(px(1.5))
+                                    .rounded(px(7.0))
+                                    .bg(cell_pal.today_badge_bg.alpha(
+                                        (if cell_dark { 0.16 } else { 0.10 }) * focal_pulse,
+                                    ))
+                                    .border_1()
+                                    .border_color(
+                                        cell_pal.today_badge_bg.alpha(0.55 * focal_pulse),
+                                    ),
                             )
                         })
                         // 顶行：左侧对称天气 + 农历标签，右侧自定义日期图标 + 紧凑溢出角标 + 日期圆标（零增高）
@@ -1857,6 +1939,7 @@ impl Day0App {
             .bg(pal.bg_window)
             .opacity(reveal_op)
             .on_scroll(cx.listener(Self::handle_month_wheel_scroll))
+            .on_pinch(cx.listener(Self::handle_calendar_pinch))
             // 星期列头
             .child(
                 h_flex()
@@ -1904,7 +1987,6 @@ impl Day0App {
                     )
                     .child(self.month_grid_bounds.overlay()),
             )
-            .when_some(zoom_hud_overlay, |el, hud| el.child(hud))
             .into_any_element()
     }
 
@@ -2281,6 +2363,8 @@ impl Day0App {
                                             |(idx, ev)| {
                                                 let cc = pal.card(ev.color, dark);
                                                 let is_done = ev.completed;
+                                                let is_exception = !ev.recurrence.is_recurring()
+                                                    && ev.is_recurring_exception();
                                                 let time_label = if ev.all_day {
                                                     txt.all_day.to_string()
                                                 } else {
@@ -2328,6 +2412,15 @@ impl Day0App {
                                                             .when(is_done, |s| s.line_through())
                                                             .child(ev.title),
                                                     )
+                                                    .when(is_exception, |el| {
+                                                        el.child(
+                                                            Icon::new(IconName::Repeat2)
+                                                                .size(px(10.5))
+                                                                .text_color(
+                                                                    pal.text_muted.alpha(0.45),
+                                                                ),
+                                                        )
+                                                    })
                                                     .child(
                                                         div()
                                                             .flex_shrink_0()
@@ -2344,8 +2437,9 @@ impl Day0App {
                                                                   cx| {
                                                                 let pos = click.position();
                                                                 this.close_day_peek(cx);
-                                                                this.open_edit_event(
+                                                                this.open_edit_event_on(
                                                                     &ev_id,
+                                                                    Some(day),
                                                                     Some(pos),
                                                                     window,
                                                                     cx,

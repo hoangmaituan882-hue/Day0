@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{Datelike, Duration, NaiveDate};
 use gpui::{
@@ -21,7 +22,8 @@ use day0_core::layout::{
 use day0_core::lunar::lunar_short_label;
 use day0_core::model::{
     CalendarColor, CalendarEvent, CardStyle, MAX_DAY_END_MINS, MonthPastEvents, PrepKind,
-    Recurrence, UiTheme, format_duration_ms, format_duration_short, format_minutes, weekday_short,
+    Recurrence, RecurrenceRule, UiTheme, ViewMode, format_duration_ms, format_duration_short,
+    format_minutes, weekday_short,
 };
 use day0_core::nlp::SlotCandidate;
 use day0_core::screen_time::{ScreenTimeBlock, ScreenTimeDayData};
@@ -50,7 +52,9 @@ fn paint_grid_hour_lines(
     grid_line_color: Hsla,
     midnight_border_color: Hsla,
     dark: bool,
+    line_alpha: f32,
 ) -> AnyElement {
+    let alpha = line_alpha.clamp(0.0, 1.0);
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -58,7 +62,7 @@ fn paint_grid_hour_lines(
             let oy = f32::from(bounds.origin.y);
             let w = f32::from(bounds.size.width);
             let h_total = f32::from(bounds.size.height);
-            if w <= 0.5 || h_total <= 0.5 || hour_h <= 1.0 || day_end_h == 0 {
+            if alpha <= 0.005 || w <= 0.5 || h_total <= 0.5 || hour_h <= 1.0 || day_end_h == 0 {
                 return;
             }
             // 超过 24:00 的深夜延展区附极淡夜间底纹
@@ -67,9 +71,9 @@ fn paint_grid_hour_lines(
                 let late_y1 = (oy + day_end_h as f32 * hour_h).min(oy + h_total);
                 if late_y1 > late_y0 {
                     let late_bg = if dark {
-                        gpui::white().alpha(0.022)
+                        gpui::white().alpha(0.022 * alpha)
                     } else {
-                        gpui::black().alpha(0.022)
+                        gpui::black().alpha(0.022 * alpha)
                     };
                     window.paint_quad(PaintQuad {
                         bounds: Bounds::new(
@@ -84,13 +88,14 @@ fn paint_grid_hour_lines(
                     });
                 }
             }
+            let faded_grid_line = grid_line_color.alpha(grid_line_color.a * alpha);
             // 绘制 1..=day_end_h 全部 1px 整点底部分隔线
             for h in 1..=day_end_h {
                 let y = oy + (h as f32 * hour_h - 1.0).max(0.0);
                 window.paint_quad(PaintQuad {
                     bounds: Bounds::new(point(px(ox), px(y)), size(px(w), px(1.0))),
                     corner_radii: Corners::default(),
-                    background: grid_line_color.into(),
+                    background: faded_grid_line.into(),
                     border_widths: Edges::default(),
                     border_color: gpui::transparent_black(),
                     border_style: BorderStyle::Solid,
@@ -99,10 +104,11 @@ fn paint_grid_hour_lines(
             // 午夜 24:00 分界细线（对应原 h == 24 的 border_t_1）
             if day_end_h > 24 {
                 let y_mid = oy + 24.0 * hour_h;
+                let faded_mid = midnight_border_color.alpha(midnight_border_color.a * alpha);
                 window.paint_quad(PaintQuad {
                     bounds: Bounds::new(point(px(ox), px(y_mid)), size(px(w), px(1.0))),
                     corner_radii: Corners::default(),
-                    background: midnight_border_color.into(),
+                    background: faded_mid.into(),
                     border_widths: Edges::default(),
                     border_color: gpui::transparent_black(),
                     border_style: BorderStyle::Solid,
@@ -519,7 +525,7 @@ fn resize_dur_pill_fits(
 
     let is_todo_block = event.todo_id.is_some();
     let is_virtual = event.id == VIRTUAL_DRAG_ID;
-    let recurring = event.recurrence.is_recurring();
+    let recurring = event.recurrence.is_recurring() || event.is_recurring_exception();
 
     let text_avail_w = if solid_style {
         let auto_icon = if is_todo_block {
@@ -602,8 +608,8 @@ fn event_touches_any_day(
     }
     let has_tail = ev.effective_end_min() > limit;
     dirty_cols.iter().any(|&(_, day)| {
-        ev.recurrence.matches_day(ev.start_date, day)
-            || (has_tail && ev.recurrence.matches_day(ev.start_date, day - Duration::days(1)))
+        ev.matches_occurrence(day)
+            || (has_tail && ev.matches_occurrence(day - Duration::days(1)))
     })
 }
 
@@ -776,8 +782,26 @@ impl Day0App {
                     if let Some(orig) = visible_events.iter().find(|e| e.id == edit_id) {
                         let mut updated = orig.clone();
                         updated.title = live_title;
-                        updated.start_date = draft.start_date;
-                        updated.end_date = draft.end_date.max(draft.start_date);
+                        if orig.recurrence.is_recurring() && draft.recurrence.is_recurring() {
+                            if let Some(occ) = draft.occurrence_date {
+                                let delta = (draft.start_date - occ).num_days();
+                                let span = (draft.end_date - draft.start_date).num_days().max(0);
+                                updated.start_date = orig
+                                    .start_date
+                                    .checked_add_signed(Duration::days(delta))
+                                    .unwrap_or(orig.start_date);
+                                updated.end_date = updated
+                                    .start_date
+                                    .checked_add_signed(Duration::days(span))
+                                    .unwrap_or(updated.start_date);
+                            } else {
+                                updated.start_date = draft.start_date;
+                                updated.end_date = draft.end_date.max(draft.start_date);
+                            }
+                        } else {
+                            updated.start_date = draft.start_date;
+                            updated.end_date = draft.end_date.max(draft.start_date);
+                        }
                         updated.all_day = draft.all_day;
                         updated.start_min = draft.start_min;
                         updated.end_min = draft
@@ -786,6 +810,14 @@ impl Day0App {
                             .min(day_end_mins.max(draft.end_min));
                         updated.color = draft.color;
                         updated.recurrence = draft.recurrence;
+                        updated.recurrence_rule = if draft.recurrence.is_recurring() {
+                            draft
+                                .recurrence_rule
+                                .clone()
+                                .and_then(RecurrenceRule::normalized)
+                        } else {
+                            None
+                        };
                         updated.secondary = draft.secondary;
                         updated.icon = draft.icon.clone();
                         updated.solid_accent = draft.solid_accent;
@@ -827,6 +859,16 @@ impl Day0App {
                         striped: draft.striped,
                         external_source: draft.external_source.clone(),
                         external_id: draft.external_id.clone(),
+                        recurrence_rule: if draft.recurrence.is_recurring() {
+                            draft
+                                .recurrence_rule
+                                .clone()
+                                .and_then(RecurrenceRule::normalized)
+                        } else {
+                            None
+                        },
+                        recurrence_parent_id: draft.recurrence_parent_id.clone(),
+                        original_start_date: draft.original_start_date,
                     };
                     return from_insert(created, None, None, false, false);
                 }
@@ -977,6 +1019,9 @@ impl Day0App {
                     striped: false,
                     external_source: None,
                     external_id: None,
+                    recurrence_rule: None,
+                    recurrence_parent_id: None,
+                    original_start_date: None,
                 };
                 from_insert(
                     created,
@@ -1011,6 +1056,9 @@ impl Day0App {
                     striped: false,
                     external_source: None,
                     external_id: None,
+                    recurrence_rule: None,
+                    recurrence_parent_id: None,
+                    original_start_date: None,
                 };
                 from_insert(
                     created,
@@ -1032,7 +1080,14 @@ impl Day0App {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let reduce = cx.reduce_motion();
-        let target_days = self.prefs.days_count.clamp(1, 14);
+        let now = Instant::now();
+        let morph_active = self.spatial_morph.active;
+        let hour_line_alpha = self.spatial_morph.hour_line_morph_alpha();
+        let target_days = if morph_active {
+            self.spatial_morph.grid_days_count.clamp(1, 14)
+        } else {
+            self.prefs.days_count.clamp(1, 14)
+        };
         // 平滑弹簧驱动可见天数跨度：列头、全天通栏、竖线与所有时间卡片同步水平舒展/收缩，出入列沿右缘自然淡入淡出
         let anim_days = if reduce {
             target_days as f32
@@ -1040,7 +1095,7 @@ impl Day0App {
             spring(
                 "day0-grid-days-span",
                 target_days as f32,
-                SPRING_CONTROL,
+                SPRING_CONTROL.with_travel(!morph_active),
                 window,
                 cx,
             )
@@ -1072,12 +1127,17 @@ impl Day0App {
         } else {
             0
         };
+        let grid_anchor = if morph_active {
+            self.spatial_morph.grid_anchor
+        } else {
+            self.anchor_date
+        };
         let days: Vec<NaiveDate> = (-(extra_left as i64)..(render_count + extra_right) as i64)
-            .map(|off| self.anchor_date + Duration::days(off))
+            .map(|off| grid_anchor + Duration::days(off))
             .collect();
 
-        // 网格 ↔ 议程切换轻盈淡入（仅在 190ms 过渡期内请求动画帧，静止 0% CPU）
-        let mode_reveal_op = if reduce {
+        // 网格 ↔ 议程切换轻盈淡入（空间变形期间禁用，仅在 190ms 过渡期内请求动画帧，静止 0% CPU）
+        let mode_reveal_op = if reduce || morph_active {
             1.0_f32
         } else if let Some(at) = self.view_mode_changed_at {
             let e = at.elapsed().as_secs_f32();
@@ -1799,9 +1859,9 @@ impl Day0App {
         } else {
             None
         };
-        let zoom_hud_overlay = self.render_zoom_hud_overlay(pal, window, cx);
 
         let is_glass = self.prefs.ui_theme == UiTheme::Glass;
+        let emit_glass_blobs = self.should_emit_glass_blobs(ViewMode::Grid);
         let dark = self.prefs.dark_mode;
         let glass_tokens = is_glass.then(|| pal.glass(dark));
         let header_glass: Option<AnyElement> = if let Some(g) = glass_tokens {
@@ -1823,98 +1883,116 @@ impl Day0App {
                     (f32::from(window.viewport_size().height) - fallback_y).max(200.0),
                 )
             };
-            let scroll_y = f32::from(self.grid_scroll.offset().y);
-            let vis_top = vp_origin_y - sticky_h - 96.0;
-            let vis_bot = vp_origin_y + vp_h + 40.0;
-            let card_style = self.prefs.card_style;
-            let today = self.today;
+            if emit_glass_blobs {
+                let scroll_y = f32::from(self.grid_scroll.offset().y);
+                let vis_top = vp_origin_y - sticky_h - 96.0;
+                let vis_bot = vp_origin_y + vp_h + 40.0;
+                let card_style = self.prefs.card_style;
+                let today = self.today;
 
-            let mut blobs = self.glass_blobs.borrow_mut();
-            blobs.clear();
-            for (col_idx, ((&day, (placed_col, anims_col)), st_opt)) in days
-                .iter()
-                .zip(per_day_blocks.iter())
-                .zip(per_day_st.iter())
-                .enumerate()
-            {
-                let slot_f = col_idx as f32 - extra_left as f32;
-                let col_origin_x = vp_origin_x + TIME_GUTTER_W + slot_f * col_w + pan_px;
-                for (block, anim) in placed_col.iter().zip(anims_col.iter()) {
-                    let card_y = vp_origin_y + anim.top + scroll_y;
-                    let card_h = anim.height;
-                    if card_y + card_h < vis_top || card_y > vis_bot {
-                        continue;
-                    }
-                    let card_x = col_origin_x + anim.left_pct * col_w;
-                    let card_w = anim.card_w.max(anim.width_pct * col_w);
-                    let color = match &block.kind {
-                        GridBlockKind::Event { event } => {
-                            let ev_style = card_style.resolve_for(event.solid_accent);
-                            let cc = pal.card_styled(event.color, dark, ev_style);
-                            if !dark && ev_style == CardStyle::Classic {
-                                // 轻度向色条高饱和色过渡，让浅色柔和卡片在毛玻璃背后呈现清透云雾感
-                                gpui::Hsla {
-                                    h: cc.bar.h,
-                                    s: cc.bg.s + (cc.bar.s - cc.bg.s) * 0.48,
-                                    l: cc.bg.l + (cc.bar.l - cc.bg.l) * 0.42,
-                                    a: 1.0,
+                let mut blobs = self.glass_blobs.borrow_mut();
+                blobs.clear();
+                for (col_idx, ((&day, (placed_col, anims_col)), st_opt)) in days
+                    .iter()
+                    .zip(per_day_blocks.iter())
+                    .zip(per_day_st.iter())
+                    .enumerate()
+                {
+                    let slot_f = col_idx as f32 - extra_left as f32;
+                    let col_origin_x = vp_origin_x + TIME_GUTTER_W + slot_f * col_w + pan_px;
+                    for (block, anim) in placed_col.iter().zip(anims_col.iter()) {
+                        let card_y = vp_origin_y + anim.top + scroll_y;
+                        let card_h = anim.height;
+                        if card_y + card_h < vis_top || card_y > vis_bot {
+                            continue;
+                        }
+                        let card_x = col_origin_x + anim.left_pct * col_w;
+                        let card_w = anim.card_w.max(anim.width_pct * col_w);
+                        let color = match &block.kind {
+                            GridBlockKind::Event { event } => {
+                                let ev_style = card_style.resolve_for(event.solid_accent);
+                                let cc = pal.card_styled(event.color, dark, ev_style);
+                                if !dark && ev_style == CardStyle::Classic {
+                                    // 轻度向色条高饱和色过渡，让浅色柔和卡片在毛玻璃背后呈现清透云雾感
+                                    gpui::Hsla {
+                                        h: cc.bar.h,
+                                        s: cc.bg.s + (cc.bar.s - cc.bg.s) * 0.48,
+                                        l: cc.bg.l + (cc.bar.l - cc.bg.l) * 0.42,
+                                        a: 1.0,
+                                    }
+                                } else {
+                                    cc.bg
                                 }
-                            } else {
-                                cc.bg
                             }
-                        }
-                        GridBlockKind::Cluster { .. } => pal.card(CalendarColor::Slate, dark).bg,
-                    };
-                    blobs.push(GlassColorBlob {
-                        x: card_x,
-                        y: card_y,
-                        w: card_w,
-                        h: card_h,
-                        color,
-                    });
-                }
-                if show_right_track && day <= today {
-                    if let Some(st_day) = st_opt.as_deref() {
-                        let st_x = col_origin_x + planned_frac * col_w;
-                        for blk in &st_day.blocks {
-                            let st_top = (blk.start_min as f32 / 60.0) * hour_h + 1.0;
-                            let st_h = (((blk.end_min.max(blk.start_min + 1) - blk.start_min)
-                                as f32
-                                / 60.0)
-                                * hour_h
-                                - 2.0)
-                                .max(4.0);
-                            let st_y = vp_origin_y + st_top + scroll_y;
-                            if st_y + st_h < vis_top || st_y > vis_bot {
-                                continue;
+                            GridBlockKind::Cluster { .. } => {
+                                pal.card(CalendarColor::Slate, dark).bg
                             }
-                            blobs.push(GlassColorBlob {
-                                x: st_x,
-                                y: st_y,
-                                w: right_track_w,
-                                h: st_h,
-                                color: gpui::rgb(blk.dominant_color).into(),
-                            });
+                        };
+                        blobs.push(GlassColorBlob {
+                            x: card_x,
+                            y: card_y,
+                            w: card_w,
+                            h: card_h,
+                            color,
+                        });
+                    }
+                    if show_right_track && day <= today {
+                        if let Some(st_day) = st_opt.as_deref() {
+                            let st_x = col_origin_x + planned_frac * col_w;
+                            for blk in &st_day.blocks {
+                                let st_top = (blk.start_min as f32 / 60.0) * hour_h + 1.0;
+                                let st_h = (((blk.end_min.max(blk.start_min + 1) - blk.start_min)
+                                    as f32
+                                    / 60.0)
+                                    * hour_h
+                                    - 2.0)
+                                    .max(4.0);
+                                let st_y = vp_origin_y + st_top + scroll_y;
+                                if st_y + st_h < vis_top || st_y > vis_bot {
+                                    continue;
+                                }
+                                blobs.push(GlassColorBlob {
+                                    x: st_x,
+                                    y: st_y,
+                                    w: right_track_w,
+                                    h: st_h,
+                                    color: gpui::rgb(blk.dominant_color).into(),
+                                });
+                            }
                         }
                     }
                 }
+                Some(render_progressive_header_glass(
+                    vp_origin_x,
+                    vp_origin_y - sticky_h,
+                    avail_w,
+                    sticky_h,
+                    &blobs,
+                    &g,
+                    dark,
+                    reduce,
+                ))
+            } else {
+                Some(render_progressive_header_glass(
+                    vp_origin_x,
+                    vp_origin_y - sticky_h,
+                    avail_w,
+                    sticky_h,
+                    &[],
+                    &g,
+                    dark,
+                    reduce,
+                ))
             }
-            Some(render_progressive_header_glass(
-                vp_origin_x,
-                vp_origin_y - sticky_h,
-                avail_w,
-                sticky_h,
-                &blobs,
-                &g,
-                dark,
-                reduce,
-            ))
         } else {
-            if !self.glass_blobs.borrow().is_empty() {
+            if emit_glass_blobs && !self.glass_blobs.borrow().is_empty() {
                 self.glass_blobs.borrow_mut().clear();
             }
             None
         };
+
+        let interactive = !self.is_grid_morph_exiting();
+        let grid_scroll_y = f32::from(self.grid_scroll.offset().y);
 
         v_flex()
             .flex_1()
@@ -1922,8 +2000,10 @@ impl Day0App {
             .min_w_0()
             .bg(pal.bg_window)
             .opacity(mode_reveal_op)
-            .on_scroll(cx.listener(Self::handle_calendar_scroll))
-            .on_pinch(cx.listener(Self::handle_calendar_pinch))
+            .when(interactive, |el| {
+                el.on_scroll(cx.listener(Self::handle_calendar_scroll))
+                    .on_pinch(cx.listener(Self::handle_calendar_pinch))
+            })
             // 顶部粘滞列头组（星期与日期列头 + 全天通栏，液态玻璃主题下背后铺渐进式滚动模糊层）
             .child(
                 v_flex()
@@ -1958,6 +2038,9 @@ impl Day0App {
                                         let is_today = day == self.today;
                                         let is_selected = day == self.selected_date && !is_today;
                                         let is_drag_target = target_highlight == Some(day);
+                                        let focal_pulse = self
+                                            .spatial_morph
+                                            .focal_pulse_strength(day, reduce, now);
                                         let lunar_str = if show_lunar {
                                             Some(lunar_short_label(day, lang))
                                         } else {
@@ -2029,46 +2112,74 @@ impl Day0App {
                                             .items_center()
                                             .justify_center()
                                             .gap(px(1.0))
-                                            .cursor(CursorStyle::OpenHand)
                                             .bg(gpui::transparent_black())
-                                            .hover(|s| {
-                                                s.bg(if let Some(g) = glass_tokens {
-                                                    g.row_hover
-                                                } else {
-                                                    pal.bg_hover
-                                                })
+                                            .when(interactive, |el| {
+                                                el.cursor(CursorStyle::OpenHand)
+                                                    .hover(|s| {
+                                                        s.bg(if let Some(g) = glass_tokens {
+                                                            g.row_hover
+                                                        } else {
+                                                            pal.bg_hover
+                                                        })
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            move |this,
+                                                                  ev: &MouseDownEvent,
+                                                                  _,
+                                                                  cx| {
+                                                                cx.stop_propagation();
+                                                                this.start_day_header_pan(
+                                                                    day, col_w, false, ev, cx,
+                                                                );
+                                                            },
+                                                        ),
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Right,
+                                                        cx.listener(
+                                                            move |this,
+                                                                  ev: &MouseDownEvent,
+                                                                  _,
+                                                                  cx| {
+                                                                if !this
+                                                                    .drag
+                                                                    .as_ref()
+                                                                    .is_some_and(|d| d.active)
+                                                                {
+                                                                    cx.stop_propagation();
+                                                                    this.open_day_marker_popover(
+                                                                        day,
+                                                                        ev.position,
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        ),
+                                                    )
                                             })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(
-                                                    move |this, ev: &MouseDownEvent, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.start_day_header_pan(
-                                                            day, col_w, false, ev, cx,
-                                                        );
-                                                    },
-                                                ),
-                                            )
-                                            .on_mouse_down(
-                                                MouseButton::Right,
-                                                cx.listener(
-                                                    move |this, ev: &MouseDownEvent, _, cx| {
-                                                        if !this
-                                                            .drag
-                                                            .as_ref()
-                                                            .is_some_and(|d| d.active)
-                                                        {
-                                                            cx.stop_propagation();
-                                                            this.open_day_marker_popover(
-                                                                day,
-                                                                ev.position,
-                                                                false,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    },
-                                                ),
-                                            );
+                                            .when(focal_pulse > 0.004, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(3.0))
+                                                        .right(px(3.0))
+                                                        .top(px(2.0))
+                                                        .bottom(px(2.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(pal.today_badge_bg.alpha(
+                                                            (if dark { 0.18 } else { 0.11 })
+                                                                * focal_pulse,
+                                                        ))
+                                                        .border_1()
+                                                        .border_color(
+                                                            pal.today_badge_bg
+                                                                .alpha(0.52 * focal_pulse),
+                                                        ),
+                                                )
+                                            });
                                         let day_icon = self
                                             .prefs
                                             .day_icons
@@ -2250,6 +2361,10 @@ impl Day0App {
                                             let is_spot_target = spot_ref.is_some_and(
                                                 |(spot_id, _, _, _)| span.event_id == spot_id,
                                             );
+                                            let span_start_day = days
+                                                .get(span.col_start)
+                                                .copied()
+                                                .unwrap_or(self.today);
                                             let span_end_day = days
                                                 .get((span.col_start + span.col_span).saturating_sub(1))
                                                 .copied()
@@ -2257,6 +2372,7 @@ impl Day0App {
                                             let is_past_span = span_end_day < self.today;
                                             let el = self.render_all_day_pill(
                                                 span,
+                                                span_start_day,
                                                 anim_days,
                                                 extra_left,
                                                 col_w,
@@ -2294,107 +2410,116 @@ impl Day0App {
                     .w_full()
                     .bg(pal.bg_window)
                     .child(self.grid_viewport_bounds.overlay())
-                    .child(
-                        div()
-                            .id("calendar-grid-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.grid_scroll)
+                    .child({
+                        let inner_grid = div()
+                            .relative()
+                            .when(!interactive, |el| el.top(px(grid_scroll_y)))
+                            .w_full()
+                            .h(px(total_grid_h))
+                            .flex()
+                            .when(interactive, |el| {
+                                el.on_scroll(cx.listener(Self::handle_calendar_scroll))
+                                    .on_pinch(cx.listener(Self::handle_calendar_pinch))
+                            })
+                            // 左侧时间刻度轴 + 当前鲜红胶囊（液态胶囊靠近整点时平滑避让渐隐）
+                            .child(self.render_time_gutter(
+                                day_end_h,
+                                hour_h,
+                                now_top,
+                                pill_fade,
+                                show_now,
+                                pal,
+                            ))
+                            // 多日列容器（随 `anim_days` 弹簧平滑水平舒展/收缩，采集精确绝对坐标）
                             .child(
                                 div()
                                     .relative()
-                                    .w_full()
-                                    .h(px(total_grid_h))
-                                    .flex()
-                                    .on_scroll(cx.listener(Self::handle_calendar_scroll))
-                                    .on_pinch(cx.listener(Self::handle_calendar_pinch))
-                                    // 左侧时间刻度轴 + 当前鲜红胶囊（液态胶囊靠近整点时平滑避让渐隐）
-                                    .child(self.render_time_gutter(
+                                    .flex_1()
+                                    .h_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(self.grid_content_bounds.overlay())
+                                    .child(paint_grid_hour_lines(
                                         day_end_h,
                                         hour_h,
-                                        now_top,
-                                        pill_fade,
-                                        show_now,
-                                        pal,
+                                        pal.grid_line,
+                                        pal.border,
+                                        dark,
+                                        hour_line_alpha,
                                     ))
-                                    // 多日列容器（随 `anim_days` 弹簧平滑水平舒展/收缩，采集精确绝对坐标）
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .flex_1()
-                                            .h_full()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .child(self.grid_content_bounds.overlay())
-                                            .child(paint_grid_hour_lines(
-                                                day_end_h,
+                                    .children({
+                                        let mut cols: Vec<AnyElement> =
+                                            Vec::with_capacity(days.len());
+                                        for (col_idx, ((&day, (placed, anims)), st_day)) in days
+                                            .iter()
+                                            .zip(per_day_blocks.iter())
+                                            .zip(per_day_st.into_iter())
+                                            .enumerate()
+                                        {
+                                            let is_today = day == self.today;
+                                            let slot_f = col_idx as f32 - extra_left as f32;
+                                            let col_alpha = if span_animating && slot_f >= 0.0 {
+                                                smoothstep(
+                                                    0.0,
+                                                    0.72,
+                                                    (anim_days - slot_f).clamp(0.0, 1.0),
+                                                )
+                                            } else {
+                                                1.0
+                                            };
+                                            let col_show_right_track =
+                                                show_right_track && day <= self.today;
+                                            cols.push(self.render_day_column(
+                                                day,
+                                                col_idx,
+                                                slot_f,
+                                                col_w,
+                                                pan_px,
+                                                anim_days,
+                                                col_alpha,
+                                                is_today,
                                                 hour_h,
-                                                pal.grid_line,
-                                                pal.border,
-                                                dark,
-                                            ))
-                                            .children({
-                                                let mut cols: Vec<AnyElement> =
-                                                    Vec::with_capacity(days.len());
-                                                for (col_idx, ((&day, (placed, anims)), st_day)) in
-                                                    days.iter()
-                                                        .zip(per_day_blocks.iter())
-                                                        .zip(per_day_st.into_iter())
-                                                        .enumerate()
-                                                {
-                                                    let is_today = day == self.today;
-                                                    let slot_f = col_idx as f32 - extra_left as f32;
-                                                    let col_alpha = if span_animating && slot_f >= 0.0
-                                                    {
-                                                        smoothstep(
-                                                            0.0,
-                                                            0.72,
-                                                            (anim_days - slot_f).clamp(0.0, 1.0),
-                                                        )
-                                                    } else {
-                                                        1.0
-                                                    };
-                                                    let col_show_right_track =
-                                                        show_right_track && day <= self.today;
-                                                    cols.push(self.render_day_column(
-                                                        day,
-                                                        col_idx,
-                                                        slot_f,
-                                                        col_w,
-                                                        pan_px,
-                                                        anim_days,
-                                                        col_alpha,
-                                                        is_today,
-                                                        hour_h,
-                                                        now_top,
-                                                        placed.as_ref(),
-                                                        anims.as_slice(),
-                                                        resize_pill_anim,
-                                                        planned_frac,
-                                                        right_frac,
-                                                        right_track_w,
-                                                        right_track_alpha,
-                                                        col_show_right_track,
-                                                        ribbon_mode,
-                                                        st_day,
-                                                        spot_ref,
-                                                        pal,
-                                                        window,
-                                                        cx,
-                                                    ));
-                                                }
-                                                cols
-                                            })
-                                            // 自然语言候选时段悬停约束清单浮卡（置于列容器顶层，永不被相邻列裁切）
-                                            .when_some(hover_checklist, |el, card| el.child(card)),
-                                    )
-                                    // 跨列顶层液态时间胶囊（含近距凹弧液态桥 + 远距离体弧线飞回/弹射）
-                                    .when_some(liquid_overlay, |el, ov| el.child(ov)),
-                            ),
-                    )
-                    .vertical_scrollbar(&self.grid_scroll)
-                    // 复用手机版右上角轻盈悬浮缩放胶囊（`1.2×` 密度 / `5 天` 天数，不遮挡待办抽屉）
-                    .when_some(zoom_hud_overlay, |el, hud| el.child(hud)),
+                                                now_top,
+                                                placed.as_ref(),
+                                                anims.as_slice(),
+                                                resize_pill_anim,
+                                                planned_frac,
+                                                right_frac,
+                                                right_track_w,
+                                                right_track_alpha,
+                                                col_show_right_track,
+                                                ribbon_mode,
+                                                st_day,
+                                                spot_ref,
+                                                pal,
+                                                window,
+                                                cx,
+                                            ));
+                                        }
+                                        cols
+                                    })
+                                    // 自然语言候选时段悬停约束清单浮卡（置于列容器顶层，永不被相邻列裁切）
+                                    .when_some(hover_checklist, |el, card| el.child(card)),
+                            )
+                            // 跨列顶层液态时间胶囊（含近距凹弧液态桥 + 远距离体弧线飞回/弹射）
+                            .when_some(liquid_overlay, |el, ov| el.child(ov));
+                        if interactive {
+                            div()
+                                .id("calendar-grid-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.grid_scroll)
+                                .child(inner_grid)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .size_full()
+                                .overflow_hidden()
+                                .child(inner_grid)
+                                .into_any_element()
+                        }
+                    })
+                    .when(interactive, |el| el.vertical_scrollbar(&self.grid_scroll)),
             )
     }
 
@@ -2407,6 +2532,7 @@ impl Day0App {
         show_now: bool,
         pal: Day0Palette,
     ) -> impl IntoElement {
+        let morph_line_alpha = self.spatial_morph.hour_line_morph_alpha();
         let now_alpha = if let Some((py, presence)) = pill_fade {
             let dy = (now_top - py).abs();
             let prox = ((dy - 10.0) / 22.0).clamp(0.0, 1.0);
@@ -2435,7 +2561,7 @@ impl Day0App {
                 } else {
                     1.0
                 };
-                let alpha = pill_alpha * now_prox;
+                let alpha = pill_alpha * now_prox * morph_line_alpha;
                 let is_midnight = h == 24;
                 let is_next_day = h > 24;
                 let label = if h == 0 {
@@ -2502,8 +2628,16 @@ impl Day0App {
             } => (event, *target_start_date, *target_end_date),
             DragKind::ResizeAllDayRight {
                 event,
+                display_date,
                 target_end_date,
-            } => (event, event.start_date, *target_end_date),
+            } => {
+                let sd = if event.recurrence.is_recurring() {
+                    *display_date
+                } else {
+                    event.start_date
+                };
+                (event, sd, *target_end_date)
+            }
             _ => return None,
         };
         let ed = ed.max(sd);
@@ -2603,6 +2737,7 @@ impl Day0App {
     fn render_all_day_pill(
         &self,
         span: &AllDaySpan,
+        span_start_day: NaiveDate,
         anim_days: f32,
         extra_left: usize,
         col_w: f32,
@@ -2614,6 +2749,10 @@ impl Day0App {
         pal: Day0Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let ev_meta = self.find_event_by_id(&span.event_id);
+        let is_recurring_span = ev_meta.is_some_and(|e| e.recurrence.is_recurring());
+        let is_exception_span =
+            !is_recurring_span && ev_meta.is_some_and(CalendarEvent::is_recurring_exception);
         let span_style = self.prefs.card_style.resolve_for(span.solid_accent);
         let solid = span_style == CardStyle::Solid;
         let dark = self.prefs.dark_mode;
@@ -2674,6 +2813,7 @@ impl Day0App {
         let slot_f = span.col_start as f32 - extra_left as f32;
         let is_panning = pan_px.abs() > 0.05;
         let top = 5.0 + span.lane as f32 * 26.0;
+        let interactive = !self.is_grid_morph_exiting();
         let event_id_move = span.event_id.clone();
         let event_id_rclick = span.event_id.clone();
         let event_id_resize = span.event_id.clone();
@@ -2727,7 +2867,7 @@ impl Day0App {
                         })
                     })
                     .when(spot_dim, |el| el.opacity(1.0 - 0.68 * spot_t))
-                    .when(!is_ghost, |el| {
+                    .when(interactive && !is_ghost, |el| {
                         el.hover(|s| {
                             s.bg(if is_striped {
                                 cc.bg_hover.alpha(if solid {
@@ -2742,25 +2882,38 @@ impl Day0App {
                             })
                         })
                     })
-                    .cursor(CursorStyle::OpenHand)
+                    .when(interactive, |el| el.cursor(CursorStyle::OpenHand))
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .overflow_hidden()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.start_allday_move_drag(&event_id_move, ev, cx);
-                        }),
-                    )
-                    .when(!is_ghost, |el| {
+                    .when(interactive, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.start_allday_move_drag(
+                                    &event_id_move,
+                                    span_start_day,
+                                    ev,
+                                    cx,
+                                );
+                            }),
+                        )
+                    })
+                    .when(interactive && !is_ghost, |el| {
                         el.on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                 if !this.drag.as_ref().is_some_and(|d| d.active) {
                                     cx.stop_propagation();
-                                    this.cycle_event_card_visual(&event_id_rclick, cx);
+                                    this.handle_event_right_click(
+                                        &event_id_rclick,
+                                        Some(span_start_day),
+                                        ev.position,
+                                        window,
+                                        cx,
+                                    );
                                 }
                             }),
                         )
@@ -2800,6 +2953,8 @@ impl Day0App {
                     })
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .font_semibold()
                             .text_color(if is_ghost {
@@ -2810,32 +2965,50 @@ impl Day0App {
                             .truncate()
                             .child(span.title.clone()),
                     )
-                    // 右边缘跨天数拉伸热区（8px，圆角贴合全天胶囊右端，悬停不露直角）
-                    .child(
-                        div()
-                            .id(("allday-resize-r", idx))
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .bottom_0()
-                            .w(px(9.0))
-                            .rounded_r(px(self.prefs.card_radius(999.0)))
-                            .cursor(CursorStyle::ResizeLeftRight)
-                            .hover(|s| {
-                                s.bg(if solid {
-                                    pill_fg.alpha(0.16)
+                    .when(!is_ghost && (is_recurring_span || is_exception_span), |el| {
+                        el.child(
+                            Icon::new(IconName::Repeat2)
+                                .size(px(9.5))
+                                .text_color(pill_fg.alpha(if is_exception_span {
+                                    0.45
                                 } else {
-                                    cc.bar.alpha(0.28)
+                                    0.72
+                                })),
+                        )
+                    })
+                    // 右边缘跨天数拉伸热区（8px，圆角贴合全天胶囊右端，悬停不露直角）
+                    .when(interactive, |el| {
+                        el.child(
+                            div()
+                                .id(("allday-resize-r", idx))
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .w(px(9.0))
+                                .rounded_r(px(self.prefs.card_radius(999.0)))
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .hover(|s| {
+                                    s.bg(if solid {
+                                        pill_fg.alpha(0.16)
+                                    } else {
+                                        cc.bar.alpha(0.28)
+                                    })
                                 })
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.start_allday_resize_drag(&event_id_resize, ev, cx);
-                                }),
-                            ),
-                    )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.start_allday_resize_drag(
+                                            &event_id_resize,
+                                            span_start_day,
+                                            ev,
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                        )
+                    })
                     .when(spot_dim, |el| {
                         el.child(
                             div()
@@ -2876,6 +3049,7 @@ impl Day0App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let interactive = !self.is_grid_morph_exiting();
         let is_panning = pan_px.abs() > 0.05;
         let picking = self.nl_mode == NlMode::Picking;
         let col_candidates: Vec<SlotCandidate> = if picking {
@@ -2910,44 +3084,47 @@ impl Day0App {
                 el.border_l_1().border_color(pal.grid_line)
             })
             // 苹果日历手感：空白处双击直接建 1 小时，按住拖拉自定义时长，单击仅选日期不弹误触窗
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    if this.nl_mode == NlMode::Picking {
-                        return;
-                    }
-                    this.selected_date = day;
-                    this.span_menu_open = false;
-                    let content_bounds = this.grid_content_bounds.get();
-                    let local_y = f32::from(ev.position.y - content_bounds.origin.y);
-                    let fine = ev.modifiers.alt;
-                    let step = if fine { 5 } else { 15 };
-                    let day_end_mins = this.prefs.day_end_mins();
-                    let exact = y_to_exact_minutes_max(local_y, this.rendered_hour_h, day_end_mins);
-                    let snapped = snap_minutes_max(exact, step, day_end_mins);
+            .when(interactive, |el| {
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        if this.nl_mode == NlMode::Picking {
+                            return;
+                        }
+                        this.selected_date = day;
+                        this.span_menu_open = false;
+                        let content_bounds = this.grid_content_bounds.get();
+                        let local_y = f32::from(ev.position.y - content_bounds.origin.y);
+                        let fine = ev.modifiers.alt;
+                        let step = if fine { 5 } else { 15 };
+                        let day_end_mins = this.prefs.day_end_mins();
+                        let exact =
+                            y_to_exact_minutes_max(local_y, this.rendered_hour_h, day_end_mins);
+                        let snapped = snap_minutes_max(exact, step, day_end_mins);
 
-                    if ev.click_count >= 2 {
-                        let start = snapped.min(23 * 60 + 45);
-                        let end = (start + 60).min(day_end_mins);
-                        this.open_new_event(day, start, end, Some(ev.position), window, cx);
-                    } else {
-                        // 关闭已打开的浮层并进入待命拖拉创建态（移动 >= 4px 才正式生长预览卡）
-                        this.close_draft(window, cx);
-                        this.begin_drag(
-                            DragSession::new(
-                                ev.position,
-                                fine,
-                                DragKind::CreateTimed {
-                                    date: day,
-                                    anchor_min: snapped,
-                                    current_min: (snapped + 30).min(day_end_mins),
-                                },
-                            ),
-                            cx,
-                        );
-                    }
-                }),
-            )
+                        if ev.click_count >= 2 {
+                            let start = snapped.min(23 * 60 + 45);
+                            let end = (start + 60).min(day_end_mins);
+                            this.open_new_event(day, start, end, Some(ev.position), window, cx);
+                        } else {
+                            // 关闭已打开的浮层并进入待命拖拉创建态（移动 >= 4px 才正式生长预览卡）
+                            this.close_draft(window, cx);
+                            this.begin_drag(
+                                DragSession::new(
+                                    ev.position,
+                                    fine,
+                                    DragKind::CreateTimed {
+                                        date: day,
+                                        anchor_min: snapped,
+                                        current_min: (snapped + 30).min(day_end_mins),
+                                    },
+                                ),
+                                cx,
+                            );
+                        }
+                    }),
+                )
+            })
             // 对照模式右轨：屏幕时间真实轨迹（零深拷贝 Arc 切片，仅在今日及历史日挂载，未来日保持全宽规划）
             .when(show_right_track, |el| {
                 let blocks_slice: &[ScreenTimeBlock] = st_day
@@ -2991,15 +3168,17 @@ impl Day0App {
                         .border_color(pal.grid_line.alpha(0.90))
                         .bg(pal.bg_sidebar.alpha(if self.prefs.dark_mode { 0.24 } else { 0.34 }))
                         .overflow_hidden()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.selected_date = day;
-                                this.close_screen_time_inspector(cx);
-                                cx.notify();
-                            }),
-                        )
+                        .when(interactive, |el| {
+                            el.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.selected_date = day;
+                                    this.close_screen_time_inspector(cx);
+                                    cx.notify();
+                                }),
+                            )
+                        })
                         .children(st_cards)
                         .when(spot_t > 0.001, |t| {
                             t.child(
@@ -3093,6 +3272,7 @@ impl Day0App {
         classic_cc: crate::palette::CardColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let interactive = !self.is_grid_morph_exiting();
         let dark = self.prefs.dark_mode;
         let card_r = self.prefs.card_radius(6.5);
         let sharp = self.prefs.sharp_card_corners;
@@ -3133,9 +3313,9 @@ impl Day0App {
             })
             .bg(cap_bg)
             .overflow_hidden()
-            .cursor(CursorStyle::OpenHand)
+            .when(interactive, |el| el.cursor(CursorStyle::OpenHand))
             .flex()
-            .when(!is_virtual, |el| {
+            .when(interactive && !is_virtual, |el| {
                 el.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -3146,13 +3326,19 @@ impl Day0App {
                     }),
                 )
             })
-            .when(!is_virtual, |el| {
+            .when(interactive && !is_virtual, |el| {
                 el.on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                         if !this.drag.as_ref().is_some_and(|d| d.active) {
                             cx.stop_propagation();
-                            this.cycle_event_card_visual(&ev_id_rclick, cx);
+                            this.handle_event_right_click(
+                                &ev_id_rclick,
+                                Some(display_date),
+                                ev.position,
+                                window,
+                                cx,
+                            );
                         }
                     }),
                 )
@@ -3225,7 +3411,7 @@ impl Day0App {
                     .into_any_element()
             })
             // 顶部 7px 拖拽调整准备时长热区
-            .when(!is_virtual, |el| {
+            .when(interactive && !is_virtual, |el| {
                 el.child(
                     div()
                         .id(("ev-prep-res", uid))
@@ -3276,6 +3462,7 @@ impl Day0App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let interactive = !self.is_grid_morph_exiting();
         let top = anim.top;
         let height = anim.height;
         let left_pct = anim.left_pct;
@@ -3408,6 +3595,8 @@ impl Day0App {
                 let is_todo_block = event.todo_id.is_some();
                 let is_done = event.completed;
                 let recurring = event.recurrence.is_recurring();
+                let is_exception = !recurring && event.is_recurring_exception();
+                let show_repeat_icon = recurring || is_exception;
                 let dur_mins = event.duration_mins();
                 let is_resize_pill_owner = self
                     .last_resize_pill
@@ -3483,7 +3672,7 @@ impl Day0App {
                     };
                     let chk_w = if is_todo_block && !is_virtual { 18.0 } else { 0.0 };
                     let icon_w = if auto_icon.is_some() { 17.5 } else { 0.0 };
-                    let rec_w = if recurring { 15.5 } else { 0.0 };
+                    let rec_w = if show_repeat_icon { 15.5 } else { 0.0 };
                     let title_avail_w = (anim.card_w - 15.0 - chk_w - icon_w - rec_w).max(8.0);
                     let fit = fit_card_title_layout(
                         &event.title,
@@ -3568,7 +3757,7 @@ impl Day0App {
                         .when(!show_prep && !is_spot_target && is_editing && !is_active_drag, |el| {
                             el.shadow_md()
                         })
-                        .when(!is_liquid_bound, |el| {
+                        .when(interactive && !is_liquid_bound, |el| {
                             el.hover(|s| {
                                 if is_striped {
                                     s.bg(cc.bg_hover.alpha(if dark { 0.36 } else { 0.32 }))
@@ -3578,10 +3767,12 @@ impl Day0App {
                                 }
                             })
                         })
-                        .cursor(if is_active_drag {
-                            CursorStyle::ClosedHand
-                        } else {
-                            CursorStyle::OpenHand
+                        .when(interactive, |el| {
+                            el.cursor(if is_active_drag {
+                                CursorStyle::ClosedHand
+                            } else {
+                                CursorStyle::OpenHand
+                            })
                         })
                         .overflow_hidden()
                         .px(px(pad_x))
@@ -3591,7 +3782,7 @@ impl Day0App {
                         .when(compact, |el| el.justify_center())
                         .when(!compact && show_solid_bottom_time, |el| el.justify_between())
                         .when(!compact && !show_solid_bottom_time, |el| el.justify_start())
-                        .when(!is_virtual, |el| {
+                        .when(interactive && !is_virtual, |el| {
                             el.on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -3604,14 +3795,20 @@ impl Day0App {
                                 }),
                             )
                         })
-                        .when(!is_virtual, |el| {
+                        .when(interactive && !is_virtual, |el| {
                             let id_rc = ev_id_rclick.clone();
                             el.on_mouse_down(
                                 MouseButton::Right,
-                                cx.listener(move |this, _, _, cx| {
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                     if !this.drag.as_ref().is_some_and(|d| d.active) {
                                         cx.stop_propagation();
-                                        this.cycle_event_card_visual(&id_rc, cx);
+                                        this.handle_event_right_click(
+                                            &id_rc,
+                                            Some(display_date),
+                                            ev.position,
+                                            window,
+                                            cx,
+                                        );
                                     }
                                 }),
                             )
@@ -3658,18 +3855,20 @@ impl Day0App {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                |_, _, cx| cx.stop_propagation(),
-                                            )
-                                            .on_click(cx.listener(
-                                                move |this, _, _, cx| {
-                                                    this.toggle_event_completed(
-                                                        &ev_id_chk, cx,
-                                                    );
-                                                },
-                                            ))
+                                            .when(interactive, |el| {
+                                                el.cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| cx.stop_propagation(),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.toggle_event_completed(
+                                                                &ev_id_chk, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            })
                                             .when(is_done, |c| {
                                                 c.child(
                                                     Icon::new(IconName::Check)
@@ -3707,7 +3906,7 @@ impl Day0App {
                                         .when(is_done, |t| t.line_through())
                                         .child(event.title.clone()),
                                 )
-                                .when(recurring, |r| {
+                                .when(show_repeat_icon, |r| {
                                     r.child(
                                         div()
                                             .flex_shrink_0()
@@ -3715,7 +3914,11 @@ impl Day0App {
                                             .child(
                                                 Icon::new(IconName::Repeat2)
                                                     .size(px(rec_sz))
-                                                    .text_color(meta_fg.alpha(0.82)),
+                                                    .text_color(meta_fg.alpha(if is_exception {
+                                                        0.45
+                                                    } else {
+                                                        0.82
+                                                    })),
                                             ),
                                     )
                                 }),
@@ -3767,7 +3970,7 @@ impl Day0App {
                             )
                         })
                         // 静置隐藏的顶/底拉伸热区（去整条暗色横带，悬停仅居中柔和浮现极细圆角小抓手）
-                        .when(!is_active_drag && !is_virtual, |el| {
+                        .when(interactive && !is_active_drag && !is_virtual, |el| {
                             el.child(
                                 div()
                                     .id(("ev-res-top", uid))
@@ -4020,7 +4223,7 @@ impl Day0App {
                                 s.shadow_md()
                             })
                     })
-                    .when(!is_liquid_bound, |el| {
+                    .when(interactive && !is_liquid_bound, |el| {
                         el.hover(|s| {
                             s.bg(if is_striped {
                                 cc.bg_hover.alpha(if dark { 0.50 } else { 0.54 })
@@ -4029,14 +4232,16 @@ impl Day0App {
                             })
                         })
                     })
-                    .cursor(if is_active_drag {
-                        CursorStyle::ClosedHand
-                    } else {
-                        CursorStyle::OpenHand
+                    .when(interactive, |el| {
+                        el.cursor(if is_active_drag {
+                            CursorStyle::ClosedHand
+                        } else {
+                            CursorStyle::OpenHand
+                        })
                     })
                     .overflow_hidden()
                     .flex()
-                            .when(!is_virtual, |el| {
+                            .when(interactive && !is_virtual, |el| {
                                 el.on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -4054,13 +4259,19 @@ impl Day0App {
                                     }),
                                 )
                             })
-                            .when(!is_virtual, |el| {
+                            .when(interactive && !is_virtual, |el| {
                                 el.on_mouse_down(
                                     MouseButton::Right,
-                                    cx.listener(move |this, _, _, cx| {
+                                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                         if !this.drag.as_ref().is_some_and(|d| d.active) {
                                             cx.stop_propagation();
-                                            this.cycle_event_card_visual(&ev_id_rclick, cx);
+                                            this.handle_event_right_click(
+                                                &ev_id_rclick,
+                                                Some(display_date),
+                                                ev.position,
+                                                window,
+                                                cx,
+                                            );
                                         }
                                     }),
                                 )
@@ -4149,7 +4360,7 @@ impl Day0App {
                                                             .child(time_label.clone()),
                                                     )
                                                 })
-                                                .when(recurring, |r| {
+                                                .when(show_repeat_icon, |r| {
                                                     r.child(
                                                         div().flex_shrink_0().child(
                                                             Icon::new(IconName::Repeat2)
@@ -4158,14 +4369,18 @@ impl Day0App {
                                                                 } else {
                                                                     11.0
                                                                 }))
-                                                                .text_color(cc.meta),
+                                                                .text_color(if is_exception {
+                                                                    cc.meta.alpha(0.45)
+                                                                } else {
+                                                                    cc.meta
+                                                                }),
                                                         ),
                                                     )
                                                 }),
                                         )
                                     })
                                     .when(!compact && !time_at_bottom, |el| {
-                                        let show_rec_icon = recurring && anim.card_w >= 72.0;
+                                        let show_rec_icon = show_repeat_icon && anim.card_w >= 72.0;
                                         el.child(
                                             h_flex()
                                                 .w_full()
@@ -4188,7 +4403,11 @@ impl Day0App {
                                                     r.child(
                                                         Icon::new(IconName::Repeat2)
                                                             .size(px(11.0))
-                                                            .text_color(cc.meta),
+                                                            .text_color(if is_exception {
+                                                                cc.meta.alpha(0.45)
+                                                            } else {
+                                                                cc.meta
+                                                            }),
                                                     )
                                                 }),
                                         )
@@ -4217,18 +4436,22 @@ impl Day0App {
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
-                                                            .cursor_pointer()
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                |_, _, cx| cx.stop_propagation(),
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.toggle_event_completed(
-                                                                        &chk_id, cx,
-                                                                    );
-                                                                },
-                                                            ))
+                                                            .when(interactive, |el| {
+                                                                el.cursor_pointer()
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        |_, _, cx| {
+                                                                            cx.stop_propagation()
+                                                                        },
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.toggle_event_completed(
+                                                                                &chk_id, cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                            })
                                                             .when(is_done, |c| {
                                                                 c.child(
                                                                     Icon::new(IconName::Check)
@@ -4261,7 +4484,7 @@ impl Day0App {
                                         )
                                     })
                                     .when(!compact && time_at_bottom, |el| {
-                                        let show_rec_icon = recurring && anim.card_w >= 72.0;
+                                        let show_rec_icon = show_repeat_icon && anim.card_w >= 72.0;
                                         let (bot_time, bot_fs) = format_bottom_time_adaptive(
                                             block.start_min,
                                             block.end_min,
@@ -4294,18 +4517,22 @@ impl Day0App {
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
-                                                            .cursor_pointer()
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                |_, _, cx| cx.stop_propagation(),
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.toggle_event_completed(
-                                                                        &ev_id_chk, cx,
-                                                                    );
-                                                                },
-                                                            ))
+                                                            .when(interactive, |el| {
+                                                                el.cursor_pointer()
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        |_, _, cx| {
+                                                                            cx.stop_propagation()
+                                                                        },
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.toggle_event_completed(
+                                                                                &ev_id_chk, cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                            })
                                                             .when(is_done, |c| {
                                                                 c.child(
                                                                     Icon::new(IconName::Check)
@@ -4340,7 +4567,11 @@ impl Day0App {
                                                         div().mt(px(2.0)).flex_shrink_0().child(
                                                             Icon::new(IconName::Repeat2)
                                                                 .size(px(11.0))
-                                                                .text_color(cc.meta),
+                                                                .text_color(if is_exception {
+                                                                    cc.meta.alpha(0.45)
+                                                                } else {
+                                                                    cc.meta
+                                                                }),
                                                         ),
                                                     )
                                                 }),
@@ -4392,7 +4623,7 @@ impl Day0App {
                                 )
                             })
                             // 顶/底隐形拉伸热区（平时彻底隐藏绝不压字，悬停底边时居中柔和浮现极细小抓手）
-                            .when(!is_active_drag && !is_virtual, |el| {
+                            .when(interactive && !is_active_drag && !is_virtual, |el| {
                                 el.child(
                                     div()
                                         .id(("ev-res-top", uid))
@@ -4546,21 +4777,25 @@ impl Day0App {
                             .border_1()
                             .border_color(cc.border)
                             .overflow_hidden()
-                            .hover(|s| s.bg(cc.bg_hover))
-                            .cursor_pointer()
                             .p_2()
                             .flex()
                             .flex_col()
                             .justify_between()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.prefs.focus_mask = false;
-                                this.store.save_prefs(&this.prefs);
-                                this.flash_hint(
-                                    UiText::of(this.prefs.lang).hint_expanded_all,
-                                    cx,
-                                );
-                            }))
+                            .when(interactive, |el| {
+                                el.hover(|s| s.bg(cc.bg_hover))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.prefs.focus_mask = false;
+                                        this.store.save_prefs(&this.prefs);
+                                        this.flash_hint(
+                                            UiText::of(this.prefs.lang).hint_expanded_all,
+                                            cx,
+                                        );
+                                    }))
+                            })
                             .child(
                                 h_flex()
                                     .w_full()
@@ -4620,6 +4855,7 @@ impl Day0App {
         pal: Day0Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let interactive = !self.is_grid_morph_exiting();
         let dark = self.prefs.dark_mode;
         let (fill_col, fg_col) = candidate_tier_colors(cand.tier, dark);
         let is_hovered = self.nl_hover_candidate == Some(cand.id);
@@ -4656,22 +4892,24 @@ impl Day0App {
                         gpui::transparent_black()
                     })
                     .when(is_hovered, |el| el.shadow_md())
-                    .cursor_pointer()
-                    .occlude()
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .justify_start()
-                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                        if this.nl_hover_candidate != Some(cand_id) {
-                            this.nl_hover_candidate = Some(cand_id);
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.commit_nl_candidate(cand_id, window, cx);
-                    }))
+                    .when(interactive, |el| {
+                        el.cursor_pointer()
+                            .occlude()
+                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                if this.nl_hover_candidate != Some(cand_id) {
+                                    this.nl_hover_candidate = Some(cand_id);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.commit_nl_candidate(cand_id, window, cx);
+                            }))
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -4975,6 +5213,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         }
     }
 

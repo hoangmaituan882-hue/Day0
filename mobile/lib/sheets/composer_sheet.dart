@@ -10,6 +10,7 @@ import '../theme/day0_icons.dart';
 import '../theme/day0_motion.dart';
 import '../theme/day0_palette.dart';
 import '../views/widgets/elastic_slider.dart';
+import 'recurring_scope_sheet.dart';
 
 enum _InlineDrawer { none, startWheel, endWheel, iconPicker, prepPicker }
 
@@ -23,6 +24,7 @@ class Day0ComposerSheet extends StatefulWidget {
   final Day0Palette pal;
   final UiText txt;
   final CalendarEvent? editing;
+  final DateTime? occurrenceDate;
   final DateTime initialDate;
   final int initialStartMin;
   final int initialEndMin;
@@ -38,6 +40,7 @@ class Day0ComposerSheet extends StatefulWidget {
     required this.pal,
     required this.txt,
     this.editing,
+    this.occurrenceDate,
     required this.initialDate,
     required this.initialStartMin,
     required this.initialEndMin,
@@ -68,6 +71,8 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
   late bool _allDay;
   late CalendarColor _color;
   late Recurrence _recurrence;
+  RecurrenceRule? _recurrenceRule;
+  bool _manualRecurrencePicked = false;
   late bool _secondary;
   String? _iconKey;
   late bool _solidAccent;
@@ -75,6 +80,17 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
   late int _prepMins;
   late PrepKind _prepKind;
   IconData? _lastInferredIcon;
+
+  // 内嵌重复规则子页状态（单一底卡内滑动切换，严禁二级弹窗）
+  bool _recurrenceSubpageOpen = false;
+  bool _customRecExpanded = false;
+  Recurrence _customFreq = Recurrence.weekly;
+  int _customInterval = 1;
+  int _customByWeekdays = 0;
+  MonthlyRuleMode _customMonthlyMode = const MonthlyRuleMode.dayOfMonth();
+  RecurrenceEndKind _customEndKind = RecurrenceEndKind.never;
+  late DateTime _customUntilDate;
+  int _customCount = 10;
 
   // 待办编辑字段
   int _todoPriority = 0;
@@ -150,6 +166,14 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
   static DateTime _addDays(DateTime d, int delta) =>
       DateTime(d.year, d.month, d.day + delta);
 
+  static DateTime _addMonthsClamped(DateTime d, int monthsDelta) {
+    final total = d.year * 12 + (d.month - 1) + monthsDelta;
+    final y = total ~/ 12;
+    final m = (total % 12) + 1;
+    final dim = daysInMonth(y, m);
+    return DateTime(y, m, d.day < dim ? d.day : dim);
+  }
+
   static int _daysBetween(DateTime from, DateTime to) {
     final a = DateTime.utc(from.year, from.month, from.day);
     final b = DateTime.utc(to.year, to.month, to.day);
@@ -181,7 +205,12 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
     _titleFocus = FocusNode()..addListener(_onFocusChanged);
     _notesFocus = FocusNode()..addListener(_onFocusChanged);
 
-    _date = dateOnly(e?.startDate ?? widget.initialDate);
+    _date = dateOnly(
+      (e != null && e.recurrence.isRecurring && widget.occurrenceDate != null)
+          ? widget.occurrenceDate!
+          : (e?.startDate ?? widget.initialDate),
+    );
+    _customUntilDate = _addMonthsClamped(_date, 1);
     final initialWheelBounds = _computeDateWheelBounds(_date);
     _wheelBaseDay = initialWheelBounds.baseDay;
     _wheelDayCount = initialWheelBounds.dayCount;
@@ -200,6 +229,7 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
       _manualTimeEdited = true;
     }
     _recurrence = e?.recurrence ?? Recurrence.none;
+    _recurrenceRule = e?.recurrenceRule?.normalized();
     _secondary = e?.secondary ?? false;
     _iconKey = e?.icon;
     _solidAccent = e?.solidAccent ?? false;
@@ -348,6 +378,10 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
         _nlSpec = null;
         _nlCands = [];
         _lastInferredIcon = inferEventIcon(raw);
+        if (!_manualRecurrencePicked) {
+          _recurrence = Recurrence.none;
+          _recurrenceRule = null;
+        }
       }
 
       if (notify) {
@@ -375,6 +409,9 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
           ? (_todoMode ? NlTargetKind.todo : NlTargetKind.event)
           : null,
       allDay: _allDayOverride,
+      recurrence: _manualRecurrencePicked ? _recurrence : null,
+      recurrenceRule: _manualRecurrencePicked ? _recurrenceRule : null,
+      hasRecurrenceRuleOverride: _manualRecurrencePicked,
     );
 
     void applyResult() {
@@ -431,8 +468,11 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
             }
           }
         }
-        if (res.spec.recurrence.isRecurring) {
+        if (!_manualRecurrencePicked) {
           _recurrence = res.spec.recurrence;
+          _recurrenceRule = res.spec.recurrence.isRecurring
+              ? res.spec.recurrenceRule?.normalized()
+              : null;
         }
         if (!_manualPrepPicked) {
           _prepMins = (res.spec.prepMins ?? 0).clamp(0, maxPrepMins);
@@ -498,6 +538,14 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
       map['date'] = _todoDueDate != null ? formatIsoDate(_todoDueDate!) : null;
     } else {
       map['recurrence'] = _recurrence.toJson();
+      final normRule = _recurrence.isRecurring
+          ? _recurrenceRule?.normalized()
+          : null;
+      if (normRule != null) {
+        map['recurrence_rule'] = normRule.toJson();
+      } else {
+        map.remove('recurrence_rule');
+      }
       map['all_day'] = _allDay;
       if (_allDay || _prepMins <= 0) {
         map['prep_mins'] = null;
@@ -511,6 +559,197 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
       }
     }
     return ParsedSchedule.fromJson(map);
+  }
+
+  bool get _isPresetBiweekly {
+    if (_recurrence != Recurrence.weekly) return false;
+    final r = _recurrenceRule;
+    if (r == null || r.interval != 2 || !r.end.isNever) return false;
+    final origBit = 1 << (_date.weekday - 1);
+    return r.byWeekdays == 0 || r.byWeekdays == origBit;
+  }
+
+  bool _isSimplePreset(Recurrence rec) {
+    if (_recurrence != rec) return false;
+    if (rec == Recurrence.none) return true;
+    final r = _recurrenceRule;
+    if (r == null) return true;
+    if (r.interval != 1 || !r.end.isNever) return false;
+    if (rec == Recurrence.weekly) {
+      final origBit = 1 << (_date.weekday - 1);
+      return r.byWeekdays == 0 || r.byWeekdays == origBit;
+    }
+    if (rec == Recurrence.monthly) {
+      return r.monthlyMode.isDefault;
+    }
+    return r.byWeekdays == 0 && r.monthlyMode.isDefault;
+  }
+
+  bool get _isCustomRecurrenceActive {
+    if (!_recurrence.isRecurring) return false;
+    if (_isPresetBiweekly) return false;
+    return !_isSimplePreset(_recurrence);
+  }
+
+  void _seedCustomDraftFromCurrent() {
+    _customFreq = switch (_recurrence) {
+      Recurrence.daily => Recurrence.daily,
+      Recurrence.monthly => Recurrence.monthly,
+      Recurrence.yearly => Recurrence.yearly,
+      _ => Recurrence.weekly,
+    };
+    final r = _recurrenceRule;
+    _customInterval = (r?.interval ?? 1).clamp(1, 99);
+    if (_recurrence == Recurrence.weekdays) {
+      _customByWeekdays = 0x1F;
+    } else if (_recurrence == Recurrence.weekly &&
+        r != null &&
+        r.byWeekdays != 0) {
+      _customByWeekdays = r.byWeekdays & 0x7F;
+    } else {
+      _customByWeekdays = 1 << (_date.weekday - 1);
+    }
+    _customMonthlyMode = (_recurrence == Recurrence.monthly && r != null)
+        ? r.monthlyMode.normalized()
+        : const MonthlyRuleMode.dayOfMonth();
+    final end = r?.end ?? const RecurrenceEnd.never();
+    _customEndKind = end.kind;
+    _customUntilDate = end.isUntil && end.untilDate != null
+        ? dateOnly(end.untilDate!)
+        : _addMonthsClamped(_date, 1);
+    _customCount = end.isCount && end.countValue != null
+        ? end.countValue!.clamp(1, 999)
+        : 10;
+  }
+
+  RecurrenceRule? _buildCustomDraftRule({bool includeExistingExdates = true}) {
+    final origBit = 1 << (_date.weekday - 1);
+    final rawMask = _customByWeekdays & 0x7F;
+    final effMask = _customFreq == Recurrence.weekly
+        ? (rawMask == 0 || rawMask == origBit ? 0 : rawMask)
+        : 0;
+    final effMonthly = _customFreq == Recurrence.monthly
+        ? _customMonthlyMode.normalized()
+        : const MonthlyRuleMode.dayOfMonth();
+    final effEnd = switch (_customEndKind) {
+      RecurrenceEndKind.never => const RecurrenceEnd.never(),
+      RecurrenceEndKind.until => RecurrenceEnd.until(
+        _customUntilDate.isBefore(_date) ? _date : _customUntilDate,
+      ),
+      RecurrenceEndKind.count => RecurrenceEnd.count(_customCount.clamp(1, 999)),
+    };
+    final exdates = includeExistingExdates
+        ? (widget.editing?.recurrenceRule?.exdates ?? const <String>[])
+        : const <String>[];
+    return RecurrenceRule(
+      interval: _customInterval.clamp(1, 99),
+      byWeekdays: effMask,
+      monthlyMode: effMonthly,
+      end: effEnd,
+      exdates: exdates,
+    ).normalized();
+  }
+
+  void _openRecurrenceSubpage() {
+    HapticFeedback.selectionClick();
+    FocusManager.instance.primaryFocus?.unfocus();
+    _seedCustomDraftFromCurrent();
+    setState(() {
+      _drawer = _InlineDrawer.none;
+      _rulerScrubbing = false;
+      _customRecExpanded = _isCustomRecurrenceActive;
+      _recurrenceSubpageOpen = true;
+    });
+  }
+
+  void _applyQuickRecurrencePreset(Recurrence rec, {int interval = 1}) {
+    HapticFeedback.selectionClick();
+    final preservedExdates = rec.isRecurring
+        ? (widget.editing?.recurrenceRule?.exdates ?? const <String>[])
+        : const <String>[];
+    final nextRule = rec.isRecurring
+        ? RecurrenceRule(
+            interval: interval,
+            exdates: preservedExdates,
+          ).normalized()
+        : null;
+    setState(() {
+      _recurrence = rec;
+      _recurrenceRule = nextRule;
+      _manualRecurrencePicked = true;
+      _customRecExpanded = false;
+      _recurrenceSubpageOpen = false;
+    });
+    if (_hasNlTokens) _refreshNl();
+  }
+
+  void _commitCustomRecurrence() {
+    HapticFeedback.selectionClick();
+    final nextRule = _buildCustomDraftRule(includeExistingExdates: true);
+    setState(() {
+      _recurrence = _customFreq;
+      _recurrenceRule = nextRule;
+      _manualRecurrencePicked = true;
+      _recurrenceSubpageOpen = false;
+    });
+    if (_hasNlTokens) _refreshNl();
+  }
+
+  Future<void> _deleteEditingEvent() async {
+    final orig = widget.editing;
+    if (orig == null) return;
+    final c = widget.controller;
+    if (orig.recurrence.isRecurring) {
+      final occDate = dateOnly(widget.occurrenceDate ?? orig.startDate);
+      final scope = await showRecurringScopeSheet(
+        context,
+        pal: widget.pal,
+        txt: widget.txt,
+        isDelete: true,
+        isFirstOccurrence: isFirstOccurrenceOf(orig, occDate),
+      );
+      if (!mounted || scope == null) return;
+      HapticFeedback.mediumImpact();
+      c.mutateRecurringEvent(
+        masterId: orig.id,
+        occurrenceDate: occDate,
+        scope: scope,
+        op: RecurringMutationOp.delete,
+      );
+      Navigator.of(context).pop();
+      return;
+    }
+    HapticFeedback.mediumImpact();
+    c.deleteEvent(orig.id);
+    Navigator.of(context).pop();
+  }
+
+  bool _hasEditingRecurringParent() {
+    final orig = widget.editing;
+    return orig != null &&
+        orig.isRecurringException &&
+        widget.controller.events.any((e) => e.id == orig.recurrenceParentId);
+  }
+
+  void _resetEditingException() {
+    final orig = widget.editing;
+    if (orig == null || !_hasEditingRecurringParent()) return;
+    final occDate = orig.originalStartDate != null
+        ? parseIsoDate(orig.originalStartDate!)
+        : _date;
+    HapticFeedback.mediumImpact();
+    try {
+      widget.controller.mutateRecurringEvent(
+        masterId: orig.id,
+        occurrenceDate: occDate,
+        op: RecurringMutationOp.resetException,
+      );
+    } on StateError {
+      // Parent disappeared concurrently; fail safely without crashing UI.
+    }
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
   }
 
   void _submit() {
@@ -569,7 +808,7 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
     Navigator.of(context).pop();
   }
 
-  void _submitEvent() {
+  Future<void> _submitEvent() async {
     final c = widget.controller;
     final rawTitle = _titleCtrl.text.trim();
 
@@ -592,6 +831,9 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
             )
           : 0;
       final title = rawTitle.isEmpty ? widget.txt.untitled : rawTitle;
+      final normRule = _recurrence.isRecurring
+          ? _recurrenceRule?.normalized()
+          : null;
       final ev = orig.copyWith(
         title: title,
         notes: _notesCtrl.text.trim(),
@@ -602,6 +844,8 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
         endMin: _allDay ? 0 : _endMin,
         color: _color,
         recurrence: _recurrence,
+        recurrenceRule: normRule,
+        clearRecurrenceRule: normRule == null,
         secondary: _secondary,
         icon: _iconKey,
         clearIcon: _iconKey == null,
@@ -612,6 +856,28 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
             : _prepKind.orDefaultPrep,
         striped: _striped,
       );
+      if (orig.recurrence.isRecurring) {
+        final occDate = dateOnly(widget.occurrenceDate ?? orig.startDate);
+        final scope = await showRecurringScopeSheet(
+          context,
+          pal: widget.pal,
+          txt: widget.txt,
+          isDelete: false,
+          isFirstOccurrence: isFirstOccurrenceOf(orig, occDate),
+        );
+        if (!mounted || scope == null) return;
+        HapticFeedback.mediumImpact();
+        c.mutateRecurringEvent(
+          masterId: orig.id,
+          occurrenceDate: occDate,
+          scope: scope,
+          op: RecurringMutationOp.update,
+          event: ev,
+        );
+        c.selectDate(_date);
+        Navigator.of(context).pop();
+        return;
+      }
       HapticFeedback.mediumImpact();
       c.upsertEvent(ev);
       c.selectDate(_date);
@@ -671,6 +937,9 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
         ? '$nlLocationNotes\n$manualNotes'
         : (manualNotes.isNotEmpty ? manualNotes : (nlLocationNotes ?? ''));
 
+    final normRule = _recurrence.isRecurring
+        ? _recurrenceRule?.normalized()
+        : null;
     final ev = CalendarEvent(
       id: 'ev-${DateTime.now().millisecondsSinceEpoch}',
       title: title,
@@ -682,6 +951,7 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
       endMin: _allDay ? 0 : _endMin,
       color: _color,
       recurrence: _recurrence,
+      recurrenceRule: normRule,
       secondary: _secondary,
       icon: _iconKey,
       solidAccent: _solidAccent,
@@ -763,7 +1033,29 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
                     ),
                   ),
           ),
+          if (_isEdit) ...[
+            GestureDetector(
+              key: const ValueKey('composer-delete-btn'),
+              behavior: HitTestBehavior.opaque,
+              onTap: _deleteEditingEvent,
+              child: Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: pal.bgPill,
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(
+                  Icons.delete_outline_rounded,
+                  size: 18,
+                  color: pal.nowRed,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
           GestureDetector(
+            key: const ValueKey('composer-submit-btn'),
             behavior: HitTestBehavior.opaque,
             onTap: _submit,
             child: Container(
@@ -784,44 +1076,85 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
       ),
     );
 
-    return AnimatedPadding(
-      duration: reduce ? Duration.zero : const Duration(milliseconds: 160),
-      curve: kDay0CurveOut,
-      padding: EdgeInsets.only(bottom: math.max(viewInsets, bottomSafe)),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: screenH * 0.90),
-        child: Container(
-          decoration: BoxDecoration(
-            color: pal.bgElevated,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+    final mainPage = Column(
+      key: const ValueKey('composer-page-main'),
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        pinnedHeader,
+        Divider(
+          height: 1,
+          thickness: 1,
+          color: pal.border.withValues(alpha: 0.45),
+        ),
+        Flexible(
+          child: SingleChildScrollView(
+            physics: const BouncingScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildSharedTitleRow(pal, txt, prefs, reduce),
+                if (!_isEdit && _todoMode)
+                  _buildTodoBody(pal, txt, lang, reduce)
+                else
+                  _buildEventBody(pal, txt, lang, prefs, reduce),
+              ],
+            ),
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              pinnedHeader,
-              Divider(
-                height: 1,
-                thickness: 1,
-                color: pal.border.withValues(alpha: 0.45),
+        ),
+      ],
+    );
+
+    return PopScope(
+      canPop: !_recurrenceSubpageOpen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _recurrenceSubpageOpen) {
+          HapticFeedback.selectionClick();
+          setState(() => _recurrenceSubpageOpen = false);
+        }
+      },
+      child: AnimatedPadding(
+        duration: reduce ? Duration.zero : const Duration(milliseconds: 160),
+        curve: kDay0CurveOut,
+        padding: EdgeInsets.only(bottom: math.max(viewInsets, bottomSafe)),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: screenH * 0.90),
+          child: Container(
+            decoration: BoxDecoration(
+              color: pal.bgElevated,
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(28),
               ),
-              Flexible(
-                child: SingleChildScrollView(
-                  physics: const BouncingScrollPhysics(),
-                  padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _buildSharedTitleRow(pal, txt, prefs, reduce),
-                      if (!_isEdit && _todoMode)
-                        _buildTodoBody(pal, txt, lang, reduce)
-                      else
-                        _buildEventBody(pal, txt, lang, prefs, reduce),
-                    ],
+            ),
+            child: AnimatedSwitcher(
+              duration: reduce ? Duration.zero : kDay0DurationSheet,
+              switchInCurve: kDay0CurveOut,
+              switchOutCurve: Curves.easeInCubic,
+              layoutBuilder: (currentChild, previousChildren) => Stack(
+                alignment: Alignment.topCenter,
+                children: [...previousChildren, ?currentChild],
+              ),
+              transitionBuilder: (child, animation) {
+                if (reduce) return child;
+                final isSubpage =
+                    child.key == const ValueKey('composer-page-recurrence');
+                final beginDx = isSubpage ? 0.14 : -0.10;
+                return FadeTransition(
+                  opacity: animation,
+                  child: SlideTransition(
+                    position: Tween<Offset>(
+                      begin: Offset(beginDx, 0),
+                      end: Offset.zero,
+                    ).animate(animation),
+                    child: child,
                   ),
-                ),
-              ),
-            ],
+                );
+              },
+              child: _recurrenceSubpageOpen
+                  ? _buildRecurrenceSubpage(pal, txt, lang, reduce)
+                  : mainPage,
+            ),
           ),
         ),
       ),
@@ -1015,10 +1348,16 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
           },
         ),
         const SizedBox(height: 10),
-        // 7. 选项带：重复规则 + 次要 + 斜纹 + (混合模式下)色块强调
+        // 7. iOS 分组重复入口行（或单次例外「恢复为系列默认」行）
+        if (_hasEditingRecurringParent())
+          _buildResetExceptionRow(pal, txt)
+        else
+          _buildRecurrenceTriggerRow(pal, txt, lang, classicBar),
+        const SizedBox(height: 10),
+        // 8. 视觉选项带：次要 + 斜纹 + (混合模式下)色块强调
         _buildOptionsStrip(pal, txt, lang, prefs, classicBar),
         const SizedBox(height: 10),
-        // 8. 备注
+        // 9. 备注
         _buildNotesBox(pal, txt),
       ],
     );
@@ -2049,6 +2388,979 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
     );
   }
 
+  Widget _buildRecurrenceTriggerRow(
+    Day0Palette pal,
+    UiText txt,
+    AppLang lang,
+    Color accent,
+  ) {
+    final active = _recurrence.isRecurring;
+    final summary = formatRecurrenceSummary(
+      recurrence: _recurrence,
+      startDate: _date,
+      rule: _recurrenceRule,
+      lang: lang,
+    );
+    return GestureDetector(
+      key: const ValueKey('composer-rec-row'),
+      behavior: HitTestBehavior.opaque,
+      onTap: _openRecurrenceSubpage,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        decoration: BoxDecoration(
+          color: pal.bgPill.withValues(alpha: 0.72),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              Icons.repeat_rounded,
+              size: 16,
+              color: active ? accent : pal.textSecondary,
+            ),
+            const SizedBox(width: 8),
+            Text(
+              txt.repeat,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w500,
+                color: pal.textSecondary,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                summary,
+                textAlign: TextAlign.end,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: active ? accent : pal.textMuted,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Icon(Icons.chevron_right_rounded, size: 17, color: pal.textMuted),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildResetExceptionRow(Day0Palette pal, UiText txt) {
+    return GestureDetector(
+      key: const ValueKey('composer-reset-exception-row'),
+      behavior: HitTestBehavior.opaque,
+      onTap: _resetEditingException,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        decoration: BoxDecoration(
+          color: pal.bgPill.withValues(alpha: 0.72),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.restore_rounded, size: 16, color: pal.accent),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                txt.resetRecurringException,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: pal.accent,
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Icon(Icons.chevron_right_rounded, size: 17, color: pal.textMuted),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ───────────────────────── 内嵌重复规则子页（单一底卡内零嵌套弹窗） ─────────────────────────
+
+  Widget _buildRecurrenceSubpage(
+    Day0Palette pal,
+    UiText txt,
+    AppLang lang,
+    bool reduce,
+  ) {
+    final accent = pal.card(_color).bar;
+    final dividerColor = pal.border.withValues(alpha: pal.dark ? 0.65 : 0.7);
+    final animDur = reduce ? Duration.zero : kDay0DurationControl;
+    final customRule = _buildCustomDraftRule(includeExistingExdates: false);
+    final liveSummary = formatRecurrenceSummary(
+      recurrence: _customFreq,
+      startDate: _date,
+      rule: customRule,
+      lang: lang,
+    );
+
+    final presets = <(String, String, bool, VoidCallback)>[
+      (
+        'none',
+        Recurrence.none.labelFor(lang),
+        !_customRecExpanded && _isSimplePreset(Recurrence.none),
+        () => _applyQuickRecurrencePreset(Recurrence.none),
+      ),
+      (
+        'daily',
+        Recurrence.daily.labelFor(lang),
+        !_customRecExpanded && _isSimplePreset(Recurrence.daily),
+        () => _applyQuickRecurrencePreset(Recurrence.daily),
+      ),
+      (
+        'weekdays',
+        Recurrence.weekdays.labelFor(lang),
+        !_customRecExpanded && _isSimplePreset(Recurrence.weekdays),
+        () => _applyQuickRecurrencePreset(Recurrence.weekdays),
+      ),
+      (
+        'weekly',
+        Recurrence.weekly.labelFor(lang),
+        !_customRecExpanded && _isSimplePreset(Recurrence.weekly),
+        () => _applyQuickRecurrencePreset(Recurrence.weekly),
+      ),
+      (
+        'biweekly',
+        txt.repeatEveryTwoWeeks,
+        !_customRecExpanded && _isPresetBiweekly,
+        () => _applyQuickRecurrencePreset(Recurrence.weekly, interval: 2),
+      ),
+      (
+        'monthly',
+        Recurrence.monthly.labelFor(lang),
+        !_customRecExpanded && _isSimplePreset(Recurrence.monthly),
+        () => _applyQuickRecurrencePreset(Recurrence.monthly),
+      ),
+      (
+        'yearly',
+        Recurrence.yearly.labelFor(lang),
+        !_customRecExpanded && _isSimplePreset(Recurrence.yearly),
+        () => _applyQuickRecurrencePreset(Recurrence.yearly),
+      ),
+    ];
+
+    return Column(
+      key: const ValueKey('composer-page-recurrence'),
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // 顶部返回栏
+        Padding(
+          padding: const EdgeInsets.fromLTRB(18, 12, 18, 10),
+          child: Row(
+            children: [
+              GestureDetector(
+                key: const ValueKey('composer-rec-back'),
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  setState(() => _recurrenceSubpageOpen = false);
+                },
+                child: Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: pal.bgPill,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    Icons.chevron_left_rounded,
+                    size: 21,
+                    color: pal.textPrimary,
+                  ),
+                ),
+              ),
+              Expanded(
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Text(
+                      txt.repeat,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: pal.textPrimary,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (_customRecExpanded)
+                GestureDetector(
+                  key: const ValueKey('composer-rec-done'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _commitCustomRecurrence,
+                  child: Container(
+                    height: 34,
+                    padding: const EdgeInsets.symmetric(horizontal: 13),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: pal.todayBadgeBg,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      txt.repeatDone,
+                      maxLines: 1,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: pal.todayBadgeFg,
+                      ),
+                    ),
+                  ),
+                )
+              else
+                const SizedBox(width: 34),
+            ],
+          ),
+        ),
+        Divider(
+          height: 1,
+          thickness: 1,
+          color: pal.border.withValues(alpha: 0.45),
+        ),
+        Flexible(
+          child: SingleChildScrollView(
+            physics: const BouncingScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(18, 12, 18, 20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // 快捷预设分组卡
+                Container(
+                  decoration: BoxDecoration(
+                    color: pal.bgPill.withValues(alpha: 0.72),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var i = 0; i < presets.length; i++) ...[
+                        if (i > 0)
+                          Divider(
+                            height: 0.6,
+                            thickness: 0.6,
+                            indent: 14,
+                            endIndent: 14,
+                            color: dividerColor,
+                          ),
+                        _buildRecPresetRow(
+                          key: ValueKey('composer-rec-preset-${presets[i].$1}'),
+                          label: presets[i].$2,
+                          selected: presets[i].$3,
+                          accent: accent,
+                          pal: pal,
+                          onTap: presets[i].$4,
+                        ),
+                      ],
+                      Divider(
+                        height: 0.6,
+                        thickness: 0.6,
+                        indent: 14,
+                        endIndent: 14,
+                        color: dividerColor,
+                      ),
+                      GestureDetector(
+                        key: const ValueKey('composer-rec-preset-custom'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          setState(() {
+                            _customRecExpanded = !_customRecExpanded;
+                            if (_customRecExpanded && _customByWeekdays == 0) {
+                              _customByWeekdays = 1 << (_date.weekday - 1);
+                            }
+                          });
+                        },
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 42),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 10,
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    txt.repeatCustom,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: _customRecExpanded
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                      color: _customRecExpanded
+                                          ? accent
+                                          : pal.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Icon(
+                                  _customRecExpanded
+                                      ? Icons.expand_less_rounded
+                                      : Icons.expand_more_rounded,
+                                  size: 18,
+                                  color: _customRecExpanded
+                                      ? accent
+                                      : pal.textMuted,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                // 内联自定义规则卡片
+                AnimatedSize(
+                  duration: animDur,
+                  curve: kDay0CurveOut,
+                  alignment: Alignment.topCenter,
+                  child: _customRecExpanded
+                      ? Padding(
+                          padding: const EdgeInsets.only(top: 12),
+                          child: _buildCustomRecurrenceCard(
+                            pal: pal,
+                            txt: txt,
+                            lang: lang,
+                            accent: accent,
+                            dividerColor: dividerColor,
+                            liveSummary: liveSummary,
+                          ),
+                        )
+                      : const SizedBox.shrink(),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildRecPresetRow({
+    required Key key,
+    required String label,
+    required bool selected,
+    required Color accent,
+    required Day0Palette pal,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      key: key,
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 42),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                    color: selected ? accent : pal.textPrimary,
+                  ),
+                ),
+              ),
+              if (selected)
+                Icon(Icons.check_rounded, size: 17, color: accent),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCustomRecurrenceCard({
+    required Day0Palette pal,
+    required UiText txt,
+    required AppLang lang,
+    required Color accent,
+    required Color dividerColor,
+    required String liveSummary,
+  }) {
+    final freqValues = const [
+      Recurrence.daily,
+      Recurrence.weekly,
+      Recurrence.monthly,
+      Recurrence.yearly,
+    ];
+    final freqIdx = freqValues.indexOf(_customFreq).clamp(0, 3);
+    final wdLabels = lang == AppLang.zh
+        ? const ['一', '二', '三', '四', '五', '六', '日']
+        : const ['月', '火', '水', '木', '金', '土', '日'];
+    final activeMask = _customByWeekdays != 0
+        ? (_customByWeekdays & 0x7F)
+        : (1 << (_date.weekday - 1));
+    final occ = weekdayOccurrenceInMonth(_date);
+    final defaultNth = occ.isLast ? -1 : occ.nth.clamp(1, 4);
+    final nthChoice = _customMonthlyMode.isNthWeekday
+        ? _customMonthlyMode.nth
+        : defaultNth;
+    final wdChoice = _customMonthlyMode.isNthWeekday
+        ? _customMonthlyMode.weekday
+        : (_date.weekday - 1);
+
+    final endIdx = switch (_customEndKind) {
+      RecurrenceEndKind.never => 0,
+      RecurrenceEndKind.until => 1,
+      RecurrenceEndKind.count => 2,
+    };
+
+    Widget stepperBtn({
+      required Key key,
+      required IconData icon,
+      required bool enabled,
+      required VoidCallback onTap,
+    }) {
+      return GestureDetector(
+        key: key,
+        behavior: HitTestBehavior.opaque,
+        onTap: enabled ? onTap : null,
+        child: Container(
+          width: 32,
+          height: 30,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: pal.bgElevated,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: pal.border.withValues(alpha: 0.7)),
+          ),
+          child: Icon(
+            icon,
+            size: 16,
+            color: enabled
+                ? pal.textPrimary
+                : pal.textMuted.withValues(alpha: 0.4),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      key: const ValueKey('composer-rec-custom-card'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: pal.bgPill.withValues(alpha: 0.72),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // 1. 频率四段胶囊：天 | 周 | 月 | 年
+          SlidingSegmentedPill(
+            key: const ValueKey('composer-rec-freq'),
+            labels: [
+              txt.repeatUnitDay,
+              txt.repeatUnitWeek,
+              txt.repeatUnitMonth,
+              txt.repeatUnitYear,
+            ],
+            selectedIndex: freqIdx,
+            pal: pal,
+            height: 34,
+            fontSize: 12.5,
+            trackColor: pal.bgSidebar,
+            onSelected: (idx) {
+              setState(() {
+                _customFreq = freqValues[idx];
+                if (_customFreq == Recurrence.weekly &&
+                    _customByWeekdays == 0) {
+                  _customByWeekdays = 1 << (_date.weekday - 1);
+                }
+              });
+            },
+          ),
+          const SizedBox(height: 12),
+          // 2. 间隔步进器（1..=99，等宽数字）
+          Row(
+            children: [
+              Expanded(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (lang == AppLang.zh) ...[
+                      Text(
+                        txt.repeatEveryPrefix,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                          color: pal.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    Container(
+                      constraints: const BoxConstraints(minWidth: 32),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: pal.bgElevated,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: pal.border.withValues(alpha: 0.7),
+                        ),
+                      ),
+                      child: Text(
+                        '$_customInterval',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: pal.textPrimary,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        txt.repeatIntervalUnit(_customFreq),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                          color: pal.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              stepperBtn(
+                key: const ValueKey('composer-rec-interval-dec'),
+                icon: Icons.remove_rounded,
+                enabled: _customInterval > 1,
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  setState(
+                    () => _customInterval = (_customInterval - 1).clamp(1, 99),
+                  );
+                },
+              ),
+              const SizedBox(width: 6),
+              stepperBtn(
+                key: const ValueKey('composer-rec-interval-inc'),
+                icon: Icons.add_rounded,
+                enabled: _customInterval < 99,
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  setState(
+                    () => _customInterval = (_customInterval + 1).clamp(1, 99),
+                  );
+                },
+              ),
+            ],
+          ),
+          // 3. 每周 7 枚圆形星期按钮（至少保留 1 项）
+          if (_customFreq == Recurrence.weekly) ...[
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                for (var i = 0; i < 7; i++)
+                  Expanded(
+                    child: Center(
+                      child: GestureDetector(
+                        key: ValueKey('composer-rec-wd-$i'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {
+                          final bit = 1 << i;
+                          final nextMask = activeMask ^ bit;
+                          if (nextMask == 0) {
+                            HapticFeedback.lightImpact();
+                            return;
+                          }
+                          HapticFeedback.selectionClick();
+                          setState(() => _customByWeekdays = nextMask);
+                        },
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 140),
+                          width: 32,
+                          height: 32,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: (activeMask & (1 << i)) != 0
+                                ? accent
+                                : pal.bgElevated,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: (activeMask & (1 << i)) != 0
+                                  ? accent
+                                  : pal.border.withValues(alpha: 0.7),
+                              width: 0.9,
+                            ),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.all(2),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                wdLabels[i],
+                                maxLines: 1,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: (activeMask & (1 << i)) != 0
+                                      ? _swatchCheckColor(_color, accent)
+                                      : pal.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+          // 4. 每月二选一（每月 d 日 vs 每月第 nth 个周 w / 最后一个周 w）
+          if (_customFreq == Recurrence.monthly) ...[
+            const SizedBox(height: 12),
+            Container(
+              decoration: BoxDecoration(
+                color: pal.bgElevated,
+                borderRadius: BorderRadius.circular(11),
+                border: Border.all(color: pal.border.withValues(alpha: 0.65)),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _buildMonthlyRadioRow(
+                    key: const ValueKey('composer-rec-monthly-dom'),
+                    label: txt.repeatMonthlyOnDay(_date.day),
+                    selected: _customMonthlyMode.isDefault,
+                    accent: accent,
+                    pal: pal,
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(
+                        () => _customMonthlyMode =
+                            const MonthlyRuleMode.dayOfMonth(),
+                      );
+                    },
+                  ),
+                  Divider(
+                    height: 0.6,
+                    thickness: 0.6,
+                    indent: 12,
+                    endIndent: 12,
+                    color: dividerColor,
+                  ),
+                  _buildMonthlyRadioRow(
+                    key: const ValueKey('composer-rec-monthly-nth'),
+                    label: txt.repeatMonthlyNthWeekday(nthChoice, wdChoice),
+                    selected: _customMonthlyMode.isNthWeekday,
+                    accent: accent,
+                    pal: pal,
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(
+                        () => _customMonthlyMode = MonthlyRuleMode.nthWeekday(
+                          nth: nthChoice,
+                          weekday: wdChoice,
+                        ),
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Divider(height: 0.6, thickness: 0.6, color: dividerColor),
+          const SizedBox(height: 12),
+          // 5. 结束条件：永不 | 日期 | 次数
+          SlidingSegmentedPill(
+            key: const ValueKey('composer-rec-end-seg'),
+            labels: [
+              txt.repeatEndNever,
+              txt.repeatEndDate,
+              txt.repeatEndCount,
+            ],
+            selectedIndex: endIdx,
+            pal: pal,
+            height: 34,
+            fontSize: 12.5,
+            trackColor: pal.bgSidebar,
+            onSelected: (idx) {
+              setState(() {
+                _customEndKind = switch (idx) {
+                  1 => RecurrenceEndKind.until,
+                  2 => RecurrenceEndKind.count,
+                  _ => RecurrenceEndKind.never,
+                };
+                if (_customEndKind == RecurrenceEndKind.until &&
+                    _customUntilDate.isBefore(_date)) {
+                  _customUntilDate = _addMonthsClamped(_date, 1);
+                }
+              });
+            },
+          ),
+          if (_customEndKind == RecurrenceEndKind.until) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${_customUntilDate.year}/${_customUntilDate.month}/${_customUntilDate.day}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: pal.textPrimary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                stepperBtn(
+                  key: const ValueKey('composer-rec-until-dec'),
+                  icon: Icons.remove_rounded,
+                  enabled: _customUntilDate.isAfter(_date),
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    final next = _addDays(_customUntilDate, -1);
+                    setState(
+                      () => _customUntilDate = next.isBefore(_date)
+                          ? _date
+                          : next,
+                    );
+                  },
+                ),
+                const SizedBox(width: 6),
+                stepperBtn(
+                  key: const ValueKey('composer-rec-until-inc'),
+                  icon: Icons.add_rounded,
+                  enabled: true,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(
+                      () => _customUntilDate = _addDays(_customUntilDate, 1),
+                    );
+                  },
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                _untilQuickPill(
+                  label: txt.repeatQuickWeek,
+                  pal: pal,
+                  onTap: () => setState(
+                    () => _customUntilDate = _addDays(_date, 7),
+                  ),
+                ),
+                _untilQuickPill(
+                  label: txt.repeatQuickMonth,
+                  pal: pal,
+                  onTap: () => setState(
+                    () => _customUntilDate = _addMonthsClamped(_date, 1),
+                  ),
+                ),
+                _untilQuickPill(
+                  label: txt.repeatQuickThreeMonths,
+                  pal: pal,
+                  onTap: () => setState(
+                    () => _customUntilDate = _addMonthsClamped(_date, 3),
+                  ),
+                ),
+                _untilQuickPill(
+                  label: txt.repeatQuickYear,
+                  pal: pal,
+                  onTap: () => setState(
+                    () => _customUntilDate = _addMonthsClamped(_date, 12),
+                  ),
+                ),
+              ],
+            ),
+          ] else if (_customEndKind == RecurrenceEndKind.count) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    txt.repeatTimesUnit(_customCount),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: pal.textPrimary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                stepperBtn(
+                  key: const ValueKey('composer-rec-count-dec'),
+                  icon: Icons.remove_rounded,
+                  enabled: _customCount > 1,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(
+                      () => _customCount = (_customCount - 1).clamp(1, 999),
+                    );
+                  },
+                ),
+                const SizedBox(width: 6),
+                stepperBtn(
+                  key: const ValueKey('composer-rec-count-inc'),
+                  icon: Icons.add_rounded,
+                  enabled: _customCount < 999,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(
+                      () => _customCount = (_customCount + 1).clamp(1, 999),
+                    );
+                  },
+                ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 12),
+          // 6. 单行实时摘要（零中点、零说明段落）
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+            decoration: BoxDecoration(
+              color: pal.bgElevated,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: pal.border.withValues(alpha: 0.65)),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.repeat_rounded, size: 14, color: accent),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    liveSummary,
+                    key: const ValueKey('composer-rec-live-summary'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: pal.textPrimary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMonthlyRadioRow({
+    required Key key,
+    required String label,
+    required bool selected,
+    required Color accent,
+    required Day0Palette pal,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      key: key,
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 40),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          child: Row(
+            children: [
+              Icon(
+                selected
+                    ? Icons.radio_button_checked_rounded
+                    : Icons.radio_button_unchecked_rounded,
+                size: 16,
+                color: selected ? accent : pal.textMuted,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                    color: selected ? pal.textPrimary : pal.textSecondary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _untilQuickPill({
+    required String label,
+    required Day0Palette pal,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: pal.bgElevated,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: pal.border.withValues(alpha: 0.7)),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
+            color: pal.textSecondary,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildOptionsStrip(
     Day0Palette pal,
     UiText txt,
@@ -2060,29 +3372,6 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
       spacing: 6,
       runSpacing: 6,
       children: [
-        for (final rec in Recurrence.values)
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () {
-              HapticFeedback.selectionClick();
-              setState(() => _recurrence = rec);
-            },
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-              decoration: BoxDecoration(
-                color: _recurrence == rec ? pal.textPrimary : pal.bgPill,
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                rec.labelFor(lang),
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: _recurrence == rec ? pal.bgWindow : pal.textSecondary,
-                ),
-              ),
-            ),
-          ),
         _optionToggleChip(
           label: txt.secondary,
           active: _secondary,
@@ -2474,7 +3763,12 @@ class _Day0ComposerSheetState extends State<Day0ComposerSheet> {
               if (spec.recurrence.isRecurring)
                 _semanticMetaChip(
                   icon: Icons.repeat_rounded,
-                  label: spec.recurrence.labelFor(lang),
+                  label: formatRecurrenceSummary(
+                    recurrence: spec.recurrence,
+                    startDate: spec.date ?? _date,
+                    rule: spec.recurrenceRule,
+                    lang: lang,
+                  ),
                   pal: pal,
                 ),
             ],

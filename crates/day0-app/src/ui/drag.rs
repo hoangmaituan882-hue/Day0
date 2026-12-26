@@ -78,6 +78,8 @@ pub enum DragKind {
     /// 拖拽全天圆角胶囊左右换日期（或拖入右侧待办抽屉）
     MoveAllDay {
         event: CalendarEvent,
+        /// 当前被抓取全天胶囊对应的起始渲染日期（兼容重复全天日程实例）
+        display_date: NaiveDate,
         grab_day_offset: i64,
         target_start_date: NaiveDate,
         target_end_date: NaiveDate,
@@ -86,6 +88,7 @@ pub enum DragKind {
     /// 拖拽全天胶囊右边缘拉伸或缩短跨天数
     ResizeAllDayRight {
         event: CalendarEvent,
+        display_date: NaiveDate,
         target_end_date: NaiveDate,
     },
     /// 月视图内拖拽移动日程条（跨日格改期，支持定时与全天跨天事件；移出月历区时 target_date 为 None；支持拖入右侧待办抽屉）

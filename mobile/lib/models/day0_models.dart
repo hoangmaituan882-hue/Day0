@@ -110,13 +110,15 @@ enum Recurrence {
   daily,
   weekdays,
   weekly,
-  monthly;
+  monthly,
+  yearly;
 
   static Recurrence fromJson(String? s) => switch (s?.toLowerCase()) {
     'daily' => Recurrence.daily,
     'weekdays' => Recurrence.weekdays,
     'weekly' => Recurrence.weekly,
     'monthly' => Recurrence.monthly,
+    'yearly' => Recurrence.yearly,
     _ => Recurrence.none,
   };
   String toJson() => name;
@@ -129,11 +131,13 @@ enum Recurrence {
       (AppLang.zh, Recurrence.weekdays) => '工作日',
       (AppLang.zh, Recurrence.weekly) => '每周',
       (AppLang.zh, Recurrence.monthly) => '每月',
+      (AppLang.zh, Recurrence.yearly) => '每年',
       (AppLang.ja, Recurrence.none) => 'なし',
       (AppLang.ja, Recurrence.daily) => '毎日',
       (AppLang.ja, Recurrence.weekdays) => '平日',
       (AppLang.ja, Recurrence.weekly) => '毎週',
       (AppLang.ja, Recurrence.monthly) => '毎月',
+      (AppLang.ja, Recurrence.yearly) => '毎年',
     };
   }
 
@@ -141,14 +145,301 @@ enum Recurrence {
     final o = dateOnly(origin);
     final d = dateOnly(day);
     if (d.isBefore(o)) return false;
+    final dim = daysInMonth(d.year, d.month);
+    final clampedDay = o.day < dim ? o.day : dim;
     return switch (this) {
       Recurrence.none => d == o,
       Recurrence.daily => true,
       Recurrence.weekdays => d.weekday <= 5,
       Recurrence.weekly => d.weekday == o.weekday,
-      Recurrence.monthly => d.day == o.day,
+      Recurrence.monthly => d.day == clampedDay,
+      Recurrence.yearly => d.month == o.month && d.day == clampedDay,
     };
   }
+}
+
+enum MonthlyRuleModeKind { dayOfMonth, nthWeekday }
+
+/// 月重复模式（与 `day0-core::model::MonthlyRuleMode` 1:1 对齐）。
+@immutable
+class MonthlyRuleMode {
+  final MonthlyRuleModeKind kind;
+  final int nth;
+  final int weekday;
+
+  const MonthlyRuleMode.dayOfMonth()
+    : kind = MonthlyRuleModeKind.dayOfMonth,
+      nth = 1,
+      weekday = 0;
+
+  const MonthlyRuleMode.nthWeekday({required this.nth, required this.weekday})
+    : kind = MonthlyRuleModeKind.nthWeekday;
+
+  bool get isDefault => kind == MonthlyRuleModeKind.dayOfMonth;
+  bool get isNthWeekday => kind == MonthlyRuleModeKind.nthWeekday;
+
+  MonthlyRuleMode normalized() {
+    if (isDefault) return const MonthlyRuleMode.dayOfMonth();
+    final cleanNth = (nth >= 1 && nth <= 4) ? nth : (nth < 0 ? -1 : 4);
+    final cleanWd = weekday.clamp(0, 6);
+    return MonthlyRuleMode.nthWeekday(nth: cleanNth, weekday: cleanWd);
+  }
+
+  factory MonthlyRuleMode.fromJson(Map<String, dynamic>? m) {
+    if (m == null) return const MonthlyRuleMode.dayOfMonth();
+    if (m['type'] == 'nth_weekday') {
+      return MonthlyRuleMode.nthWeekday(
+        nth: (m['nth'] as num?)?.toInt() ?? 1,
+        weekday: (m['weekday'] as num?)?.toInt() ?? 0,
+      ).normalized();
+    }
+    return const MonthlyRuleMode.dayOfMonth();
+  }
+
+  Map<String, dynamic> toJson() {
+    if (isDefault) return const {'type': 'day_of_month'};
+    final n = normalized();
+    return {'type': 'nth_weekday', 'nth': n.nth, 'weekday': n.weekday};
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! MonthlyRuleMode) return false;
+    if (kind != other.kind) return false;
+    if (isDefault) return true;
+    return nth == other.nth && weekday == other.weekday;
+  }
+
+  @override
+  int get hashCode =>
+      isDefault ? Object.hash(kind, 0) : Object.hash(kind, nth, weekday);
+}
+
+enum RecurrenceEndKind { never, until, count }
+
+/// 重复结束条件（与 `day0-core::model::RecurrenceEnd` 1:1 对齐）。
+@immutable
+class RecurrenceEnd {
+  final RecurrenceEndKind kind;
+  final DateTime? untilDate;
+  final int? countValue;
+
+  const RecurrenceEnd.never()
+    : kind = RecurrenceEndKind.never,
+      untilDate = null,
+      countValue = null;
+
+  RecurrenceEnd.until(DateTime date)
+    : kind = RecurrenceEndKind.until,
+      untilDate = dateOnly(date),
+      countValue = null;
+
+  const RecurrenceEnd.count(int count)
+    : kind = RecurrenceEndKind.count,
+      untilDate = null,
+      countValue = count;
+
+  bool get isNever => kind == RecurrenceEndKind.never;
+  bool get isUntil => kind == RecurrenceEndKind.until;
+  bool get isCount => kind == RecurrenceEndKind.count;
+
+  factory RecurrenceEnd.fromJson(Map<String, dynamic>? m) {
+    if (m == null) return const RecurrenceEnd.never();
+    return switch (m['type']) {
+      'until' when m['value'] is String => RecurrenceEnd.until(
+        parseIsoDate(m['value'] as String),
+      ),
+      'count' when m['value'] is num => RecurrenceEnd.count(
+        (m['value'] as num).toInt(),
+      ),
+      _ => const RecurrenceEnd.never(),
+    };
+  }
+
+  Map<String, dynamic> toJson() => switch (kind) {
+    RecurrenceEndKind.never => const {'type': 'never'},
+    RecurrenceEndKind.until => {
+      'type': 'until',
+      'value': formatIsoDate(untilDate!),
+    },
+    RecurrenceEndKind.count => {'type': 'count', 'value': countValue!},
+  };
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! RecurrenceEnd) return false;
+    if (kind != other.kind) return false;
+    return switch (kind) {
+      RecurrenceEndKind.never => true,
+      RecurrenceEndKind.until =>
+        untilDate != null &&
+            other.untilDate != null &&
+            dateOnly(untilDate!) == dateOnly(other.untilDate!),
+      RecurrenceEndKind.count => countValue == other.countValue,
+    };
+  }
+
+  @override
+  int get hashCode => switch (kind) {
+    RecurrenceEndKind.never => Object.hash(kind, 0),
+    RecurrenceEndKind.until => Object.hash(
+      kind,
+      untilDate != null ? formatIsoDate(untilDate!) : '',
+    ),
+    RecurrenceEndKind.count => Object.hash(kind, countValue),
+  };
+}
+
+List<String> _normalizeExdates(List<String> raw) {
+  if (raw.isEmpty) return const [];
+  final set = <String>{};
+  for (final s in raw) {
+    final trimmed = s.trim();
+    if (trimmed.isNotEmpty) {
+      set.add(trimmed);
+    }
+  }
+  if (set.isEmpty) return const [];
+  final list = set.toList()..sort();
+  return List.unmodifiable(list);
+}
+
+/// 高级重复规则（与 `day0-core::model::RecurrenceRule` 线格式 1:1 对齐，全默认规范化为 `null`）。
+@immutable
+class RecurrenceRule {
+  final int interval;
+  final int byWeekdays;
+  final MonthlyRuleMode monthlyMode;
+  final RecurrenceEnd end;
+  final List<String> exdates;
+
+  const RecurrenceRule({
+    this.interval = 1,
+    this.byWeekdays = 0,
+    this.monthlyMode = const MonthlyRuleMode.dayOfMonth(),
+    this.end = const RecurrenceEnd.never(),
+    this.exdates = const [],
+  });
+
+  RecurrenceRule copyWith({
+    int? interval,
+    int? byWeekdays,
+    MonthlyRuleMode? monthlyMode,
+    RecurrenceEnd? end,
+    List<String>? exdates,
+  }) {
+    return RecurrenceRule(
+      interval: interval ?? this.interval,
+      byWeekdays: byWeekdays ?? this.byWeekdays,
+      monthlyMode: monthlyMode ?? this.monthlyMode,
+      end: end ?? this.end,
+      exdates: exdates ?? this.exdates,
+    );
+  }
+
+  RecurrenceRule? normalized() {
+    final cleanInterval = interval.clamp(1, 99);
+    final cleanMask = byWeekdays & 0x7F;
+    final cleanMonthly = monthlyMode.normalized();
+    final cleanExdates = _normalizeExdates(exdates);
+    if (cleanInterval == 1 &&
+        cleanMask == 0 &&
+        cleanMonthly.isDefault &&
+        end.isNever &&
+        cleanExdates.isEmpty) {
+      return null;
+    }
+    return RecurrenceRule(
+      interval: cleanInterval,
+      byWeekdays: cleanMask,
+      monthlyMode: cleanMonthly,
+      end: end,
+      exdates: cleanExdates,
+    );
+  }
+
+  factory RecurrenceRule.fromJson(Map<String, dynamic> m) {
+    final rawEx = (m['exdates'] as List<dynamic>?) ?? const [];
+    final exList = <String>[
+      for (final item in rawEx)
+        if (item is String && item.trim().isNotEmpty) item.trim(),
+    ];
+    return RecurrenceRule(
+      interval: ((m['interval'] as num?)?.toInt() ?? 1).clamp(1, 99),
+      byWeekdays: ((m['by_weekdays'] as num?)?.toInt() ?? 0) & 0x7F,
+      monthlyMode: MonthlyRuleMode.fromJson(
+        m['monthly_mode'] as Map<String, dynamic>?,
+      ),
+      end: RecurrenceEnd.fromJson(m['end'] as Map<String, dynamic>?),
+      exdates: _normalizeExdates(exList),
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    final cleanInterval = interval.clamp(1, 99);
+    final cleanMask = byWeekdays & 0x7F;
+    final cleanMonthly = monthlyMode.normalized();
+    final cleanExdates = _normalizeExdates(exdates);
+    final out = <String, dynamic>{};
+    if (cleanInterval != 1) out['interval'] = cleanInterval;
+    if (cleanMask != 0) out['by_weekdays'] = cleanMask;
+    if (!cleanMonthly.isDefault) out['monthly_mode'] = cleanMonthly.toJson();
+    if (!end.isNever) out['end'] = end.toJson();
+    if (cleanExdates.isNotEmpty) out['exdates'] = cleanExdates;
+    return out;
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! RecurrenceRule) return false;
+    return interval == other.interval &&
+        byWeekdays == other.byWeekdays &&
+        monthlyMode == other.monthlyMode &&
+        end == other.end &&
+        listEquals(exdates, other.exdates);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    interval,
+    byWeekdays,
+    monthlyMode,
+    end,
+    Object.hashAll(exdates),
+  );
+}
+
+enum RecurringScope {
+  thisOnly,
+  following,
+  all;
+
+  String toJson() => switch (this) {
+    RecurringScope.thisOnly => 'this',
+    RecurringScope.following => 'following',
+    RecurringScope.all => 'all',
+  };
+
+  static RecurringScope fromJson(String? s) => switch (s?.toLowerCase()) {
+    'following' => RecurringScope.following,
+    'all' => RecurringScope.all,
+    _ => RecurringScope.thisOnly,
+  };
+}
+
+enum RecurringMutationOp {
+  update,
+  delete,
+  resetException;
+
+  String toJson() => switch (this) {
+    RecurringMutationOp.update => 'update',
+    RecurringMutationOp.delete => 'delete',
+    RecurringMutationOp.resetException => 'reset_exception',
+  };
 }
 
 /// 定时事项开始前行程 / 准备时间类型（与 `day0-core::model::PrepKind` 1:1 对齐）。
@@ -415,6 +706,9 @@ class CalendarEvent {
     'striped',
     'external_source',
     'external_id',
+    'recurrence_rule',
+    'recurrence_parent_id',
+    'original_start_date',
   };
 
   final String id;
@@ -437,6 +731,9 @@ class CalendarEvent {
   final bool striped;
   final String? externalSource;
   final String? externalId;
+  final RecurrenceRule? recurrenceRule;
+  final String? recurrenceParentId;
+  final String? originalStartDate;
   final Map<String, dynamic> rawExtra;
 
   const CalendarEvent({
@@ -460,8 +757,23 @@ class CalendarEvent {
     this.striped = false,
     this.externalSource,
     this.externalId,
+    this.recurrenceRule,
+    this.recurrenceParentId,
+    this.originalStartDate,
     this.rawExtra = const {},
   });
+
+  bool get isRecurringException =>
+      recurrenceParentId != null && recurrenceParentId!.isNotEmpty;
+
+  bool matchesOccurrence(DateTime day) => _matchesOccurrenceImpl(this, day);
+
+  String recurrenceSummary(AppLang lang) => formatRecurrenceSummary(
+    recurrence: recurrence,
+    startDate: startDate,
+    rule: recurrenceRule,
+    lang: lang,
+  );
 
   int get effectivePrepMins {
     if (allDay || prepMins <= 0) return 0;
@@ -515,6 +827,11 @@ class CalendarEvent {
     String? externalSource,
     String? externalId,
     bool clearExternal = false,
+    RecurrenceRule? recurrenceRule,
+    bool clearRecurrenceRule = false,
+    String? recurrenceParentId,
+    String? originalStartDate,
+    bool clearRecurrenceParent = false,
     Map<String, dynamic>? rawExtra,
   }) {
     return CalendarEvent(
@@ -540,6 +857,15 @@ class CalendarEvent {
           ? null
           : (externalSource ?? this.externalSource),
       externalId: clearExternal ? null : (externalId ?? this.externalId),
+      recurrenceRule: clearRecurrenceRule
+          ? null
+          : (recurrenceRule ?? this.recurrenceRule),
+      recurrenceParentId: clearRecurrenceParent
+          ? null
+          : (recurrenceParentId ?? this.recurrenceParentId),
+      originalStartDate: clearRecurrenceParent
+          ? null
+          : (originalStartDate ?? this.originalStartDate),
       rawExtra: rawExtra ?? this.rawExtra,
     );
   }
@@ -547,6 +873,7 @@ class CalendarEvent {
   factory CalendarEvent.fromJson(Map<String, dynamic> m) {
     final sd = parseIsoDate(m['start_date'] as String);
     final ed = parseIsoDate(m['end_date'] as String);
+    final rawRule = m['recurrence_rule'];
     return CalendarEvent(
       id: m['id'] as String,
       title: m['title'] as String,
@@ -568,33 +895,50 @@ class CalendarEvent {
       striped: (m['striped'] as bool?) ?? false,
       externalSource: m['external_source'] as String?,
       externalId: m['external_id'] as String?,
+      recurrenceRule: rawRule is Map<String, dynamic>
+          ? RecurrenceRule.fromJson(rawRule).normalized()
+          : null,
+      recurrenceParentId: m['recurrence_parent_id'] as String?,
+      originalStartDate: m['original_start_date'] as String?,
       rawExtra: _extractExtra(m, _knownKeys),
     );
   }
 
-  Map<String, dynamic> toJson() => {
-    ...rawExtra,
-    'id': id,
-    'title': title,
-    'notes': notes,
-    'start_date': formatIsoDate(startDate),
-    'end_date': formatIsoDate(endDate),
-    'all_day': allDay,
-    'start_min': startMin,
-    'end_min': endMin,
-    'color': color.toJson(),
-    'recurrence': recurrence.toJson(),
-    'todo_id': todoId,
-    'completed': completed,
-    'secondary': secondary,
-    'icon': icon,
-    'solid_accent': solidAccent,
-    'prep_mins': prepMins,
-    'prep_kind': prepKind.toJson(),
-    'striped': striped,
-    'external_source': externalSource,
-    'external_id': externalId,
-  };
+  Map<String, dynamic> toJson() {
+    final normalizedRule = recurrence.isRecurring
+        ? recurrenceRule?.normalized()
+        : null;
+    final parentId = recurrenceParentId;
+    final origStart = originalStartDate;
+    return {
+      ...rawExtra,
+      'id': id,
+      'title': title,
+      'notes': notes,
+      'start_date': formatIsoDate(startDate),
+      'end_date': formatIsoDate(endDate),
+      'all_day': allDay,
+      'start_min': startMin,
+      'end_min': endMin,
+      'color': color.toJson(),
+      'recurrence': recurrence.toJson(),
+      'todo_id': todoId,
+      'completed': completed,
+      'secondary': secondary,
+      'icon': icon,
+      'solid_accent': solidAccent,
+      'prep_mins': prepMins,
+      'prep_kind': prepKind.toJson(),
+      'striped': striped,
+      'external_source': externalSource,
+      'external_id': externalId,
+      if (normalizedRule != null) 'recurrence_rule': normalizedRule.toJson(),
+      if (parentId != null && parentId.isNotEmpty)
+        'recurrence_parent_id': parentId,
+      if (origStart != null && origStart.isNotEmpty)
+        'original_start_date': origStart,
+    };
+  }
 }
 
 @immutable
@@ -1606,6 +1950,7 @@ class ParsedSchedule {
   final PrepKind prepKind;
   final int? followupMins;
   final Recurrence recurrence;
+  final RecurrenceRule? recurrenceRule;
   final CalendarColor color;
   final List<NlToken> tokens;
   final NlTargetKind target;
@@ -1630,6 +1975,7 @@ class ParsedSchedule {
     this.prepKind = PrepKind.none,
     this.followupMins,
     this.recurrence = Recurrence.none,
+    this.recurrenceRule,
     this.color = CalendarColor.amber,
     this.tokens = const [],
     this.target = NlTargetKind.event,
@@ -1700,6 +2046,11 @@ class ParsedSchedule {
     prepKind: PrepKind.fromJson(m['prep_kind'] as String?),
     followupMins: (m['followup_mins'] as num?)?.toInt(),
     recurrence: Recurrence.fromJson(m['recurrence'] as String?),
+    recurrenceRule: m['recurrence_rule'] is Map<String, dynamic>
+        ? RecurrenceRule.fromJson(
+            m['recurrence_rule'] as Map<String, dynamic>,
+          ).normalized()
+        : null,
     color: CalendarColor.fromJson(m['color'] as String?),
     tokens: ((m['tokens'] as List<dynamic>?) ?? const [])
         .map((t) => NlToken.fromJson(t as Map<String, dynamic>))
@@ -3237,4 +3588,426 @@ int isoWeekNumber(DateTime date) {
   final thu = d.add(Duration(days: 4 - d.weekday));
   final jan1 = DateTime.utc(thu.year, 1, 1);
   return (thu.difference(jan1).inDays ~/ 7) + 1;
+}
+
+// ───────────────────────── 重复规则数学与 1:1 Rust 镜像评估 ─────────────────────────
+
+const int _kWeekdaysMask = 0x1F; // Mon..=Fri (bits 0..=4)
+
+bool isLeapYear(int year) =>
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+
+int daysInMonth(int year, int month) => switch (month) {
+  1 || 3 || 5 || 7 || 8 || 10 || 12 => 31,
+  4 || 6 || 9 || 11 => 30,
+  2 => isLeapYear(year) ? 29 : 28,
+  _ => 30,
+};
+
+DateTime? nthWeekdayInMonth(int year, int month, int nth, int weekday) {
+  if (weekday < 0 || weekday > 6 || month < 1 || month > 12) return null;
+  final dim = daysInMonth(year, month);
+  if (nth == -1) {
+    final last = DateTime(year, month, dim);
+    final lastWd = last.weekday - 1;
+    final diff = (lastWd - weekday) % 7;
+    return DateTime(year, month, dim - diff);
+  }
+  if (nth >= 1 && nth <= 4) {
+    final first = DateTime(year, month, 1);
+    final firstWd = first.weekday - 1;
+    final offset = (weekday - firstWd) % 7;
+    final day = 1 + offset + (nth - 1) * 7;
+    return day <= dim ? DateTime(year, month, day) : null;
+  }
+  return null;
+}
+
+({int nth, bool isLast}) weekdayOccurrenceInMonth(DateTime date) {
+  final day = date.day;
+  final nth = ((day - 1) ~/ 7) + 1;
+  final isLast = day + 7 > daysInMonth(date.year, date.month);
+  return (nth: nth, isLast: isLast);
+}
+
+int calendarDaysBetween(DateTime from, DateTime to) => DateTime.utc(
+  to.year,
+  to.month,
+  to.day,
+).difference(DateTime.utc(from.year, from.month, from.day)).inDays;
+
+DateTime _mondayOfWeek(DateTime d) =>
+    DateTime(d.year, d.month, d.day - (d.weekday - 1));
+
+int _popcount7(int mask) {
+  var m = mask & 0x7F;
+  var count = 0;
+  while (m != 0) {
+    count += m & 1;
+    m >>= 1;
+  }
+  return count;
+}
+
+int _weeklyEffectiveMask(Recurrence rec, DateTime origin, int byWeekdays) {
+  return switch (rec) {
+    Recurrence.weekdays => _kWeekdaysMask,
+    Recurrence.weekly =>
+      (byWeekdays & 0x7F) != 0
+          ? (byWeekdays & 0x7F)
+          : (1 << (origin.weekday - 1)),
+    _ => 0,
+  };
+}
+
+({
+  int interval,
+  int byWeekdays,
+  MonthlyRuleMode monthlyMode,
+  RecurrenceEnd end,
+  List<String> exdates,
+})
+_effectiveRuleParams(RecurrenceRule? rule) {
+  if (rule == null) {
+    return (
+      interval: 1,
+      byWeekdays: 0,
+      monthlyMode: const MonthlyRuleMode.dayOfMonth(),
+      end: const RecurrenceEnd.never(),
+      exdates: const [],
+    );
+  }
+  return (
+    interval: rule.interval.clamp(1, 99),
+    byWeekdays: rule.byWeekdays & 0x7F,
+    monthlyMode: rule.monthlyMode.normalized(),
+    end: rule.end,
+    exdates: rule.exdates,
+  );
+}
+
+bool _ruleMatchesDay(
+  Recurrence rec,
+  DateTime origin,
+  DateTime day,
+  int interval,
+  int byWeekdays,
+  MonthlyRuleMode monthlyMode,
+) {
+  if (day.isBefore(origin)) return false;
+  final step = interval.clamp(1, 99);
+  switch (rec) {
+    case Recurrence.none:
+      return false;
+    case Recurrence.daily:
+      return calendarDaysBetween(origin, day) % step == 0;
+    case Recurrence.weekdays:
+    case Recurrence.weekly:
+      final mask = _weeklyEffectiveMask(rec, origin, byWeekdays);
+      final dayWd = day.weekday - 1;
+      if ((mask & (1 << dayWd)) == 0) return false;
+      final weeksDiff =
+          calendarDaysBetween(_mondayOfWeek(origin), _mondayOfWeek(day)) ~/ 7;
+      return weeksDiff >= 0 && weeksDiff % step == 0;
+    case Recurrence.monthly:
+      final monthsDiff =
+          (day.year - origin.year) * 12 + (day.month - origin.month);
+      if (monthsDiff < 0 || monthsDiff % step != 0) return false;
+      if (monthlyMode.isDefault) {
+        final dim = daysInMonth(day.year, day.month);
+        return day.day == (origin.day < dim ? origin.day : dim);
+      }
+      final target = nthWeekdayInMonth(
+        day.year,
+        day.month,
+        monthlyMode.nth,
+        monthlyMode.weekday,
+      );
+      return target != null && target == day;
+    case Recurrence.yearly:
+      final yearsDiff = day.year - origin.year;
+      if (yearsDiff < 0 || yearsDiff % step != 0 || day.month != origin.month) {
+        return false;
+      }
+      final dim = daysInMonth(day.year, day.month);
+      return day.day == (origin.day < dim ? origin.day : dim);
+  }
+}
+
+int _occurrenceIndexBeforeExdates(
+  Recurrence rec,
+  DateTime origin,
+  DateTime day,
+  int interval,
+  int byWeekdays,
+  MonthlyRuleMode monthlyMode,
+) {
+  final step = interval.clamp(1, 99);
+  switch (rec) {
+    case Recurrence.none:
+      return 0;
+    case Recurrence.daily:
+      return calendarDaysBetween(origin, day) ~/ step;
+    case Recurrence.weekdays:
+    case Recurrence.weekly:
+      final mask = _weeklyEffectiveMask(rec, origin, byWeekdays);
+      final origWd = origin.weekday - 1;
+      final dayWd = day.weekday - 1;
+      final weeksDiff =
+          calendarDaysBetween(_mondayOfWeek(origin), _mondayOfWeek(day)) ~/ 7;
+      final k = weeksDiff ~/ step;
+      final origBeforeMask = (1 << origWd) - 1;
+      final dayBeforeMask = (1 << dayWd) - 1;
+      if (k == 0) {
+        return _popcount7(mask & (dayBeforeMask & ~origBeforeMask));
+      }
+      final firstWeek = _popcount7(mask & ~origBeforeMask);
+      final fullWeeks = (k - 1) * _popcount7(mask);
+      final lastWeek = _popcount7(mask & dayBeforeMask);
+      return firstWeek + fullWeeks + lastWeek;
+    case Recurrence.monthly:
+      final monthsDiff =
+          (day.year - origin.year) * 12 + (day.month - origin.month);
+      final k = monthsDiff ~/ step;
+      if (monthlyMode.isDefault) return k;
+      final cand0 = nthWeekdayInMonth(
+        origin.year,
+        origin.month,
+        monthlyMode.nth,
+        monthlyMode.weekday,
+      );
+      final month0Hit = cand0 != null && !cand0.isBefore(origin);
+      return month0Hit ? k : (k > 0 ? k - 1 : 0);
+    case Recurrence.yearly:
+      return (day.year - origin.year) ~/ step;
+  }
+}
+
+bool _matchesOccurrenceImpl(CalendarEvent ev, DateTime day) {
+  final d = dateOnly(day);
+  final origin = dateOnly(ev.startDate);
+  if (!ev.recurrence.isRecurring) {
+    final ed = dateOnly(ev.endDate).isBefore(origin)
+        ? origin
+        : dateOnly(ev.endDate);
+    return !d.isBefore(origin) && !d.isAfter(ed);
+  }
+  if (d.isBefore(origin)) return false;
+
+  final p = _effectiveRuleParams(ev.recurrenceRule);
+  if (p.exdates.isNotEmpty && p.exdates.contains(formatIsoDate(d))) {
+    return false;
+  }
+  if (p.end.isUntil && d.isAfter(dateOnly(p.end.untilDate!))) {
+    return false;
+  }
+  if (!_ruleMatchesDay(
+    ev.recurrence,
+    origin,
+    d,
+    p.interval,
+    p.byWeekdays,
+    p.monthlyMode,
+  )) {
+    return false;
+  }
+  if (p.end.isCount) {
+    final limit = p.end.countValue ?? 0;
+    if (limit <= 0) return false;
+    final idx = _occurrenceIndexBeforeExdates(
+      ev.recurrence,
+      origin,
+      d,
+      p.interval,
+      p.byWeekdays,
+      p.monthlyMode,
+    );
+    if (idx >= limit) return false;
+  }
+  return true;
+}
+
+/// 严格早于 `cutoff`（且 `>= ev.startDate`）的序列次数（扣除 `exdates` 之前，与 Rust 1:1 对齐）。
+int countOccurrencesStrictlyBefore(CalendarEvent ev, DateTime cutoff) {
+  final origin = dateOnly(ev.startDate);
+  final cut = dateOnly(cutoff);
+  if (!ev.recurrence.isRecurring || !cut.isAfter(origin)) return 0;
+
+  final lastDay = DateTime(cut.year, cut.month, cut.day - 1);
+  final p = _effectiveRuleParams(ev.recurrenceRule);
+  final step = p.interval;
+
+  switch (ev.recurrence) {
+    case Recurrence.none:
+      return 0;
+    case Recurrence.daily:
+      return (calendarDaysBetween(origin, lastDay) ~/ step) + 1;
+    case Recurrence.weekdays:
+    case Recurrence.weekly:
+      final mask = _weeklyEffectiveMask(ev.recurrence, origin, p.byWeekdays);
+      final origWd = origin.weekday - 1;
+      final lastWd = lastDay.weekday - 1;
+      final origBeforeMask = (1 << origWd) - 1;
+      final lastInclMask = (1 << (lastWd + 1)) - 1;
+      final weeksDiff =
+          calendarDaysBetween(_mondayOfWeek(origin), _mondayOfWeek(lastDay)) ~/
+          7;
+      final fullActivePeriods = weeksDiff ~/ step;
+      final lastWeekIsActive = weeksDiff % step == 0;
+      if (fullActivePeriods == 0) {
+        if (lastWeekIsActive) {
+          return _popcount7(mask & (lastInclMask & ~origBeforeMask));
+        }
+        return _popcount7(mask & ~origBeforeMask);
+      }
+      final firstWeek = _popcount7(mask & ~origBeforeMask);
+      final perWeek = _popcount7(mask);
+      if (lastWeekIsActive) {
+        return firstWeek +
+            (fullActivePeriods - 1) * perWeek +
+            _popcount7(mask & lastInclMask);
+      }
+      return firstWeek + fullActivePeriods * perWeek;
+    case Recurrence.monthly:
+      final monthsDiff =
+          (lastDay.year - origin.year) * 12 + (lastDay.month - origin.month);
+      final k = monthsDiff ~/ step;
+      final totalM = origin.year * 12 + (origin.month - 1) + k * step;
+      final ly = totalM ~/ 12;
+      final lm = (totalM % 12) + 1;
+      DateTime? candInMonth(int y, int m) {
+        if (p.monthlyMode.isDefault) {
+          final dim = daysInMonth(y, m);
+          return DateTime(y, m, origin.day < dim ? origin.day : dim);
+        }
+        return nthWeekdayInMonth(
+          y,
+          m,
+          p.monthlyMode.nth,
+          p.monthlyMode.weekday,
+        );
+      }
+
+      var total = k + 1;
+      if (p.monthlyMode.isNthWeekday) {
+        final c0 = nthWeekdayInMonth(
+          origin.year,
+          origin.month,
+          p.monthlyMode.nth,
+          p.monthlyMode.weekday,
+        );
+        if (c0 == null || c0.isBefore(origin)) {
+          total = total > 0 ? total - 1 : 0;
+        }
+      }
+      final lastCand = candInMonth(ly, lm);
+      if (lastCand != null && lastCand.isAfter(lastDay)) {
+        total = total > 0 ? total - 1 : 0;
+      }
+      return total;
+    case Recurrence.yearly:
+      final yearsDiff = lastDay.year - origin.year;
+      final k = yearsDiff ~/ step;
+      final lastActiveY = origin.year + k * step;
+      final dim = daysInMonth(lastActiveY, origin.month);
+      final lastCand = DateTime(
+        lastActiveY,
+        origin.month,
+        origin.day < dim ? origin.day : dim,
+      );
+      var total = k + 1;
+      if (lastCand.isAfter(lastDay)) {
+        total = total > 0 ? total - 1 : 0;
+      }
+      return total;
+  }
+}
+
+/// 判断给定实例日期是否属于重复序列的首个实例（用于智能隐藏「此日程及之后」）。
+bool isFirstOccurrenceOf(CalendarEvent ev, DateTime occurrenceDate) {
+  final occ = dateOnly(occurrenceDate);
+  final start = dateOnly(ev.startDate);
+  if (!occ.isAfter(start)) return true;
+  return countOccurrencesStrictlyBefore(ev, occ) == 0;
+}
+
+/// 生成极简中/日双语重复摘要（1:1 对齐 Rust `format_recurrence_summary`，无中点拼接符）。
+String formatRecurrenceSummary({
+  required Recurrence recurrence,
+  required DateTime startDate,
+  RecurrenceRule? rule,
+  required AppLang lang,
+}) {
+  if (!recurrence.isRecurring) return recurrence.labelFor(lang);
+  final p = _effectiveRuleParams(rule);
+  final zh = lang == AppLang.zh;
+  final origin = dateOnly(startDate);
+  final interval = p.interval;
+
+  String base;
+  switch (recurrence) {
+    case Recurrence.none:
+      base = recurrence.labelFor(lang);
+    case Recurrence.daily:
+      base = zh
+          ? (interval == 1 ? '每天' : '每 $interval 天')
+          : (interval == 1 ? '毎日' : '$interval日ごと');
+    case Recurrence.weekdays:
+      base = zh
+          ? (interval == 1 ? '工作日' : '每 $interval 周 工作日')
+          : (interval == 1 ? '平日' : '$interval週間ごと 平日');
+    case Recurrence.weekly:
+      final origBit = 1 << (origin.weekday - 1);
+      final prefix = zh
+          ? (interval == 1 ? '每周' : '每 $interval 周')
+          : (interval == 1 ? '毎週' : '$interval週間ごと');
+      if (p.byWeekdays != 0 && p.byWeekdays != origBit) {
+        const namesZh = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+        const namesJa = ['月', '火', '水', '木', '金', '土', '日'];
+        final names = zh ? namesZh : namesJa;
+        final parts = <String>[
+          for (var i = 0; i < 7; i++)
+            if ((p.byWeekdays & (1 << i)) != 0) names[i],
+        ];
+        base = parts.isEmpty ? prefix : '$prefix ${parts.join('、')}';
+      } else {
+        base = prefix;
+      }
+    case Recurrence.monthly:
+      final prefix = zh
+          ? (interval == 1 ? '每月' : '每 $interval 个月')
+          : (interval == 1 ? '毎月' : '$intervalか月ごと');
+      if (p.monthlyMode.isDefault) {
+        base = prefix;
+      } else {
+        final wdIdx = p.monthlyMode.weekday.clamp(0, 6);
+        final nth = p.monthlyMode.nth;
+        if (zh) {
+          const names = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+          final ord = nth == -1 ? '最后一个' : '第$nth个';
+          base = '$prefix$ord${names[wdIdx]}';
+        } else {
+          const names = ['月曜', '火曜', '水曜', '木曜', '金曜', '土曜', '日曜'];
+          final ord = nth == -1 ? '最終' : '第$nth';
+          base = '$prefix$ord${names[wdIdx]}';
+        }
+      }
+    case Recurrence.yearly:
+      base = zh
+          ? (interval == 1 ? '每年' : '每 $interval 年')
+          : (interval == 1 ? '毎年' : '$interval年ごと');
+  }
+
+  switch (p.end.kind) {
+    case RecurrenceEndKind.never:
+      return base;
+    case RecurrenceEndKind.until:
+      final u = dateOnly(p.end.untilDate!);
+      return zh
+          ? '$base，至 ${u.year}/${u.month}/${u.day}'
+          : '$base、${u.year}/${u.month}/${u.day}まで';
+    case RecurrenceEndKind.count:
+      final n = p.end.countValue ?? 1;
+      return zh ? '$base，共 $n 次' : '$base、計$n回';
+  }
 }

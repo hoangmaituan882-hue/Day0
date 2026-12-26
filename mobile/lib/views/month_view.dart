@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
 import '../models/day0_models.dart';
 import '../sheets/day_marker_popover.dart';
+import '../sheets/recurring_scope_sheet.dart';
 import '../state/day0_controller.dart';
 import '../theme/day0_i18n.dart';
 import '../theme/day0_icons.dart';
@@ -26,6 +29,14 @@ class Day0MonthView extends StatefulWidget {
   final void Function(DateTime day) onOpenDayInTimeline;
   final void Function(DateTime day) onCreateEvent;
   final void Function(CalendarEvent ev) onEditEvent;
+  final void Function(CalendarEvent ev, DateTime occurrenceDate)?
+  onEditOccurrence;
+  final ValueChanged<DateTime>? onSpatialMorphBegin;
+  final void Function(double morphT)? onSpatialMorphUpdate;
+  final void Function(double velocity)? onSpatialMorphEnd;
+  final ValueListenable<DateTime?>? focalPulseDate;
+  final ValueListenable<double>? focalPulseProgress;
+  final ValueChanged<bool>? onSplitCollapsedChanged;
 
   const Day0MonthView({
     super.key,
@@ -37,6 +48,13 @@ class Day0MonthView extends StatefulWidget {
     required this.onOpenDayInTimeline,
     required this.onCreateEvent,
     required this.onEditEvent,
+    this.onEditOccurrence,
+    this.onSpatialMorphBegin,
+    this.onSpatialMorphUpdate,
+    this.onSpatialMorphEnd,
+    this.focalPulseDate,
+    this.focalPulseProgress,
+    this.onSplitCollapsedChanged,
   });
 
   @override
@@ -61,6 +79,12 @@ class _Day0MonthViewState extends State<Day0MonthView> {
               txt: widget.txt,
               weatherByDate: widget.weatherByDate,
               onZoomOutToYear: widget.onZoomOutToYear,
+              onSpatialMorphBegin: widget.onSpatialMorphBegin,
+              onSpatialMorphUpdate: widget.onSpatialMorphUpdate,
+              onSpatialMorphEnd: widget.onSpatialMorphEnd,
+              focalPulseDate: widget.focalPulseDate,
+              focalPulseProgress: widget.focalPulseProgress,
+              onSplitCollapsedChanged: widget.onSplitCollapsedChanged,
             )
           : _MonthFullGridBody(
               key: const ValueKey('month-mode-grid'),
@@ -72,6 +96,12 @@ class _Day0MonthViewState extends State<Day0MonthView> {
               onOpenDayInTimeline: widget.onOpenDayInTimeline,
               onCreateEvent: widget.onCreateEvent,
               onEditEvent: widget.onEditEvent,
+              onEditOccurrence: widget.onEditOccurrence,
+              onSpatialMorphBegin: widget.onSpatialMorphBegin,
+              onSpatialMorphUpdate: widget.onSpatialMorphUpdate,
+              onSpatialMorphEnd: widget.onSpatialMorphEnd,
+              focalPulseDate: widget.focalPulseDate,
+              focalPulseProgress: widget.focalPulseProgress,
             ),
     );
   }
@@ -109,6 +139,13 @@ class _MonthFullGridBody extends StatefulWidget {
   final void Function(DateTime day) onOpenDayInTimeline;
   final void Function(DateTime day) onCreateEvent;
   final void Function(CalendarEvent ev) onEditEvent;
+  final void Function(CalendarEvent ev, DateTime occurrenceDate)?
+  onEditOccurrence;
+  final ValueChanged<DateTime>? onSpatialMorphBegin;
+  final void Function(double morphT)? onSpatialMorphUpdate;
+  final void Function(double velocity)? onSpatialMorphEnd;
+  final ValueListenable<DateTime?>? focalPulseDate;
+  final ValueListenable<double>? focalPulseProgress;
 
   const _MonthFullGridBody({
     super.key,
@@ -120,6 +157,12 @@ class _MonthFullGridBody extends StatefulWidget {
     required this.onOpenDayInTimeline,
     required this.onCreateEvent,
     required this.onEditEvent,
+    this.onEditOccurrence,
+    this.onSpatialMorphBegin,
+    this.onSpatialMorphUpdate,
+    this.onSpatialMorphEnd,
+    this.focalPulseDate,
+    this.focalPulseProgress,
   });
 
   @override
@@ -144,11 +187,16 @@ class _MonthFullGridBodyState extends State<_MonthFullGridBody> {
   int _animToken = 0;
   int? _animTargetPage;
 
-  // 原始双指捏合缩小至年视图追踪（避免 GestureDetector 与 PageView 滚动竞技场冲突）
+  // 原始双指捏合追踪：缩小至年视图 + 张开原地空间变形进时间轴（避免与 PageView 竞技场冲突）
+  final GlobalKey _gridKey = GlobalKey();
   final Map<int, Offset> _activePointers = {};
   double _pinchStartSpan = 0.0;
   bool _pinchTriggered = false;
   bool _multiTouchLock = false;
+  bool _morphActive = false;
+  double _morphT = 1.0;
+  double _morphVelocity = 0.0;
+  DateTime? _lastMorphSampleAt;
 
   @override
   void initState() {
@@ -230,12 +278,50 @@ class _MonthFullGridBodyState extends State<_MonthFullGridBody> {
     return widget.weatherByDate[formatIsoDate(day)];
   }
 
+  DateTime _focalDayFromGlobalMidpoint(Offset globalMidpoint) {
+    final fallback = dateOnly(widget.controller.selectedDate);
+    final ctx = _gridKey.currentContext;
+    if (ctx == null) return fallback;
+    final box = ctx.findRenderObject();
+    if (box is! RenderBox ||
+        !box.hasSize ||
+        box.size.width <= 0 ||
+        box.size.height <= 0) {
+      return fallback;
+    }
+    final local = box.globalToLocal(globalMidpoint);
+    final currentPage = _pageController.hasClients
+        ? (_pageController.page?.round() ?? _basePage)
+        : _basePage;
+    final monthStart = _monthForPage(currentPage);
+    final first = DateTime(monthStart.year, monthStart.month, 1);
+    final last = DateTime(monthStart.year, monthStart.month + 1, 0);
+    final lead = first.weekday - 1;
+    final gridStart = DateTime(monthStart.year, monthStart.month, 1 - lead);
+    final weeksCount = (((lead + last.day) + 6) ~/ 7).clamp(4, 6);
+
+    final col = ((local.dx / box.size.width) * 7.0).floor().clamp(0, 6);
+    final row = ((local.dy / box.size.height) * weeksCount).floor().clamp(
+      0,
+      weeksCount - 1,
+    );
+    return DateTime(
+      gridStart.year,
+      gridStart.month,
+      gridStart.day + row * 7 + col,
+    );
+  }
+
   void _onPointerDown(PointerDownEvent e) {
     _activePointers[e.pointer] = e.position;
     if (_activePointers.length == 2) {
       final pts = _activePointers.values.toList(growable: false);
       _pinchStartSpan = (pts[0] - pts[1]).distance;
       _pinchTriggered = false;
+      _morphActive = false;
+      _morphT = 1.0;
+      _morphVelocity = 0.0;
+      _lastMorphSampleAt = null;
       if (!_multiTouchLock) {
         setState(() => _multiTouchLock = true);
       }
@@ -245,21 +331,59 @@ class _MonthFullGridBodyState extends State<_MonthFullGridBody> {
   void _onPointerMove(PointerMoveEvent e) {
     if (!_activePointers.containsKey(e.pointer)) return;
     _activePointers[e.pointer] = e.position;
-    if (_activePointers.length == 2 &&
-        !_pinchTriggered &&
-        _pinchStartSpan > 24.0) {
+    if (_activePointers.length == 2 && _pinchStartSpan > 24.0) {
       final pts = _activePointers.values.toList(growable: false);
       final span = (pts[0] - pts[1]).distance;
-      if (span / _pinchStartSpan < 0.82) {
-        _pinchTriggered = true;
-        HapticFeedback.selectionClick();
-        widget.onZoomOutToYear();
+      final scale = span / _pinchStartSpan;
+
+      if (_morphActive) {
+        final nextT = (1.0 - ((scale - 1.04) / 0.70)).clamp(0.0, 1.0);
+        final now = DateTime.now();
+        if (_lastMorphSampleAt != null) {
+          final dt = now.difference(_lastMorphSampleAt!).inMicroseconds / 1e6;
+          if (dt > 0.002 && dt < 0.12) {
+            final instVel = (nextT - _morphT) / dt;
+            _morphVelocity = _morphVelocity * 0.55 + instVel * 0.45;
+          }
+        }
+        _lastMorphSampleAt = now;
+        _morphT = nextT;
+        widget.onSpatialMorphUpdate?.call(nextT);
+        return;
+      }
+
+      if (!_pinchTriggered) {
+        if (scale < 0.82) {
+          _pinchTriggered = true;
+          HapticFeedback.selectionClick();
+          widget.onZoomOutToYear();
+        } else if (scale > 1.04 && widget.onSpatialMorphBegin != null) {
+          _morphActive = true;
+          _morphT = 1.0;
+          _morphVelocity = 0.0;
+          _lastMorphSampleAt = DateTime.now();
+          final midpoint = (pts[0] + pts[1]) * 0.5;
+          final focalDay = _focalDayFromGlobalMidpoint(midpoint);
+          HapticFeedback.selectionClick();
+          widget.onSpatialMorphBegin!(focalDay);
+          final nextT = (1.0 - ((scale - 1.04) / 0.70)).clamp(0.0, 1.0);
+          _morphT = nextT;
+          widget.onSpatialMorphUpdate?.call(nextT);
+        }
       }
     }
   }
 
   void _onPointerUpOrCancel(PointerEvent e) {
     _activePointers.remove(e.pointer);
+    if (_morphActive && _activePointers.length < 2) {
+      final vel = _morphVelocity;
+      _morphActive = false;
+      _morphVelocity = 0.0;
+      _morphT = 1.0;
+      _lastMorphSampleAt = null;
+      widget.onSpatialMorphEnd?.call(vel);
+    }
     if (_activePointers.isEmpty) {
       _pinchTriggered = false;
       _pinchStartSpan = 0.0;
@@ -273,6 +397,10 @@ class _MonthFullGridBodyState extends State<_MonthFullGridBody> {
     final delta = _dayDiff(targetDay, payload.originDay);
     if (delta == 0) return;
     final ev = payload.event;
+    if (ev.recurrence.isRecurring) {
+      unawaited(_moveRecurringEventToDay(ev, payload.originDay, targetDay));
+      return;
+    }
     final nextStart = DateTime(
       ev.startDate.year,
       ev.startDate.month,
@@ -289,6 +417,38 @@ class _MonthFullGridBodyState extends State<_MonthFullGridBody> {
       label: 'move',
     );
     widget.controller.selectDate(targetDay);
+  }
+
+  Future<void> _moveRecurringEventToDay(
+    CalendarEvent ev,
+    DateTime originDay,
+    DateTime targetDay,
+  ) async {
+    final occ = dateOnly(originDay);
+    final target = dateOnly(targetDay);
+    final scope = await showRecurringScopeSheet(
+      context,
+      pal: widget.pal,
+      txt: widget.txt,
+      isDelete: false,
+      isFirstOccurrence: isFirstOccurrenceOf(ev, occ),
+    );
+    if (!mounted || scope == null) return;
+    final spanDays = math.max(_dayDiff(ev.endDate, ev.startDate), 0);
+    final updated = ev.copyWith(
+      startDate: target,
+      endDate: DateTime(target.year, target.month, target.day + spanDays),
+    );
+    HapticFeedback.lightImpact();
+    widget.controller.mutateRecurringEvent(
+      masterId: ev.id,
+      occurrenceDate: occ,
+      scope: scope,
+      op: RecurringMutationOp.update,
+      event: updated,
+      label: 'move',
+    );
+    widget.controller.selectDate(target);
   }
 
   @override
@@ -352,31 +512,34 @@ class _MonthFullGridBodyState extends State<_MonthFullGridBody> {
             Expanded(
               child: Padding(
                 padding: EdgeInsets.only(bottom: dockClearance),
-                child: PageView.builder(
-                  key: ValueKey(scrollAxis),
-                  controller: _pageController,
-                  scrollDirection: scrollAxis,
-                  physics: _multiTouchLock
-                      ? const NeverScrollableScrollPhysics()
-                      : const BouncingScrollPhysics(),
-                  onPageChanged: (page) {
-                    if (_animTargetPage != null) return;
-                    final m = _monthForPage(page);
-                    if (c.focusedMonth.year == m.year &&
-                        c.focusedMonth.month == m.month) {
-                      return;
-                    }
-                    HapticFeedback.selectionClick();
-                    final targetDay =
-                        (m.year == c.today.year && m.month == c.today.month)
-                        ? c.today
-                        : m;
-                    c.selectDate(targetDay);
-                  },
-                  itemBuilder: (context, page) {
-                    final monthStart = _monthForPage(page);
-                    return _buildMonthPage(context, monthStart);
-                  },
+                child: KeyedSubtree(
+                  key: _gridKey,
+                  child: PageView.builder(
+                    key: ValueKey(scrollAxis),
+                    controller: _pageController,
+                    scrollDirection: scrollAxis,
+                    physics: _multiTouchLock
+                        ? const NeverScrollableScrollPhysics()
+                        : const BouncingScrollPhysics(),
+                    onPageChanged: (page) {
+                      if (_animTargetPage != null) return;
+                      final m = _monthForPage(page);
+                      if (c.focusedMonth.year == m.year &&
+                          c.focusedMonth.month == m.month) {
+                        return;
+                      }
+                      HapticFeedback.selectionClick();
+                      final targetDay =
+                          (m.year == c.today.year && m.month == c.today.month)
+                          ? c.today
+                          : m;
+                      c.selectDate(targetDay);
+                    },
+                    itemBuilder: (context, page) {
+                      final monthStart = _monthForPage(page);
+                      return _buildMonthPage(context, monthStart);
+                    },
+                  ),
                 ),
               ),
             ),
@@ -706,7 +869,13 @@ class _MonthFullGridBodyState extends State<_MonthFullGridBody> {
           weather: _weatherForDay(tappedDay),
           onOpenDayInTimeline: () => widget.onOpenDayInTimeline(tappedDay),
           onCreateEvent: widget.onCreateEvent,
-          onSelectEvent: (ev, _) => widget.onEditEvent(ev),
+          onSelectEvent: (ev, occDay) {
+            if (widget.onEditOccurrence != null) {
+              widget.onEditOccurrence!(ev, occDay);
+            } else {
+              widget.onEditEvent(ev);
+            }
+          },
         );
       },
       child: barContent,
@@ -923,7 +1092,13 @@ class _MonthFullGridBodyState extends State<_MonthFullGridBody> {
                     weather: _weatherForDay(day),
                     onOpenDayInTimeline: () => widget.onOpenDayInTimeline(day),
                     onCreateEvent: widget.onCreateEvent,
-                    onSelectEvent: (ev, _) => widget.onEditEvent(ev),
+                    onSelectEvent: (ev, occDay) {
+                      if (widget.onEditOccurrence != null) {
+                        widget.onEditOccurrence!(ev, occDay);
+                      } else {
+                        widget.onEditEvent(ev);
+                      }
+                    },
                   );
                 },
           onLongPress: hideAdjacent
@@ -972,6 +1147,42 @@ class _MonthFullGridBodyState extends State<_MonthFullGridBody> {
                             width: 1.2,
                           ),
                         ),
+                      ),
+                    ),
+                  ),
+                if (widget.focalPulseDate != null &&
+                    widget.focalPulseProgress != null)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: AnimatedBuilder(
+                        animation: Listenable.merge([
+                          widget.focalPulseDate!,
+                          widget.focalPulseProgress!,
+                        ]),
+                        builder: (context, _) {
+                          final pd = widget.focalPulseDate!.value;
+                          final pv = widget.focalPulseProgress!.value;
+                          if (pd == null ||
+                              pv <= 0.01 ||
+                              dateOnly(pd) != dateOnly(day)) {
+                            return const SizedBox.shrink();
+                          }
+                          return Container(
+                            margin: const EdgeInsets.all(1.5),
+                            decoration: BoxDecoration(
+                              color: cellPal.todayBadgeBg.withValues(
+                                alpha: (cellPal.dark ? 0.22 : 0.14) * pv,
+                              ),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: cellPal.todayBadgeBg.withValues(
+                                  alpha: (cellPal.dark ? 0.72 : 0.56) * pv,
+                                ),
+                                width: 1.5,
+                              ),
+                            ),
+                          );
+                        },
                       ),
                     ),
                   ),
@@ -1412,6 +1623,17 @@ class _MonthFullGridBodyState extends State<_MonthFullGridBody> {
               ),
             ),
           ],
+          if (showInlineTime &&
+              (ev.recurrence.isRecurring || ev.isRecurringException)) ...[
+            const SizedBox(width: 2),
+            Icon(
+              Icons.repeat_rounded,
+              size: 8.5,
+              color: timeColor.withValues(
+                alpha: ev.isRecurringException ? 0.42 : 0.85,
+              ),
+            ),
+          ],
         ],
       );
     }
@@ -1649,7 +1871,7 @@ List<MonthWeekLayout> _buildFallbackMonthWeeks(
       if (!ev.allDay) continue;
       if (ev.recurrence.isRecurring) {
         for (var col = 0; col < 7; col++) {
-          if (ev.recurrence.matchesDay(ev.startDate, days[col])) {
+          if (ev.matchesOccurrence(days[col])) {
             adEvents.add(ev.copyWith(startDate: days[col], endDate: days[col]));
           }
         }
@@ -1803,6 +2025,12 @@ class _MonthSplitBody extends StatefulWidget {
   final UiText txt;
   final Map<String, DailyWeather> weatherByDate;
   final VoidCallback onZoomOutToYear;
+  final ValueChanged<DateTime>? onSpatialMorphBegin;
+  final void Function(double morphT)? onSpatialMorphUpdate;
+  final void Function(double velocity)? onSpatialMorphEnd;
+  final ValueListenable<DateTime?>? focalPulseDate;
+  final ValueListenable<double>? focalPulseProgress;
+  final ValueChanged<bool>? onSplitCollapsedChanged;
 
   const _MonthSplitBody({
     super.key,
@@ -1811,6 +2039,12 @@ class _MonthSplitBody extends StatefulWidget {
     required this.txt,
     this.weatherByDate = const {},
     required this.onZoomOutToYear,
+    this.onSpatialMorphBegin,
+    this.onSpatialMorphUpdate,
+    this.onSpatialMorphEnd,
+    this.focalPulseDate,
+    this.focalPulseProgress,
+    this.onSplitCollapsedChanged,
   });
 
   @override
@@ -1848,12 +2082,17 @@ class _MonthSplitBodyState extends State<_MonthSplitBody> {
   late DateTime _lastSyncedCalDate;
   late DateTime _lastSyncedDayDate;
 
-  // 顶部月历/周条：Android 13–15 边缘预测返回护栏 + 双指捏合缩小至年视图追踪
+  // 顶部月历/周条：Android 13–15 边缘预测返回护栏 + 双指捏合（缩小进年视图 / 张开原地空间变形进时间轴）
+  final GlobalKey _calGridKey = GlobalKey();
   final Map<int, Offset> _topPointers = {};
   double _pinchStartSpan = 0.0;
   bool _pinchTriggered = false;
   bool _topWasMultiTouch = false;
   bool _topPagerLocked = false;
+  bool _morphActive = false;
+  double _morphT = 1.0;
+  double _morphVelocity = 0.0;
+  DateTime? _lastMorphSampleAt;
 
   // 底部当日议程流：Android 13–15 边缘预测返回护栏 + 多指锁定追踪
   final Map<int, Offset> _bottomPointers = {};
@@ -1904,7 +2143,8 @@ class _MonthSplitBodyState extends State<_MonthSplitBody> {
   void initState() {
     super.initState();
     final initial = dateOnly(widget.controller.selectedDate);
-    _anchorMonth = DateTime(initial.year, initial.month, 1);
+    final fm = widget.controller.focusedMonth;
+    _anchorMonth = DateTime(fm.year, fm.month, 1);
     _anchorWeekMonday = _mondayOf(initial);
     _anchorDay = initial;
     _lastSyncedCalDate = initial;
@@ -2177,6 +2417,7 @@ class _MonthSplitBodyState extends State<_MonthSplitBody> {
     _lastSyncedCalDate = sel;
     _calPendingSync = false;
     setState(() => _weekCollapsed = collapsed);
+    widget.onSplitCollapsedChanged?.call(collapsed);
     if (_calPageCtrl.hasClients) {
       _inSyncCalJump = true;
       try {
@@ -2211,6 +2452,39 @@ class _MonthSplitBodyState extends State<_MonthSplitBody> {
     return widget.weatherByDate[formatIsoDate(day)];
   }
 
+  DateTime _focalDayFromGlobalMidpoint(Offset globalMidpoint) {
+    final fallback = dateOnly(widget.controller.selectedDate);
+    final ctx = _calGridKey.currentContext;
+    if (ctx == null) return fallback;
+    final box = ctx.findRenderObject();
+    if (box is! RenderBox ||
+        !box.hasSize ||
+        box.size.width <= 24.0 ||
+        box.size.height <= 0.0) {
+      return fallback;
+    }
+    final local = box.globalToLocal(globalMidpoint);
+    final innerW = box.size.width - 24.0;
+    final col = (((local.dx - 12.0) / innerW) * 7.0).floor().clamp(0, 6);
+    final livePage = _calPageCtrl.hasClients
+        ? (_calPageCtrl.page?.round() ?? _calCurrentPage)
+        : _calCurrentPage;
+    if (_weekCollapsed) {
+      final monday = _weekMondayForPage(livePage);
+      return DateTime(monday.year, monday.month, monday.day + col);
+    }
+    final monthStart = _monthForPage(livePage);
+    final first = DateTime(monthStart.year, monthStart.month, 1);
+    final lead = first.weekday - 1;
+    final gridStart = DateTime(monthStart.year, monthStart.month, 1 - lead);
+    final row = ((local.dy / box.size.height) * 6.0).floor().clamp(0, 5);
+    return DateTime(
+      gridStart.year,
+      gridStart.month,
+      gridStart.day + row * 7 + col,
+    );
+  }
+
   void _onTopPointerDown(
     PointerDownEvent e, {
     required double width,
@@ -2227,6 +2501,10 @@ class _MonthSplitBodyState extends State<_MonthSplitBody> {
       final pts = _topPointers.values.toList(growable: false);
       _pinchStartSpan = (pts[0] - pts[1]).distance;
       _pinchTriggered = false;
+      _morphActive = false;
+      _morphT = 1.0;
+      _morphVelocity = 0.0;
+      _lastMorphSampleAt = null;
     }
     final inEdge =
         e.localPosition.dx < leftGuard ||
@@ -2240,20 +2518,59 @@ class _MonthSplitBodyState extends State<_MonthSplitBody> {
   void _onTopPointerMove(PointerMoveEvent e) {
     if (!_topPointers.containsKey(e.pointer)) return;
     _topPointers[e.pointer] = e.position;
-    if (_topPointers.length == 2 &&
-        !_pinchTriggered &&
-        _pinchStartSpan > 24.0) {
+    if (_topPointers.length == 2 && _pinchStartSpan > 24.0) {
       final pts = _topPointers.values.toList(growable: false);
-      if ((pts[0] - pts[1]).distance / _pinchStartSpan < 0.82) {
-        _pinchTriggered = true;
-        HapticFeedback.selectionClick();
-        widget.onZoomOutToYear();
+      final span = (pts[0] - pts[1]).distance;
+      final scale = span / _pinchStartSpan;
+
+      if (_morphActive) {
+        final nextT = (1.0 - ((scale - 1.04) / 0.70)).clamp(0.0, 1.0);
+        final now = DateTime.now();
+        if (_lastMorphSampleAt != null) {
+          final dt = now.difference(_lastMorphSampleAt!).inMicroseconds / 1e6;
+          if (dt > 0.002 && dt < 0.12) {
+            final instVel = (nextT - _morphT) / dt;
+            _morphVelocity = _morphVelocity * 0.55 + instVel * 0.45;
+          }
+        }
+        _lastMorphSampleAt = now;
+        _morphT = nextT;
+        widget.onSpatialMorphUpdate?.call(nextT);
+        return;
+      }
+
+      if (!_pinchTriggered) {
+        if (scale < 0.82) {
+          _pinchTriggered = true;
+          HapticFeedback.selectionClick();
+          widget.onZoomOutToYear();
+        } else if (scale > 1.04 && widget.onSpatialMorphBegin != null) {
+          _morphActive = true;
+          _morphT = 1.0;
+          _morphVelocity = 0.0;
+          _lastMorphSampleAt = DateTime.now();
+          final midpoint = (pts[0] + pts[1]) * 0.5;
+          final focalDay = _focalDayFromGlobalMidpoint(midpoint);
+          HapticFeedback.selectionClick();
+          widget.onSpatialMorphBegin!(focalDay);
+          final nextT = (1.0 - ((scale - 1.04) / 0.70)).clamp(0.0, 1.0);
+          _morphT = nextT;
+          widget.onSpatialMorphUpdate?.call(nextT);
+        }
       }
     }
   }
 
   void _onTopPointerUpOrCancel(PointerEvent e) {
     _topPointers.remove(e.pointer);
+    if (_morphActive && _topPointers.length < 2) {
+      final vel = _morphVelocity;
+      _morphActive = false;
+      _morphVelocity = 0.0;
+      _morphT = 1.0;
+      _lastMorphSampleAt = null;
+      widget.onSpatialMorphEnd?.call(vel);
+    }
     if (_topPointers.isEmpty) {
       _pinchTriggered = false;
       _pinchStartSpan = 0.0;
@@ -2382,6 +2699,41 @@ class _MonthSplitBodyState extends State<_MonthSplitBody> {
               child: Stack(
                 alignment: Alignment.center,
                 children: [
+                  if (widget.focalPulseDate != null &&
+                      widget.focalPulseProgress != null)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: AnimatedBuilder(
+                          animation: Listenable.merge([
+                            widget.focalPulseDate!,
+                            widget.focalPulseProgress!,
+                          ]),
+                          builder: (context, _) {
+                            final pd = widget.focalPulseDate!.value;
+                            final pv = widget.focalPulseProgress!.value;
+                            if (pd == null ||
+                                pv <= 0.01 ||
+                                dateOnly(pd) != dateOnly(d)) {
+                              return const SizedBox.shrink();
+                            }
+                            return DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: cellPal.todayBadgeBg.withValues(
+                                  alpha: (cellPal.dark ? 0.22 : 0.14) * pv,
+                                ),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: cellPal.todayBadgeBg.withValues(
+                                    alpha: (cellPal.dark ? 0.72 : 0.56) * pv,
+                                  ),
+                                  width: 1.5,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ),
                   Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
@@ -2548,6 +2900,7 @@ class _MonthSplitBodyState extends State<_MonthSplitBody> {
                       ),
                       const SizedBox(height: 6),
                       AnimatedContainer(
+                        key: _calGridKey,
                         height: _weekCollapsed ? 44.0 : 264.0,
                         duration: reduce
                             ? Duration.zero

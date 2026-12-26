@@ -1528,6 +1528,16 @@ class _Day0WeekGridViewState extends State<Day0WeekGridView> {
               ),
             ),
           ),
+          if (ev.recurrence.isRecurring || ev.isRecurringException) ...[
+            const SizedBox(width: 6),
+            Icon(
+              Icons.repeat_rounded,
+              size: 13.5,
+              color: pal.textMuted.withValues(
+                alpha: ev.isRecurringException ? 0.42 : 0.88,
+              ),
+            ),
+          ],
           const SizedBox(width: 10),
           if (ev.allDay)
             Text(

@@ -25,6 +25,8 @@ class Day0YearView extends StatefulWidget {
   final void Function(DateTime day) onOpenDayInTimeline;
   final void Function(DateTime day) onCreateEvent;
   final void Function(CalendarEvent ev) onEditEvent;
+  final void Function(CalendarEvent ev, DateTime occurrenceDate)?
+  onEditOccurrence;
 
   const Day0YearView({
     super.key,
@@ -38,6 +40,7 @@ class Day0YearView extends StatefulWidget {
     required this.onOpenDayInTimeline,
     required this.onCreateEvent,
     required this.onEditEvent,
+    this.onEditOccurrence,
   });
 
   @override
@@ -153,7 +156,13 @@ class _Day0YearViewState extends State<Day0YearView> {
       weather: _weatherForDay(day),
       onOpenDayInTimeline: () => widget.onOpenDayInTimeline(day),
       onCreateEvent: widget.onCreateEvent,
-      onSelectEvent: (ev, _) => widget.onEditEvent(ev),
+      onSelectEvent: (ev, occDay) {
+        if (widget.onEditOccurrence != null) {
+          widget.onEditOccurrence!(ev, occDay);
+        } else {
+          widget.onEditEvent(ev);
+        }
+      },
     );
   }
 

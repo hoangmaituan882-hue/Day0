@@ -1825,7 +1825,7 @@ impl Day0App {
                                                 )),
                                         )
                                     })
-                                    .when(rec_changed && ev.recurrence.is_recurring(), |row| {
+                                    .when(rec_changed, |row| {
                                         row.child(
                                             div()
                                                 .px_1p5()
@@ -1835,7 +1835,7 @@ impl Day0App {
                                                 .text_size(px(10.0))
                                                 .font_medium()
                                                 .text_color(cc.title)
-                                                .child(ev.recurrence.label_for(lang)),
+                                                .child(ev.recurrence_summary(lang)),
                                         )
                                     }),
                             )

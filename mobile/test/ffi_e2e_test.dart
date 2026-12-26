@@ -3803,4 +3803,492 @@ void main() {
       }
     },
   );
+
+  test(
+    'L3 Recurrence Rust<->Dart Golden Matrix, mutateRecurringEvent Scopes/Undo/Redo & Disjoint EXDATE 3-Way Auto-Sync',
+    () async {
+      final ffiPath = _resolveLocalFfiLib();
+      final serverBin = _resolveLocalServerBin();
+      Day0Bridge.resetForTest();
+      final bridge = Day0Bridge.open(customLibraryPath: ffiPath);
+
+      final tmpDir = Directory.systemTemp.createTempSync(
+        'day0_l3_recurrence_e2e_',
+      );
+      final matrixDb = '${tmpDir.path}${Platform.pathSeparator}matrix.db';
+      final deviceADb = '${tmpDir.path}${Platform.pathSeparator}device_a.db';
+      final deviceBDb = '${tmpDir.path}${Platform.pathSeparator}device_b.db';
+      final srvDir = Directory('${tmpDir.path}${Platform.pathSeparator}server')
+        ..createSync(recursive: true);
+      final backupsADir = Directory(
+        '${tmpDir.path}${Platform.pathSeparator}backups_a',
+      )..createSync(recursive: true);
+      final backupsBDir = Directory(
+        '${tmpDir.path}${Platform.pathSeparator}backups_b',
+      )..createSync(recursive: true);
+
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = probe.port;
+      await probe.close();
+
+      const bearerToken = 'day0-l3-recurrence-sync-token-2026';
+      final serverUrl = 'http://127.0.0.1:$port';
+      final serverLogs = <String>[];
+      final proc = await Process.start(serverBin, [
+        '--host',
+        '127.0.0.1',
+        '--port',
+        '$port',
+        '--data-dir',
+        srvDir.path,
+        '--token',
+        bearerToken,
+      ]);
+      final stdoutSub = proc.stdout
+          .transform(utf8.decoder)
+          .listen(serverLogs.add);
+      final stderrSub = proc.stderr
+          .transform(utf8.decoder)
+          .listen(serverLogs.add);
+
+      final activeCtrls = <Day0Controller>[];
+      final syncA = Day0SyncService();
+      final syncB = Day0SyncService();
+      Day0Controller? currentCtrl;
+
+      Future<Day0Controller> openDevice(String dbPath) async {
+        currentCtrl?.flush();
+        final ctrl = Day0Controller(bridge: bridge);
+        activeCtrls.add(ctrl);
+        await ctrl.init(customDbPath: dbPath);
+        currentCtrl = ctrl;
+        return ctrl;
+      }
+
+      addTearDown(() async {
+        currentCtrl?.flush();
+        for (final c in activeCtrls) {
+          c.dispose();
+        }
+        syncA.dispose();
+        syncB.dispose();
+        try {
+          bridge.initDb(':memory:');
+        } catch (_) {}
+        proc.kill();
+        try {
+          await proc.exitCode.timeout(const Duration(seconds: 3));
+        } catch (_) {}
+        await stdoutSub.cancel();
+        await stderrSub.cancel();
+        await _deleteTempDirReliably(tmpDir);
+      });
+
+      final prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      try {
+        await _waitForServerHealth(serverUrl, serverLogs: serverLogs);
+
+        // ── Part 1: Rust <-> Dart Recurrence Golden Matrix (2024 Leap Year + 2025 Non-Leap Year) ──
+        final matrixCtrl = await openDevice(matrixDb);
+        _clearAllStoreData(matrixCtrl);
+
+        final goldenEvents = <CalendarEvent>[
+          // 1) Monthly 31st with Smart End-of-Month Clamping (2024 Feb 29, 2025 Feb 28, Apr/Jun/Sep/Nov 30)
+          CalendarEvent(
+            id: 'rec-eom-31',
+            title: '月末结账',
+            startDate: DateTime(2024, 1, 31),
+            endDate: DateTime(2024, 1, 31),
+            allDay: false,
+            startMin: 9 * 60,
+            endMin: 10 * 60,
+            color: CalendarColor.coral,
+            recurrence: Recurrence.monthly,
+            recurrenceRule: const RecurrenceRule(
+              interval: 1,
+              monthlyMode: MonthlyRuleMode.dayOfMonth(),
+            ),
+          ),
+          // 2) Yearly Leap Day (2024-02-29 -> 2025-02-28)
+          CalendarEvent(
+            id: 'rec-yearly-leap',
+            title: '闰年纪念',
+            startDate: DateTime(2024, 2, 29),
+            endDate: DateTime(2024, 2, 29),
+            allDay: true,
+            startMin: 0,
+            endMin: 0,
+            color: CalendarColor.lavender,
+            recurrence: Recurrence.yearly,
+          ),
+          // 3) Bi-weekly Tue+Thu with RFC 5545 Count(6) evaluated BEFORE exdates
+          CalendarEvent(
+            id: 'rec-biweekly-count',
+            title: '隔周双日复盘',
+            startDate: DateTime(2024, 3, 5), // Tuesday
+            endDate: DateTime(2024, 3, 5),
+            allDay: false,
+            startMin: 15 * 60,
+            endMin: 16 * 60,
+            color: CalendarColor.sky,
+            recurrence: Recurrence.weekly,
+            recurrenceRule: const RecurrenceRule(
+              interval: 2,
+              byWeekdays: (1 << 1) | (1 << 3), // Tue + Thu
+              end: RecurrenceEnd.count(6),
+              exdates: ['2024-03-07'], // exclude 2nd occurrence
+            ),
+          ),
+          // 4) Monthly Last Friday Until 2025-06-30
+          CalendarEvent(
+            id: 'rec-last-fri',
+            title: '月末周五例会',
+            startDate: DateTime(2024, 1, 26),
+            endDate: DateTime(2024, 1, 26),
+            allDay: false,
+            startMin: 17 * 60,
+            endMin: 18 * 60,
+            color: CalendarColor.mint,
+            recurrence: Recurrence.monthly,
+            recurrenceRule: RecurrenceRule(
+              interval: 1,
+              monthlyMode: const MonthlyRuleMode.nthWeekday(nth: -1, weekday: 4),
+              end: RecurrenceEnd.until(DateTime(2025, 6, 30)),
+            ),
+          ),
+          // 5) Every 3 days with exdate & Until
+          CalendarEvent(
+            id: 'rec-daily-3',
+            title: '三日巡检',
+            startDate: DateTime(2024, 4, 1),
+            endDate: DateTime(2024, 4, 1),
+            allDay: false,
+            startMin: 11 * 60,
+            endMin: 11 * 60 + 30,
+            color: CalendarColor.amber,
+            recurrence: Recurrence.daily,
+            recurrenceRule: RecurrenceRule(
+              interval: 3,
+              end: RecurrenceEnd.until(DateTime(2024, 4, 20)),
+              exdates: const ['2024-04-07'],
+            ),
+          ),
+        ];
+
+        matrixCtrl.applyEventBatch(upserts: goldenEvents);
+        // Verify every single day across 2024 + 2025 (731 days!) matches 100% between Rust FFI yearIndex and Dart matchesOccurrence.
+        for (final year in [2024, 2025]) {
+          final rustYear = bridge.yearIndex(year: year, focusMask: false);
+          final daysInYear = isLeapYear(year) ? 366 : 365;
+          var cursor = DateTime(year, 1, 1);
+          for (var i = 0; i < daysInYear; i++) {
+            final iso = formatIsoDate(cursor);
+            final dartIds = goldenEvents
+                .where((e) => e.matchesOccurrence(cursor))
+                .map((e) => e.id)
+                .toList()
+              ..sort();
+            final rustDayCell =
+                rustYear.months[cursor.month - 1].days[cursor.day - 1];
+            final rustCount = rustDayCell.eventCount;
+            expect(
+              rustCount,
+              dartIds.length,
+              reason:
+                  'Rust yearIndex count mismatch on $iso: rust=$rustCount dart=$dartIds',
+            );
+            // Spot-check exact IDs via Rust events_for_day on every day that has >=1 match or sits on a boundary.
+            if (dartIds.isNotEmpty ||
+                cursor.day >= 28 ||
+                (cursor.month == 3 && cursor.year == 2024)) {
+              final rustIds = bridge
+                  .eventsForDay(day: cursor)
+                  .map((e) => e.id)
+                  .toList()
+                ..sort();
+              expect(
+                rustIds,
+                equals(dartIds),
+                reason: 'Rust events_for_day ID mismatch on $iso',
+              );
+            }
+            cursor = DateTime(cursor.year, cursor.month, cursor.day + 1);
+          }
+        }
+
+        // Verify specific expected anchor dates on both Rust and Dart.
+        expect(
+          bridge.eventsForDay(day: DateTime(2024, 2, 29)).map((e) => e.id),
+          containsAll(['rec-eom-31', 'rec-yearly-leap']),
+        );
+        expect(
+          bridge.eventsForDay(day: DateTime(2025, 2, 28)).map((e) => e.id),
+          containsAll(['rec-eom-31', 'rec-yearly-leap', 'rec-last-fri']),
+        );
+        // Count(6) before exdate (2024-03-07 excluded): remaining 5 dates are Mar 5, Mar 19, Mar 21, Apr 2, Apr 4 (NOT Apr 16!)
+        expect(
+          bridge.eventsForDay(day: DateTime(2024, 4, 4)).map((e) => e.id),
+          contains('rec-biweekly-count'),
+        );
+        expect(
+          bridge.eventsForDay(day: DateTime(2024, 4, 16)).map((e) => e.id),
+          isNot(contains('rec-biweekly-count')),
+        );
+        // layoutMonth & layoutAdaptive return the exact same recurring instances without crash.
+        final feb2025Weeks = bridge.layoutMonth(
+          year: 2025,
+          month: 2,
+          focusMask: false,
+        );
+        expect(feb2025Weeks, isNotEmpty);
+        final adaptiveFeb28 = bridge.layoutAdaptive(
+          days: [DateTime(2025, 2, 28)],
+          hourHeight: 60.0,
+          colWidth: 160.0,
+          focusMask: false,
+          hiddenColors: const {},
+        );
+        expect(adaptiveFeb28.columns.single.length, greaterThanOrEqualTo(2));
+
+        // Verify NLP recurrence rule parsing via FFI.
+        final nlSolved = bridge.parseAndSolveNl(
+          input: '每两周周二四下午3点团队复盘',
+          visibleDays: [DateTime(2026, 12, 26)],
+          today: DateTime(2026, 12, 26),
+          nowMins: 9 * 60,
+          lang: AppLang.zh,
+          hiddenColors: const {},
+        );
+        expect(nlSolved.spec.recurrence, Recurrence.weekly);
+        expect(nlSolved.spec.recurrenceRule?.interval, 2);
+        expect(nlSolved.spec.recurrenceRule?.byWeekdays, (1 << 1) | (1 << 3));
+
+        // ── Part 2: mutateRecurringEvent All Scopes + Preserve Exceptions + ResetException + Atomic Undo/Redo ──
+        _clearAllStoreData(matrixCtrl);
+        final w1 = DateTime(2026, 12, 28); // Mon
+        final w2 = DateTime(2027, 1, 4); // Mon
+        final w3 = DateTime(2027, 1, 11); // Mon
+        final w4 = DateTime(2027, 1, 18); // Mon
+        final master = CalendarEvent(
+          id: 'ev-rec-master',
+          title: '每周例会',
+          startDate: w1,
+          endDate: w1,
+          allDay: false,
+          startMin: 10 * 60,
+          endMin: 11 * 60,
+          color: CalendarColor.sky,
+          recurrence: Recurrence.weekly,
+        );
+        matrixCtrl.upsertEvent(master, recordUndo: false);
+
+        // 2a) Update THIS on Week 2 -> creates standalone exception + adds w2 to master.exdates
+        final editedW2 = master.copyWith(
+          title: '每周例会（特别加场）',
+          startDate: w2,
+          endDate: w2,
+          startMin: 14 * 60,
+          endMin: 15 * 60,
+          recurrence: Recurrence.none,
+        );
+        final excId = matrixCtrl.mutateRecurringEvent(
+          masterId: master.id,
+          occurrenceDate: w2,
+          scope: RecurringScope.thisOnly,
+          op: RecurringMutationOp.update,
+          event: editedW2,
+          label: 'Edit single occurrence',
+        );
+        expect(excId, isNotNull);
+        final masterAfterThis = matrixCtrl.events.firstWhere(
+          (e) => e.id == master.id,
+        );
+        expect(
+          masterAfterThis.recurrenceRule?.exdates,
+          contains(formatIsoDate(w2)),
+        );
+        final excEvent = matrixCtrl.events.firstWhere((e) => e.id == excId);
+        expect(excEvent.recurrenceParentId, master.id);
+        expect(excEvent.originalStartDate, formatIsoDate(w2));
+        expect(excEvent.isRecurringException, isTrue);
+
+        // 2b) Update ALL -> updates master title while PRESERVING customized standalone exception on w2!
+        matrixCtrl.mutateRecurringEvent(
+          masterId: master.id,
+          occurrenceDate: w3,
+          scope: RecurringScope.all,
+          op: RecurringMutationOp.update,
+          event: masterAfterThis.copyWith(
+            title: '每周核心例会',
+            startDate: w3,
+            endDate: w3,
+          ),
+          label: 'Edit all occurrences',
+        );
+        expect(
+          matrixCtrl.events.firstWhere((e) => e.id == master.id).title,
+          '每周核心例会',
+        );
+        expect(
+          matrixCtrl.events.firstWhere((e) => e.id == excId).title,
+          '每周例会（特别加场）',
+        );
+
+        // 2c) ResetException -> deletes child exception and removes w2 from master.exdates
+        matrixCtrl.mutateRecurringEvent(
+          masterId: excId!,
+          occurrenceDate: w2,
+          scope: RecurringScope.thisOnly,
+          op: RecurringMutationOp.resetException,
+          label: 'Reset exception',
+        );
+        expect(matrixCtrl.events.any((e) => e.id == excId), isFalse);
+        expect(
+          matrixCtrl.events
+                  .firstWhere((e) => e.id == master.id)
+                  .recurrenceRule
+                  ?.exdates ??
+              const [],
+          isEmpty,
+        );
+
+        // Atomic Undo restores the child exception + exdate in 1 step; Redo removes it again!
+        expect(matrixCtrl.canUndo, isTrue);
+        matrixCtrl.undo();
+        expect(matrixCtrl.events.any((e) => e.id == excId), isTrue);
+        expect(
+          matrixCtrl.events
+              .firstWhere((e) => e.id == master.id)
+              .recurrenceRule
+              ?.exdates,
+          contains(formatIsoDate(w2)),
+        );
+        matrixCtrl.redo();
+        expect(matrixCtrl.events.any((e) => e.id == excId), isFalse);
+
+        // 2d) Following split on Week 3 -> old master ends on w3 - 1 day, new master starts on w3
+        final currentMaster = matrixCtrl.events.firstWhere(
+          (e) => e.id == master.id,
+        );
+        final splitNewId = matrixCtrl.mutateRecurringEvent(
+          masterId: master.id,
+          occurrenceDate: w3,
+          scope: RecurringScope.following,
+          op: RecurringMutationOp.update,
+          event: currentMaster.copyWith(
+            title: '新节奏周会',
+            startDate: w3,
+            endDate: w3,
+            startMin: 16 * 60,
+            endMin: 17 * 60,
+          ),
+          label: 'Split following',
+        );
+        expect(splitNewId, isNotNull);
+        expect(splitNewId, isNot(master.id));
+        expect(
+          matrixCtrl.events
+              .firstWhere((e) => e.id == master.id)
+              .matchesOccurrence(w3),
+          isFalse,
+        );
+        expect(
+          matrixCtrl.events
+              .firstWhere((e) => e.id == splitNewId)
+              .matchesOccurrence(w3),
+          isTrue,
+        );
+        expect(
+          matrixCtrl.events
+              .firstWhere((e) => e.id == splitNewId)
+              .matchesOccurrence(w4),
+          isTrue,
+        );
+
+        // ── Part 3: Live day0-server Disjoint EXDATE 3-Way Auto-Merge (Zero Conflict!) ──
+        var deviceA = await openDevice(deviceADb);
+        _clearAllStoreData(deviceA);
+        syncA.saveConfig(
+          deviceA,
+          BackupConfig(
+            localDir: backupsADir.path,
+            serverEnabled: true,
+            serverUrl: serverUrl,
+            serverToken: bearerToken,
+            deviceName: 'Mac-Recurrence',
+          ),
+        );
+        deviceA.upsertEvent(master, recordUndo: false);
+        final push1 = await syncA.syncWithServer(deviceA);
+        expect(push1.outcome, ServerSyncOutcome.pushed);
+        expect(push1.rev, 1);
+
+        var deviceB = await openDevice(deviceBDb);
+        _clearAllStoreData(deviceB);
+        syncB.saveConfig(
+          deviceB,
+          BackupConfig(
+            localDir: backupsBDir.path,
+            serverEnabled: true,
+            serverUrl: serverUrl,
+            serverToken: bearerToken,
+            deviceName: 'Phone-Recurrence',
+          ),
+        );
+        expect(
+          await syncB.checkServerFreshnessIfNeeded(deviceB, force: true),
+          isTrue,
+        );
+        expect(deviceB.events.any((e) => e.id == master.id), isTrue);
+
+        // Device A deletes only Week 2 -> pushes Rev #2
+        deviceA = await openDevice(deviceADb);
+        deviceA.mutateRecurringEvent(
+          masterId: master.id,
+          occurrenceDate: w2,
+          scope: RecurringScope.thisOnly,
+          op: RecurringMutationOp.delete,
+          recordUndo: false,
+        );
+        final push2 = await syncA.syncWithServer(deviceA);
+        expect(push2.outcome, ServerSyncOutcome.pushed);
+        expect(push2.rev, 2);
+
+        // Device B concurrently deletes only Week 3 -> 3-way auto-merges disjoint exdates cleanly to Rev #3!
+        deviceB = await openDevice(deviceBDb);
+        deviceB.mutateRecurringEvent(
+          masterId: master.id,
+          occurrenceDate: w3,
+          scope: RecurringScope.thisOnly,
+          op: RecurringMutationOp.delete,
+          recordUndo: false,
+        );
+        final merged3 = await syncB.syncWithServer(deviceB);
+        expect(merged3.outcome, ServerSyncOutcome.pushed);
+        expect(merged3.rev, 3);
+        expect(syncB.pendingConflict, isNull);
+
+        final mergedOnB = deviceB.events.firstWhere((e) => e.id == master.id);
+        expect(
+          mergedOnB.recurrenceRule?.exdates,
+          equals([formatIsoDate(w2), formatIsoDate(w3)]),
+        );
+
+        // Device A refreshes and converges with both w2 & w3 excluded.
+        deviceA = await openDevice(deviceADb);
+        expect(
+          await syncA.checkServerFreshnessIfNeeded(deviceA, force: true),
+          isTrue,
+        );
+        final mergedOnA = deviceA.events.firstWhere((e) => e.id == master.id);
+        expect(
+          mergedOnA.recurrenceRule?.exdates,
+          equals([formatIsoDate(w2), formatIsoDate(w3)]),
+        );
+      } finally {
+        HttpOverrides.global = prevOverrides;
+      }
+    },
+  );
 }

@@ -1240,7 +1240,9 @@ class _SettingsConflictSubpageState extends State<SettingsConflictSubpage> {
                               children: [
                                 if (showRecurrence)
                                   _fieldTagChip(
-                                    event.recurrence.labelFor(prefs.lang),
+                                    event.isRecurringException
+                                        ? txt.recurringExceptionBadge
+                                        : event.recurrenceSummary(prefs.lang),
                                     cc,
                                     pal,
                                     isSolid: isSolid,

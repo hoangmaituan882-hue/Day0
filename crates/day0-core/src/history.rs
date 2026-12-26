@@ -45,10 +45,15 @@ pub enum UndoAction {
         created_todo: TodoItem,
         linked_event: Option<CalendarEvent>,
     },
+    MutateEventSet {
+        label: String,
+        before: Vec<CalendarEvent>,
+        after: Vec<CalendarEvent>,
+    },
 }
 
 impl UndoAction {
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self) -> &str {
         match self {
             Self::UpsertEvent { label, .. }
             | Self::DeleteEvent { label, .. }
@@ -58,6 +63,7 @@ impl UndoAction {
             | Self::UnscheduleTodo { label, .. }
             | Self::ConvertEventToTodo { label, .. }
             | Self::CreateTodo { label, .. } => label,
+            Self::MutateEventSet { label, .. } => label.as_str(),
         }
     }
 }
@@ -134,6 +140,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         }
     }
 
@@ -227,5 +236,19 @@ mod tests {
         assert_eq!(h.pop_undo().unwrap().label(), "退回待办");
         assert_eq!(h.pop_undo().unwrap().label(), "删除待办");
         assert_eq!(h.pop_redo().unwrap().label(), "删除待办");
+    }
+
+    #[test]
+    fn mutate_event_set_action_roundtrip() {
+        let mut h = HistoryStack::new();
+        h.push(UndoAction::MutateEventSet {
+            label: "更新重复日程".into(),
+            before: vec![dummy_event("m1", 540)],
+            after: vec![dummy_event("m1", 540), dummy_event("ex1", 600)],
+        });
+        let u = h.pop_undo().unwrap();
+        assert_eq!(u.label(), "更新重复日程");
+        let r = h.pop_redo().unwrap();
+        assert_eq!(r.label(), "更新重复日程");
     }
 }

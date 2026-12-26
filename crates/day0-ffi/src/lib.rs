@@ -25,11 +25,12 @@ use day0_core::layout::{
 use day0_core::lunar::lunar_short_label;
 use day0_core::model::{
     AppLang, AppPrefs, CalendarColor, CalendarEvent, MAX_DAY_END_HOUR, MAX_DAY_END_MINS,
-    MAX_PREP_MINS, MonthSortOrder, PrepKind, Recurrence, TodoItem,
+    MAX_PREP_MINS, MonthSortOrder, PrepKind, Recurrence, RecurrenceRule, TodoItem,
 };
 use day0_core::nlp::{
     NlTargetKind, ParsedSchedule, SlotCandidate, parse_nl_schedule_at, solve_candidates,
 };
+use day0_core::recurrence::{RecurringMutationOp, RecurringScope, plan_recurring_mutation};
 use day0_core::screen_time_sync::{
     StDaySummaryView, StDayView, StoredScreenTimeDay, StoredScreenTimeMeta,
     localize_category_name, merge_screen_time_snapshots, reconstruct_day_view,
@@ -328,7 +329,7 @@ fn canonical_event_action_label(label: Option<&str>, is_new: bool) -> &'static s
     }
 }
 
-fn localize_action_label(lang: AppLang, label: &'static str) -> &'static str {
+fn localize_action_label(lang: AppLang, label: &str) -> &str {
     if lang == AppLang::Zh {
         return label;
     }
@@ -342,6 +343,13 @@ fn localize_action_label(lang: AppLang, label: &'static str) -> &'static str {
         "保存日程" | "更新日程" => "予定を保存",
         "新建日程" | "拖拽新建" => "予定を作成",
         "删除日程" => "予定を削除",
+        "更新此日程" => "この予定を保存",
+        "更新后续日程" => "今後の予定を保存",
+        "更新重复日程" | "更新全部日程" => "繰り返し予定を保存",
+        "删除此日程" => "この予定を削除",
+        "删除后续日程" => "今後の予定を削除",
+        "删除重复日程" | "删除全部日程" => "繰り返し予定を削除",
+        "还原单次例外" => "例外を元に戻す",
         "改期全天日程" | "移动全天日程" => "終日予定を移動",
         "调整跨天日程" => "終日予定の日数を調整",
         "重排待办" => "タスクを再配置",
@@ -355,6 +363,23 @@ fn localize_action_label(lang: AppLang, label: &'static str) -> &'static str {
         "自然语言创建并排期待办" => "自然言語でタスク予定化",
         "自然语言新建" | "自然语言安排日程" => "自然言語で予定作成",
         other => other,
+    }
+}
+
+fn default_scope_this() -> RecurringScope {
+    RecurringScope::This
+}
+
+fn default_recurring_action_label(op: &str, scope: RecurringScope) -> &'static str {
+    match (op, scope) {
+        ("update", RecurringScope::This) => "更新此日程",
+        ("update", RecurringScope::Following) => "更新后续日程",
+        ("update", RecurringScope::All) => "更新重复日程",
+        ("delete", RecurringScope::This) => "删除此日程",
+        ("delete", RecurringScope::Following) => "删除后续日程",
+        ("delete", RecurringScope::All) => "删除重复日程",
+        ("reset_exception", _) => "还原单次例外",
+        _ => "更新重复日程",
     }
 }
 
@@ -451,6 +476,31 @@ struct ApplyEventBatchReq {
 struct ApplyEventBatchResp {
     ok: bool,
     events_rev: u64,
+}
+
+#[derive(Deserialize)]
+struct MutateRecurringEventReq {
+    master_id: String,
+    occurrence_date: NaiveDate,
+    #[serde(default = "default_scope_this")]
+    scope: RecurringScope,
+    op: String,
+    #[serde(default)]
+    event: Option<CalendarEvent>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default = "default_true")]
+    record_undo: bool,
+}
+
+#[derive(Serialize)]
+struct MutateRecurringEventResp<'a> {
+    ok: bool,
+    events: &'a [CalendarEvent],
+    can_undo: bool,
+    can_redo: bool,
+    events_rev: u64,
+    primary_event_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -664,6 +714,10 @@ struct ParseSolveNlReq {
     color: Option<CalendarColor>,
     target: Option<NlTargetKind>,
     all_day: Option<bool>,
+    #[serde(default)]
+    recurrence: Option<Recurrence>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    recurrence_rule: Option<Option<RecurrenceRule>>,
     #[serde(default)]
     hidden_colors: Vec<CalendarColor>,
 }
@@ -1306,6 +1360,71 @@ fn dispatch(method: &str, payload: &str) -> Result<String, String> {
                 serde_json::to_string(&resp).map_err(|e| e.to_string())
             })
         }
+        "mutate_recurring_event" => {
+            let req: MutateRecurringEventReq = serde_json::from_str(payload)
+                .map_err(|e| format!("bad mutate_recurring_event: {e}"))?;
+            let op_norm = req.op.trim().to_ascii_lowercase();
+            let mutation_op = match op_norm.as_str() {
+                "update" => {
+                    let ev = req.event.ok_or_else(|| {
+                        "mutate_recurring_event op='update' requires event payload".to_string()
+                    })?;
+                    RecurringMutationOp::Update { event: ev }
+                }
+                "delete" => RecurringMutationOp::Delete,
+                "reset_exception" => RecurringMutationOp::ResetException,
+                other => return Err(format!("unknown recurring op: {other}")),
+            };
+            let action_label = req
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| default_recurring_action_label(&op_norm, req.scope).to_string());
+
+            with_engine(|engine| {
+                let plan = plan_recurring_mutation(
+                    &engine.events,
+                    &req.master_id,
+                    req.occurrence_date,
+                    req.scope,
+                    mutation_op,
+                )?;
+                engine
+                    .store
+                    .apply_event_batch(&plan.upserts, &plan.delete_ids)?;
+                if !plan.delete_ids.is_empty() {
+                    let del_set: HashSet<&str> =
+                        plan.delete_ids.iter().map(String::as_str).collect();
+                    engine.events.retain(|e| !del_set.contains(e.id.as_str()));
+                }
+                for ev in plan.upserts {
+                    engine.upsert_event_in_mem(ev);
+                }
+                engine.bump_events_rev();
+
+                if req.record_undo
+                    && (!plan.undo_before.is_empty() || !plan.undo_after.is_empty())
+                {
+                    engine.history.push(UndoAction::MutateEventSet {
+                        label: action_label,
+                        before: plan.undo_before,
+                        after: plan.undo_after,
+                    });
+                }
+
+                let resp = MutateRecurringEventResp {
+                    ok: true,
+                    events: &engine.events,
+                    can_undo: engine.history.can_undo(),
+                    can_redo: engine.history.can_redo(),
+                    events_rev: engine.events_rev,
+                    primary_event_id: plan.primary_event_id,
+                };
+                serde_json::to_string(&resp).map_err(|e| e.to_string())
+            })
+        }
         "upsert_todo" => {
             let req: UpsertTodoReq =
                 serde_json::from_str(payload).map_err(|e| format!("bad upsert_todo: {e}"))?;
@@ -1476,6 +1595,9 @@ fn dispatch(method: &str, payload: &str) -> Result<String, String> {
                     striped: false,
                     external_source: None,
                     external_id: None,
+                    recurrence_rule: None,
+                    recurrence_parent_id: None,
+                    original_start_date: None,
                 };
                 engine.store.upsert_event(&ev)?;
                 let mut todo_after = todo_before.clone();
@@ -1644,14 +1766,14 @@ fn dispatch(method: &str, payload: &str) -> Result<String, String> {
                     };
                     return serde_json::to_string(&resp).map_err(|e| e.to_string());
                 };
-                let raw_label = action.label();
+                let raw_label = action.label().to_string();
                 apply_undo_action(engine, action)?;
                 engine.bump_events_rev();
                 engine.bump_todos_rev();
                 let resp = HistoryResp {
                     ok: true,
                     applied: true,
-                    label: localize_action_label(lang, raw_label).to_string(),
+                    label: localize_action_label(lang, &raw_label).to_string(),
                     events: &engine.events,
                     todos: &engine.todos,
                     can_undo: engine.history.can_undo(),
@@ -1680,14 +1802,14 @@ fn dispatch(method: &str, payload: &str) -> Result<String, String> {
                     };
                     return serde_json::to_string(&resp).map_err(|e| e.to_string());
                 };
-                let raw_label = action.label();
+                let raw_label = action.label().to_string();
                 apply_redo_action(engine, action)?;
                 engine.bump_events_rev();
                 engine.bump_todos_rev();
                 let resp = HistoryResp {
                     ok: true,
                     applied: true,
-                    label: localize_action_label(lang, raw_label).to_string(),
+                    label: localize_action_label(lang, &raw_label).to_string(),
                     events: &engine.events,
                     todos: &engine.todos,
                     can_undo: engine.history.can_undo(),
@@ -1865,6 +1987,19 @@ fn dispatch(method: &str, payload: &str) -> Result<String, String> {
             if let Some(col) = req.color {
                 spec.color = col;
                 spec.has_explicit_color = true;
+            }
+            if let Some(rec) = req.recurrence {
+                spec.recurrence = rec;
+                if !rec.is_recurring() {
+                    spec.recurrence_rule = None;
+                }
+            }
+            if let Some(rule_opt) = req.recurrence_rule {
+                spec.recurrence_rule = if spec.recurrence.is_recurring() {
+                    rule_opt.and_then(RecurrenceRule::normalized)
+                } else {
+                    None
+                };
             }
 
             with_engine(|engine| {
@@ -2629,6 +2764,16 @@ fn commit_nl_inner(engine: &mut FfiEngine, req: CommitNlReq) -> Result<String, S
             striped: req.striped,
             external_source: None,
             external_id: None,
+            recurrence_rule: if req.spec.recurrence.is_recurring() {
+                req.spec
+                    .recurrence_rule
+                    .clone()
+                    .and_then(RecurrenceRule::normalized)
+            } else {
+                None
+            },
+            recurrence_parent_id: None,
+            original_start_date: None,
         });
 
         let due_date = if req.spec.no_date {
@@ -2735,6 +2880,16 @@ fn commit_nl_inner(engine: &mut FfiEngine, req: CommitNlReq) -> Result<String, S
         striped: req.striped,
         external_source: None,
         external_id: None,
+        recurrence_rule: if req.spec.recurrence.is_recurring() {
+            req.spec
+                .recurrence_rule
+                .clone()
+                .and_then(RecurrenceRule::normalized)
+        } else {
+            None
+        },
+        recurrence_parent_id: None,
+        original_start_date: None,
     });
 
     if let Some((fs, fe)) = followup_slot {
@@ -2759,6 +2914,9 @@ fn commit_nl_inner(engine: &mut FfiEngine, req: CommitNlReq) -> Result<String, S
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         });
     }
 
@@ -2897,6 +3055,22 @@ fn apply_undo_action(engine: &mut FfiEngine, action: UndoAction) -> Result<(), S
                 engine.events.retain(|e| e.id != ev.id);
             }
         }
+        UndoAction::MutateEventSet { before, after, .. } => {
+            let before_ids: HashSet<&str> = before.iter().map(|e| e.id.as_str()).collect();
+            let delete_ids: Vec<String> = after
+                .iter()
+                .filter(|e| !before_ids.contains(e.id.as_str()))
+                .map(|e| e.id.clone())
+                .collect();
+            engine.store.apply_event_batch(&before, &delete_ids)?;
+            if !delete_ids.is_empty() {
+                let del_set: HashSet<&str> = delete_ids.iter().map(String::as_str).collect();
+                engine.events.retain(|e| !del_set.contains(e.id.as_str()));
+            }
+            for ev in before {
+                engine.upsert_event_in_mem(ev);
+            }
+        }
     }
     Ok(())
 }
@@ -2993,6 +3167,22 @@ fn apply_redo_action(engine: &mut FfiEngine, action: UndoAction) -> Result<(), S
             }
             engine.store.upsert_todo(&created_todo)?;
             engine.upsert_todo_in_mem(created_todo, true);
+        }
+        UndoAction::MutateEventSet { before, after, .. } => {
+            let after_ids: HashSet<&str> = after.iter().map(|e| e.id.as_str()).collect();
+            let delete_ids: Vec<String> = before
+                .iter()
+                .filter(|e| !after_ids.contains(e.id.as_str()))
+                .map(|e| e.id.clone())
+                .collect();
+            engine.store.apply_event_batch(&after, &delete_ids)?;
+            if !delete_ids.is_empty() {
+                let del_set: HashSet<&str> = delete_ids.iter().map(String::as_str).collect();
+                engine.events.retain(|e| !del_set.contains(e.id.as_str()));
+            }
+            for ev in after {
+                engine.upsert_event_in_mem(ev);
+            }
         }
     }
     Ok(())
@@ -3091,6 +3281,9 @@ mod tests {
             striped: false,
             external_source: None,
             external_id: None,
+            recurrence_rule: None,
+            recurrence_parent_id: None,
+            original_start_date: None,
         }
     }
 
@@ -4916,5 +5109,205 @@ END:VCALENDAR\r\n";
         let ok_year = call_json("year_index", serde_json::json!({ "year": 2026 }));
         assert_eq!(ok_year["ok"], true);
         assert_eq!(ok_year["index"]["year"], 2026);
+    }
+
+    #[test]
+    fn mutate_recurring_event_all_scopes_reset_and_undo_redo_and_nl_rule() {
+        use day0_core::model::RecurrenceEnd;
+
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempTestDir::new("rec_mutate_ffi");
+        assert_eq!(init_temp_db(&dir)["ok"], true);
+
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let d4 = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+
+        // 1. Seed a clean daily series (Count=5) via upsert_event
+        let mut master = sample_event("rec-m1", "Daily Standup", d1, 9 * 60, 9 * 60 + 30, CalendarColor::Mint);
+        master.recurrence = Recurrence::Daily;
+        master.recurrence_rule = Some(RecurrenceRule {
+            end: RecurrenceEnd::Count(5),
+            ..Default::default()
+        });
+        assert_eq!(
+            call_json("upsert_event", serde_json::json!({ "event": master }))["ok"],
+            true
+        );
+
+        // 2. Update + This on Dec 2 -> creates exception, adds exdate on master
+        let mut ex_edit = master.clone();
+        ex_edit.title = "Standup Special".into();
+        ex_edit.start_date = d2;
+        ex_edit.end_date = d2;
+        ex_edit.start_min = 11 * 60;
+        ex_edit.end_min = 11 * 60 + 30;
+        let r_this = call_json(
+            "mutate_recurring_event",
+            serde_json::json!({
+                "master_id": "rec-m1",
+                "occurrence_date": "2026-12-02",
+                "scope": "this",
+                "op": "update",
+                "event": ex_edit
+            }),
+        );
+        assert_eq!(r_this["ok"], true);
+        let ex_id = r_this["primary_event_id"].as_str().unwrap().to_string();
+        assert_ne!(ex_id, "rec-m1");
+        assert_eq!(r_this["can_undo"], true);
+
+        // Verify Dec 2 returns the exception, NOT the master
+        let dec2_evs = call_json("events_for_day", serde_json::json!({ "day": "2026-12-02" }));
+        let dec2_arr = dec2_evs["events"].as_array().unwrap();
+        assert!(dec2_arr.iter().any(|e| e["id"] == ex_id && e["title"] == "Standup Special"));
+        assert!(!dec2_arr.iter().any(|e| e["id"] == "rec-m1"));
+
+        // 3. Undo & Redo Update+This
+        let u1 = call_json("undo", serde_json::json!({ "lang": "ja" }));
+        assert_eq!(u1["ok"], true);
+        assert_eq!(u1["applied"], true);
+        assert_eq!(u1["label"], "この予定を保存");
+        assert!(!u1["events"].as_array().unwrap().iter().any(|e| e["id"] == ex_id));
+
+        let rd1 = call_json("redo", serde_json::json!({ "lang": "zh" }));
+        assert_eq!(rd1["ok"], true);
+        assert_eq!(rd1["applied"], true);
+        assert!(rd1["events"].as_array().unwrap().iter().any(|e| e["id"] == ex_id));
+
+        // 4. Update + All preserves standalone exception ex_id!
+        let mut all_edit = master.clone();
+        all_edit.title = "Team Standup".into();
+        all_edit.start_date = d3;
+        all_edit.end_date = d3;
+        let r_all = call_json(
+            "mutate_recurring_event",
+            serde_json::json!({
+                "master_id": "rec-m1",
+                "occurrence_date": "2026-12-03",
+                "scope": "all",
+                "op": "update",
+                "event": all_edit
+            }),
+        );
+        assert_eq!(r_all["ok"], true);
+        let evs_all = r_all["events"].as_array().unwrap();
+        assert!(evs_all.iter().any(|e| e["id"] == "rec-m1" && e["title"] == "Team Standup"));
+        assert!(evs_all.iter().any(|e| e["id"] == ex_id && e["title"] == "Standup Special"));
+
+        // 5. ResetException deletes ex_id and restores Dec 2 on rec-m1
+        let r_reset = call_json(
+            "mutate_recurring_event",
+            serde_json::json!({
+                "master_id": ex_id,
+                "occurrence_date": "2026-12-02",
+                "scope": "this",
+                "op": "reset_exception"
+            }),
+        );
+        assert_eq!(r_reset["ok"], true);
+        assert!(!r_reset["events"].as_array().unwrap().iter().any(|e| e["id"] == ex_id));
+        let dec2_restored = call_json("events_for_day", serde_json::json!({ "day": "2026-12-02" }));
+        assert!(dec2_restored["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == "rec-m1"));
+
+        // 6. Update + Following on Dec 3 splits master into old (Dec 1..2) + new (Dec 3..5)
+        let mut fol_edit = master.clone();
+        fol_edit.title = "Standup v2".into();
+        fol_edit.start_date = d3;
+        fol_edit.end_date = d3;
+        let r_fol = call_json(
+            "mutate_recurring_event",
+            serde_json::json!({
+                "master_id": "rec-m1",
+                "occurrence_date": "2026-12-03",
+                "scope": "following",
+                "op": "update",
+                "event": fol_edit
+            }),
+        );
+        assert_eq!(r_fol["ok"], true);
+        let new_master_id = r_fol["primary_event_id"].as_str().unwrap().to_string();
+        assert_ne!(new_master_id, "rec-m1");
+
+        // 7. Delete + This on Dec 4 of new_master_id, then Delete + All on new_master_id + Undo
+        let r_del_this = call_json(
+            "mutate_recurring_event",
+            serde_json::json!({
+                "master_id": new_master_id,
+                "occurrence_date": "2026-12-04",
+                "scope": "this",
+                "op": "delete"
+            }),
+        );
+        assert_eq!(r_del_this["ok"], true);
+        let dec4_evs = call_json("events_for_day", serde_json::json!({ "day": "2026-12-04" }));
+        assert!(!dec4_evs["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == new_master_id));
+
+        let r_del_all = call_json(
+            "mutate_recurring_event",
+            serde_json::json!({
+                "master_id": new_master_id,
+                "occurrence_date": "2026-12-03",
+                "scope": "all",
+                "op": "delete"
+            }),
+        );
+        assert_eq!(r_del_all["ok"], true);
+        assert!(!r_del_all["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == new_master_id));
+
+        // Undo Delete+All restores new_master_id
+        let u_del = call_json("undo", serde_json::json!({}));
+        assert_eq!(u_del["ok"], true);
+        assert!(u_del["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == new_master_id));
+
+        // 8. parse_solve_nl + commit_nl preserves advanced recurrence_rule (including override)
+        let nl_res = call_json(
+            "parse_solve_nl",
+            serde_json::json!({
+                "input": "每周二、四 14:00 英语口语 共6次",
+                "visible_days": ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"],
+                "today": "2026-12-01",
+                "now_mins": 540,
+                "lang": "zh"
+            }),
+        );
+        assert_eq!(nl_res["ok"], true);
+        assert_eq!(nl_res["spec"]["recurrence"], "weekly");
+        assert_eq!(nl_res["spec"]["recurrence_rule"]["by_weekdays"], (1 << 1) | (1 << 3));
+        assert_eq!(nl_res["spec"]["recurrence_rule"]["end"]["type"], "count");
+        assert_eq!(nl_res["spec"]["recurrence_rule"]["end"]["value"], 6);
+
+        let commit_res = call_json(
+            "commit_nl",
+            serde_json::json!({
+                "spec": nl_res["spec"],
+                "candidate": nl_res["candidates"][0],
+                "lang": "zh"
+            }),
+        );
+        assert_eq!(commit_res["ok"], true);
+        assert_eq!(commit_res["created"][0]["recurrence"], "weekly");
+        assert_eq!(
+            commit_res["created"][0]["recurrence_rule"]["by_weekdays"],
+            (1 << 1) | (1 << 3)
+        );
+        let _ = d4;
     }
 }

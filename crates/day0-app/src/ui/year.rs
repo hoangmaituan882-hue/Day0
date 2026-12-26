@@ -141,7 +141,6 @@ impl Day0App {
         }
 
         let (nav_x, nav_op) = self.evaluate_nav_slide(reduce, window);
-        let zoom_hud_overlay = self.render_zoom_hud_overlay(pal, window, cx);
         let card_hover_bg = if is_glass { g.row_hover } else { pal.bg_hover };
         let day_hover_bg = if is_glass {
             g.row_hover
@@ -216,7 +215,6 @@ impl Day0App {
                             .children(card_rows),
                     ),
             )
-            .when_some(zoom_hud_overlay, |el, hud| el.child(hud))
             .into_any_element()
     }
 }
